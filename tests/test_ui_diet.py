@@ -292,7 +292,7 @@ class UiDietTests(unittest.TestCase):
         # --- minimum size is respected ---
         bar._begin_edge_resize(Qt.RightEdge, QPoint(bar.x() + bar.width(), bar.y() + 30))
         bar._apply_edge_resize(QPoint(bar.x() - 200, bar.y() + 30))
-        self.assertEqual(bar.width(), bar.MIN_W)
+        self.assertEqual(bar.width(), bar.minimumWidth())
 
     def test_edge_hit_test_and_cursor_shapes(self):
         w = self._new_window()
@@ -554,7 +554,7 @@ class UiDietTests(unittest.TestCase):
         # no title/status QLabel inside the top bar
         self.assertEqual(bar.findChildren(QLabel), [])
         texts = [b.text() for b in bar.findChildren(QPushButton)]
-        self.assertEqual(texts, ["초기 세팅", "인게임 뷰", "—", "✕"])
+        self.assertEqual(texts, ["초기 세팅", "인게임 뷰", "⚙", "—", "✕"])
         # minimize hides the panel, F7 brings it back (toggle_manual)
         w.btn_min.click()
         self._pump()
@@ -631,7 +631,7 @@ class UiDietTests(unittest.TestCase):
         bar._begin_edge_resize(Qt.RightEdge | Qt.BottomEdge,
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
         bar._apply_edge_resize(QPoint(bar.x() - 1000, bar.y() - 1000))
-        self.assertEqual((bar.width(), bar.height()), (bar.MIN_W, bar.MIN_H))
+        self.assertEqual((bar.width(), bar.height()), (bar.minimumWidth(), bar.minimumHeight()))
         r = bar._slot_rect(5)
         self.assertLessEqual(r.right(), bar.width() + 0.01)
         self.assertGreater(r.width(), 3.0)
@@ -664,7 +664,7 @@ class UiDietTests(unittest.TestCase):
         w.resize(w.minimumWidth(), w.minimumHeight())
         self._pump()
         self.assertEqual(w.width(), w.minimumWidth())
-        self.assertEqual(w.page_stack.count(), 2)
+        self.assertEqual(w.page_stack.count(), 3)
         self.assertTrue(w.panel.champ_cells)
         pm = QPixmap(w.width(), w.height())
         pm.fill(Qt.transparent)

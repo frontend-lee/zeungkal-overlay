@@ -114,7 +114,6 @@ class OverlaySmokeTests(unittest.TestCase):
 
     def setUp(self):
         w = self.win
-        w.toggle_click_through(False)
         w.reset_all()
         w.owned_item_ids = set()
         w.last_detection = None
@@ -832,18 +831,24 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(w.isVisible())
 
     # ------------------------------------------------------------------ 07
-    def test_07_hotkeys_item_bar_clickthrough_and_reset(self):
+    def test_07_always_on_item_bar_and_hotkeys(self):
         w = self.win
         self._verdict_garen(2)
-        # F6 toggles the mini item bar
+        # the mini item bar is always on while a build exists (no F6 toggle any more)
         self.assertTrue(w.item_bar_visible)
         self.assertTrue(w.item_bar.isVisible())
+        # F6 / F8 / F9 toggles were removed: only F7 / F10 / Ctrl+Q remain
+        self.assertEqual(sorted(overlay.HOTKEY_DEFS.values(), key=lambda x: x[0]),
+                         sorted([("F7", 0x0000, 0x76), ("F10", 0x0000, 0x79), ("Ctrl+Q", 0x0002, 0x51)],
+                                key=lambda x: x[0]))
         w.on_hotkey("F6")
-        self.assertFalse(w.item_bar_visible)
-        self.assertFalse(w.item_bar.isVisible())
-        w.on_hotkey("F6")
+        w.on_hotkey("F8")
+        w.on_hotkey("F9")
         self.assertTrue(w.item_bar_visible)
         self.assertTrue(w.item_bar.isVisible())
+        self.assertFalse(w.capture_on)
+        if not w.item_bar.isVisible():
+            w.item_bar.show()
 
         # F7 toggles the control panel visibility
         before = w.manual_open
@@ -854,15 +859,8 @@ class OverlaySmokeTests(unittest.TestCase):
         if not w.isVisible():
             w.show()
 
-        # F9 click-through on the control window + item bar; card overlay is always,
-        # transparent to input
-        w.on_hotkey("F9")
-        self.assertTrue(w.click_through)
-        self.assertTrue(bool(w.windowFlags() & Qt.WindowTransparentForInput))
-        self.assertTrue(bool(w.item_bar.windowFlags() & Qt.WindowTransparentForInput))
+        # the card overlay is ALWAYS click-through; panel + item bar stay clickable
         self.assertTrue(bool(w.card_overlay.windowFlags() & Qt.WindowTransparentForInput))
-        w.on_hotkey("F9")
-        self.assertFalse(w.click_through)
         self.assertFalse(bool(w.windowFlags() & Qt.WindowTransparentForInput))
         self.assertFalse(bool(w.item_bar.windowFlags() & Qt.WindowTransparentForInput))
 
@@ -912,41 +910,57 @@ class OverlaySmokeTests(unittest.TestCase):
         w.push_item_set_now()
         self.assertIn("챔피언", w._note or "")
     # ------------------------------------------------------------------ 11
-    def test_11_control_window_half_width_two_pages_and_ingame_view(self):
+    def test_11_control_window_three_pages_and_hidden_settings(self):
         w = self.win
         w.reset_all()
         self._pump()
-        # freely resizable now: the old 260px maximum is gone, only a sane minimum stays
+        # freely resizable: the default width fits the top bar (min + slack)
         self.assertGreater(w.maximumWidth(), 1000)
-        self.assertGreaterEqual(w.minimumWidth(), 180)
-        self.assertLessEqual(w.minimumWidth(), 230)
-        self.assertLessEqual(w.minimumHeight(), 400)
+        self.assertGreaterEqual(w.width(), w.minimumWidth())
+        self.assertGreaterEqual(w.width(), w.top_bar.sizeHint().width())
+        self.assertGreater(w.width(), w.minimumSizeHint().width())
         self.assertLess(w.width(), 424)
-        # two pages: 초기 세팅 (page 0) and 인게임 뷰 (page 1)
-        self.assertEqual(w.page_stack.count(), 2)
+        # three pages: 초기 세팅 (0), 인게임 뷰 (1), 설정 (2)
+        self.assertEqual(w.page_stack.count(), 3)
         self.assertEqual(w.btn_tab_setup.text(), "초기 세팅")
         self.assertEqual(w.btn_tab_ingame.text(), "인게임 뷰")
+        self.assertEqual(w.btn_settings.toolTip(), "설정")
         w.show_page(0)
         self._pump()
         self.assertEqual(w.current_page, 0)
         self.assertEqual(w.page_stack.currentIndex(), 0)
         self.assertTrue(w.btn_tab_setup.isChecked())
         self.assertFalse(w.btn_tab_ingame.isChecked())
-        # page 1 holds the one-time setup widgets
+        self.assertFalse(w.btn_settings.isChecked())
+        # page 1 holds ONLY the manual selection menus (no settings / old buttons)
         self.assertIsNotNone(w.panel)
-        self.assertIsNotNone(w.setup_quickpick)
-        self.assertIsNotNone(w.monitor_combo)
-        self.assertGreaterEqual(w.monitor_combo.count(), 1)
-        self.assertIsNotNone(w.btn_item_bar)
-        self.assertIsNotNone(w.btn_capture)
-        self.assertIsNotNone(w.btn_click)
+        for gone in ("setup_quickpick", "setup_status", "monitor_combo", "btn_item_bar",
+                     "btn_capture", "btn_click", "btn_push"):
+            if gone == "monitor_combo":
+                # the monitor combo now lives on the hidden 설정 page
+                self.assertIsNotNone(w.monitor_combo)
+                continue
+            self.assertFalse(hasattr(w, gone), gone)
+        # settings widgets exist but the 설정 page is hidden by default
         self.assertIsNotNone(w.btn_sync)
-        self.assertIsNotNone(w.btn_push)
+        self.assertEqual(w.btn_sync.text(), "onnj.gg 최신 데이터 가져오기")
+        self.assertGreaterEqual(w.monitor_combo.count(), 1)
         # the old bottom texts (hotkey hint / OCR / LCU status, footer) are gone
         for gone in ("hotkey_label", "ocr_label", "lcu_label", "footer", "live_chip"):
             self.assertFalse(hasattr(w, gone), gone)
         self.assertIn("숨기기", w.btn_min.toolTip())
         self.assertIn("종료", w.btn_quit.toolTip())
+
+        # small ⚙ button shows the 설정 page; pressing it again returns to the previous page
+        w.btn_settings.click()
+        self._pump()
+        self.assertEqual(w.current_page, 2)
+        self.assertEqual(w.page_stack.currentIndex(), 2)
+        self.assertTrue(w.btn_settings.isChecked())
+        w.btn_settings.click()
+        self._pump()
+        self.assertEqual(w.current_page, 0)
+        self.assertEqual(w.page_stack.currentIndex(), 0)
 
         # switch to page 2 with the tab button
         w.btn_tab_ingame.click()
@@ -954,6 +968,13 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.current_page, 1)
         self.assertEqual(w.page_stack.currentIndex(), 1)
         self.assertTrue(w.btn_tab_ingame.isChecked())
+        # ⚙ opened from 인게임 뷰 returns to 인게임 뷰 when toggled off
+        w.btn_settings.click()
+        self._pump()
+        self.assertEqual(w.current_page, 2)
+        w.btn_settings.click()
+        self._pump()
+        self.assertEqual(w.current_page, 1)
 
         # fill page 2: champion + picked augments + owned items + enemies
         w.show_page(0)
@@ -1078,7 +1099,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.state["picks"], [a1, a2])
         self.assertEqual(w.toast.toast_text(), before)
         # page 1 chips + page 2 picks list reflect the additions immediately
-        self.assertEqual(len(w.setup_quickpick.chip_buttons), 2)
+        self.assertEqual(len(w.panel.pick_chip_buttons), 2)
         self.assertIn(w.store.augment_name(a1), w.ingame_view.picks_label.text())
         self.assertIn(w.store.augment_name(a2), w.ingame_view.picks_label.text())
         # toast finishes cleanly
@@ -1086,79 +1107,69 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertFalse(w.toast.isVisible())
 
     # ------------------------------------------------------------------ 14
-    def test_14_quickpick_unified_search_chips_and_clear(self):
+    def test_14_augment_menu_merged_pick_chips_and_unified_search(self):
+        from PySide6.QtWidgets import QLineEdit
         w = self.win
         w.reset_all()
+        w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
-        # the old rarity-combo / click-through-hundreds UI is gone
-        self.assertFalse(hasattr(w.panel, "have_rarity"))
-        self.assertFalse(hasattr(w.panel, "have_list"))
-        qp = w.setup_quickpick
-        self.assertEqual(qp.chip_buttons, [])
-        self.assertTrue(qp.no_picks_label.isVisible())
-        self.assertFalse(qp.btn_clear_all.isEnabled())
-        # typing filters instantly, across rarities, capped at 10 rows
-        qp.search.setText("무한")
+        panel = w.panel
+        # the separate "이미 고른 증강" section is gone — chips live inside the 증강 menu
+        self.assertFalse(hasattr(w, "setup_quickpick"))
+        self.assertFalse(hasattr(panel, "quick_have"))
+        self.assertFalse(hasattr(panel, "page_have"))
+        self.assertNotIn("have", panel.page_index)
+        self.assertEqual(panel.stack.currentIndex(), panel.page_index["offers"])
+        self.assertEqual(panel.pick_chip_buttons, [])
+        self.assertTrue(panel.no_picks_label.isVisible())
+        self.assertFalse(panel.btn_clear_picks.isEnabled())
+        # typing filters instantly, across rarities, capped at 10 rows (ONE search box)
+        self.assertEqual(len(panel.page_offers.findChildren(QLineEdit)), 1)
+        panel.aug_search.setText("무한")
         self._pump()
-        rows = qp.results
-        self.assertTrue(1 <= len(rows) <= qp.MAX_RESULTS)
-        self.assertEqual(len(qp.result_buttons), len(rows))
+        rows = panel.aug_results
+        self.assertTrue(1 <= len(rows) <= panel.AUG_MAX_RESULTS)
+        self.assertEqual(len(panel.aug_result_buttons), len(rows))
         self.assertGreaterEqual(len({int(r.get("rarity", 0)) for r in rows}), 2)
         # every result row carries its rarity badge text + painter property
-        for btn, row in zip(qp.result_buttons, rows):
+        for btn, row in zip(panel.aug_result_buttons, rows):
             label = overlay.engine.rarity_label(int(row["rarity"]))
             self.assertIn(label, btn.text())
             self.assertIn(row["name"], btn.text())
             self.assertEqual(btn.property("rarity"), str(int(row["rarity"])))
-        # Enter adds the top result, clears the search box and refreshes chips
+        # Enter adds the top result into the offers (slot) and clears the search box
         top_id = int(rows[0]["id"])
-        qp.search.returnPressed.emit()
+        panel.aug_search.returnPressed.emit()
         self._pump()
-        self.assertEqual(w.state["picks"], [top_id])
-        self.assertEqual(qp.search.text(), "")
-        self.assertEqual(len(qp.chip_buttons), 1)
-        self.assertIn(w.store.augment_name(top_id), qp.chip_buttons[0].text())
-        self.assertIn("증강 추가됨", w.toast.toast_text())
-        self.assertIn("현재 1개", w.toast.toast_text())
-        self.assertTrue(qp.btn_clear_all.isEnabled())
-        # already picked augments never show up in results again
-        qp.search.setText(w.store.augment_name(top_id))
+        self.assertEqual(len(w.state["slots"]), 1)
+        self.assertEqual(int(w.state["slots"][0]["id"]), top_id)
+        self.assertEqual(panel.aug_search.text(), "")
+        # already selected augments show as chips in the same 증강 page
+        w.add_pick(int(w.store.pool_for_rarity(2)[0]), notify=False)
         self._pump()
-        self.assertNotIn(top_id, [int(r["id"]) for r in qp.results])
-        # one click on a result row adds it too
-        qp.search.setText("의")
-        self._pump()
-        second = int(qp.results[0]["id"])
-        qp.result_buttons[0].click()
-        self._pump()
-        self.assertEqual(w.state["picks"], [top_id, second])
-        self.assertEqual(qp.search.text(), "")
-        self.assertEqual(len(qp.chip_buttons), 2)
+        self.assertEqual(len(panel.pick_chip_buttons), 1)
+        self.assertIn("✕", panel.pick_chip_buttons[0].text())
+        self.assertTrue(panel.btn_clear_picks.isEnabled())
+        self.assertFalse(panel.no_picks_label.isVisible())
         # clicking a chip removes ONLY that augment
-        qp.chip_buttons[0].click()
-        self._pump()
-        self.assertEqual(w.state["picks"], [second])
-        self.assertEqual(len(qp.chip_buttons), 1)
-        # 전체 초기화 clears everything at once
-        qp.btn_clear_all.click()
+        picked_id = int(w.state["picks"][0])
+        panel.pick_chip_buttons[0].click()
         self._pump()
         self.assertEqual(w.state["picks"], [])
-        self.assertEqual(qp.chip_buttons, [])
-        self.assertTrue(qp.no_picks_label.isVisible())
-        # the same widget is used by the "이미 고른 증강" wizard page
-        w.set_having(True)
+        self.assertEqual(panel.pick_chip_buttons, [])
+        self.assertNotIn(picked_id, [int(s["id"]) for s in w.state["slots"]])
+        # add two picks, then 전체 초기화 clears all at once
+        pool = w.store.pool_for_rarity(2)
+        w.add_pick(int(pool[0]), notify=False)
+        w.add_pick(int(pool[1]), notify=False)
         self._pump()
-        self.assertEqual(w.view["step"], "have")
-        self.assertEqual(w.panel.stack.currentIndex(), w.panel.page_index["have"])
-        self.assertIs(w.panel.quick_have.owner, w)
-        w.panel.quick_have.search.setText("무한")
+        self.assertEqual(len(panel.pick_chip_buttons), 2)
+        panel.btn_clear_picks.click()
         self._pump()
-        self.assertTrue(w.panel.quick_have.result_buttons)
-        w.panel.quick_have._add_first()
-        self._pump()
-        self.assertEqual(len(w.state["picks"]), 1)
-        w.clear_picks()
+        self.assertEqual(w.state["picks"], [])
+        self.assertEqual(panel.pick_chip_buttons, [])
+        self.assertTrue(panel.no_picks_label.isVisible())
         w.toast.finish_now()
 
     # ------------------------------------------------------------------ 15
