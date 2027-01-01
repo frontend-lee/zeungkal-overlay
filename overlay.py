@@ -418,18 +418,26 @@ GEOMETRY_SAVE_DELAY_MS = 400
 
 
 def _screen_rects() -> list[QRect]:
-    """Available geometry of every connected screen (multi-monitor aware)."""
+    """Full geometry of every connected screen (multi-monitor aware).
+
+    Uses `geometry()` (NOT `availableGeometry()`) so windows can be dragged,
+    resized and restored into the taskbar area too; the monitor outline itself
+    is still the hard boundary (nothing can leave the screen).
+    """
     app = QApplication.instance()
     if app is None:
         return []
     out: list[QRect] = []
     for s in app.screens():
         try:
-            g = s.availableGeometry()
-            if not g.isValid() or g.width() <= 0 or g.height() <= 0:
-                g = s.geometry()
-        except Exception:
             g = s.geometry()
+        except Exception:
+            g = s.availableGeometry()
+        if not g.isValid() or g.width() <= 0 or g.height() <= 0:
+            try:
+                g = s.availableGeometry()
+            except Exception:
+                continue
         if g.isValid() and g.width() > 0 and g.height() > 0:
             out.append(QRect(g))
     return out
@@ -2332,31 +2340,39 @@ class CardOverlayWindow(QWidget):
 
 
 class ItemBarWindow(FramelessResizeMixin, QWidget):
-    """Layer B: ultra-compact in-game item bar — direction buttons + 6 item slots.
+    """Layer B: ultra-compact in-game item bar — onnj.gg archetype buttons +
+    6 item slots + (optional) right-side situational alternatives with reasons.
 
-    Only two things are drawn (#3): a row of short build-direction buttons
-    (`기본추천`, `탱커대응`, …) and the 6-slot item tree.  The champion name,
-    augment count, LCU shop status and hint lines were removed.  Hovering an
-    item slot shows its exact Korean name (and 보유 여부/추천 순번) as a tooltip.
-    Clicking a direction button emits `direction_clicked(id)`; dragging the
-    bar moves it (always clickable — no click-through toggle).
-
-    The bar is freely resizable (drag any edge/corner; cursor changes): the
-    buttons and the 6 slots scale with the window width/height, and the size is
-    kept inside the monitor bounds while dragging/resizing and remembered in
-    settings.json (`item_bar_rect`) across restarts.
+    * Top row: onnj.gg statistical build-archetype buttons only (`기본` +
+      the champion's `builds[].type`), left aligned.
+    * Bottom row: the 6-slot item tree, compact icons, left aligned.
+    * Hovering a main slot shows ONLY its exact Korean item name.
+    * When enemy data yields situational counter items, a thin vertical
+      divider separates a right-hand `대안` area: 1–2 alternative items with a
+      short reason beside each icon (full reason in the hover tooltip).
+    * Clicking an archetype button emits `direction_clicked(id)`; dragging the
+      bar moves it (always clickable — no click-through toggle).
+    * The bar is freely resizable (drag any edge/corner; cursor changes): the
+      buttons, slots and alternatives scale proportionally up to MAX_SCALE,
+      and the geometry is kept inside the FULL monitor bounds (taskbar area
+      included, never off-screen) and remembered in settings.json.
     """
 
-    SLOT = 34
-    GAP = 4
-    PAD = 8
-    BTN_H = 24
-    BTN_GAP = 5
-    BTN_MIN_W = 40
-    BTN_PAD_X = 9
-    MIN_W = 140
-    MIN_H = 44
-    MIN_SCALE = 0.75   # smallest scale where direction labels + 6 slots still fit
+    SLOT = 24
+    GAP = 3
+    PAD = 6
+    BTN_H = 20
+    BTN_GAP = 4
+    BTN_MIN_W = 34
+    BTN_PAD_X = 7
+    ALT_TEXT_W = 108
+    ALT_ICON_GAP = 4
+    ALT_ROW_GAP = 3
+    DIV_GAP = 8
+    MIN_W = 110
+    MIN_H = 40
+    MIN_SCALE = 0.75   # smallest scale where buttons + 6 slots still fit
+    MAX_SCALE = 1.6    # resizing never balloons the icons past 1.6× design
 
     direction_clicked = Signal(str)
 
@@ -2370,12 +2386,14 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self.directions: list[dict[str, Any]] = []
         self.selected_direction: str = ""
         self.auto_direction: str = ""
+        self.alternatives: list[dict[str, Any]] = []
         self.click_through = False
         self._drag: Optional[QPoint] = None
         self._screen_geo: Optional[QRect] = None
         self._btn_rects: list[tuple[str, QRectF]] = []
         self._hover_item: Optional[int] = None
         self._hover_btn: Optional[str] = None
+        self._hover_alt: Optional[int] = None
         self._last_tooltip = ""
         self.on_moved = None  # callback(x, y) when dragged
         self.on_geometry_changed = None  # callback(x, y, w, h) after a move/resize settles
@@ -2401,7 +2419,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         return (int(self._cur_min_w), int(self._cur_min_h))
 
     def _apply_min_size(self) -> None:
-        """Actual minimum that keeps 4-5 direction buttons + 6 item slots intact."""
+        """Actual minimum that keeps the archetype buttons + 6 item slots intact."""
         design = self._calc_size()
         w = max(self.MIN_W, int(round(design.width() * self.MIN_SCALE)))
         h = max(self.MIN_H, int(round(design.height() * self.MIN_SCALE)))
@@ -2434,7 +2452,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         return _ui_font(10, True)
 
     def _button_widths(self) -> list[int]:
-        """Natural direction-button widths at the default (design) size."""
+        """Natural archetype-button widths at the default (design) size."""
         fm = QFontMetrics(self._design_font())
         out = []
         for d in self.directions:
@@ -2442,90 +2460,146 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             out.append(max(self.BTN_MIN_W, tw + self.BTN_PAD_X * 2))
         return out
 
-    def _slots_width(self) -> int:
-        return self.PAD * 2 + 6 * self.SLOT + 5 * self.GAP
+    def _main_content_w(self) -> int:
+        slots_w = 6 * self.SLOT + 5 * self.GAP
+        btn_w = 0
+        if self.directions:
+            ws = self._button_widths()
+            btn_w = sum(ws) + self.BTN_GAP * (len(ws) - 1)
+        return max(slots_w, btn_w)
 
-    def _buttons_width(self) -> int:
-        if not self.directions:
-            return 0
-        ws = self._button_widths()
-        return self.PAD * 2 + sum(ws) + self.BTN_GAP * (len(ws) - 1)
+    def _alt_col_w(self) -> int:
+        return (self.SLOT + self.ALT_ICON_GAP + self.ALT_TEXT_W) if self.alternatives else 0
+
+    def _divider_w(self) -> int:
+        return (self.DIV_GAP * 2 + 1) if self.alternatives else 0
+
+    def _band_h(self) -> int:
+        """Height of the slot band (main 6 slots / stacked alternatives)."""
+        n = len(self.alternatives)
+        main = self.SLOT
+        if n:
+            return max(main, n * self.SLOT + (n - 1) * self.ALT_ROW_GAP)
+        return main
 
     def _calc_size(self) -> QSize:
         """Default size for the current content (before any user resize)."""
-        w = max(self._slots_width(), self._buttons_width())
-        h = self.PAD + self.SLOT + self.PAD
-        if self.directions:
-            h += self.BTN_H + self.BTN_GAP
+        w = self.PAD * 2 + self._main_content_w() + self._divider_w() + self._alt_col_w()
+        h = self.PAD * 2 + self.BTN_H + self.BTN_GAP + self._band_h()
         return QSize(int(w), int(h))
 
     def _metrics(self) -> dict[str, Any]:
-        """Layout metrics for the CURRENT window size — buttons and slots scale."""
+        """Layout metrics for the CURRENT window size — left-anchored and scaled."""
         design = self._calc_size()
         W = float(max(1, self.width()))
         H = float(max(1, self.height()))
         ux = W / float(max(1, design.width()))
         uy = H / float(max(1, design.height()))
-        us = min(ux, uy)
-        pad_x = self.PAD * ux
-        pad_y = self.PAD * uy
-        gap_x = self.GAP * ux
+        us = max(0.1, min(self.MAX_SCALE, min(ux, uy)))
+        pad_x = self.PAD * us
         has_btn = bool(self.directions)
-        btn_h = self.BTN_H * uy if has_btn else 0.0
-        btn_gap = self.BTN_GAP * uy if has_btn else 0.0
-        btn_top = pad_y
-        slots_top = pad_y + btn_h + btn_gap
-        band_h = max(1.0, H - slots_top - pad_y)
-        slot_w = (W - 2.0 * pad_x - 5.0 * gap_x) / 6.0
-        slot = max(6.0, min(slot_w, band_h))
-        slots_total = 6.0 * slot + 5.0 * gap_x
-        slot_x0 = (W - slots_total) / 2.0
-        slots_y = slots_top + (band_h - slot) / 2.0
+        btn_h = self.BTN_H * us if has_btn else 0.0
+        btn_gap = self.BTN_GAP * us if has_btn else 0.0
+        main_w = self._main_content_w() * us
+        band_h = self._band_h() * us
+        content_h = btn_h + btn_gap + band_h
+        top = max(self.PAD * us, (H - content_h) / 2.0)
+        btn_top = top
+        band_top = btn_top + btn_h + btn_gap
+        slot = self.SLOT * us
+        gap = self.GAP * us
+        slots_y = band_top + (band_h - slot) / 2.0
+        div_w = self._divider_w() * us
+        div_x = pad_x + main_w + self.DIV_GAP * us + 0.5
+        alt_x0 = pad_x + main_w + div_w
+        alt_col_w = self._alt_col_w() * us
+        alt_text_w = self.ALT_TEXT_W * us
         return {
             "W": W, "H": H, "ux": ux, "uy": uy, "us": us,
-            "pad_x": pad_x, "pad_y": pad_y, "gap_x": gap_x,
+            "pad_x": pad_x, "main_w": main_w,
             "btn_top": btn_top, "btn_h": btn_h, "btn_gap": btn_gap, "has_btn": has_btn,
-            "slot": slot, "slot_x0": slot_x0, "slots_y": slots_y,
+            "band_top": band_top, "band_h": band_h,
+            "slot": slot, "gap": gap, "slot_x0": pad_x, "slots_y": slots_y,
+            "div_x": div_x, "alt_x0": alt_x0, "alt_col_w": alt_col_w,
+            "alt_text_w": alt_text_w,
+            "alt_icon_gap": self.ALT_ICON_GAP * us,
+            "alt_row_gap": self.ALT_ROW_GAP * us,
             "btn_font_px": int(max(7, min(24, round(10 * us)))),
             "slot_font_px": int(max(6, min(22, round(10 * slot / float(self.SLOT))))),
             "badge_font_px": int(max(6, min(20, round(9 * slot / float(self.SLOT))))),
+            "alt_font_px": int(max(6, min(18, round(9 * us)))),
+            "alt_header_px": int(max(6, min(18, round(9 * us)))),
         }
 
     def _button_font(self) -> QFont:
         return _ui_font(int(self._metrics()["btn_font_px"]), True)
 
     def _layout_buttons(self) -> list[tuple[str, str, QRectF]]:
-        """[(id, label, rect)] for the current direction buttons (fills the width)."""
+        """[(id, label, rect)] for the archetype buttons — natural width, left aligned."""
         out: list[tuple[str, str, QRectF]] = []
         if not self.directions:
             return out
         m = self._metrics()
+        us = float(m["us"])
         fm = QFontMetrics(_ui_font(int(m["btn_font_px"]), True))
-        pad_x = m["pad_x"]
-        gap = self.BTN_GAP * m["ux"]
-        avail = max(1.0, m["W"] - 2.0 * pad_x - gap * (len(self.directions) - 1))
+        gap = self.BTN_GAP * us
         nat = [
-            max(1.0, fm.horizontalAdvance(str(d.get("label", ""))) + 2.0 * self.BTN_PAD_X * m["us"])
+            max(self.BTN_MIN_W * us,
+                fm.horizontalAdvance(str(d.get("label", ""))) + 2.0 * self.BTN_PAD_X * us)
             for d in self.directions
         ]
-        total = sum(nat) or 1.0
-        x = pad_x
-        y = m["btn_top"]
-        for d, n in zip(self.directions, nat):
-            w = avail * (n / total)
-            out.append((str(d["id"]), str(d.get("label", "")), QRectF(x, y, float(w), float(m["btn_h"]))))
+        avail = max(1.0, float(m["main_w"]))
+        total = sum(nat) + gap * max(0, len(nat) - 1)
+        if total > avail and nat:
+            k = max(0.05, (avail - gap * max(0, len(nat) - 1)) / max(1.0, sum(nat)))
+            nat = [max(1.0, w * k) for w in nat]
+        x = float(m["pad_x"])
+        y = float(m["btn_top"])
+        for d, w in zip(self.directions, nat):
+            out.append((str(d["id"]), str(d.get("label", "")),
+                        QRectF(x, y, float(w), float(m["btn_h"]))))
             x += w + gap
         return out
 
     def _slot_rect(self, index: int) -> QRectF:
         m = self._metrics()
-        slot = m["slot"]
-        return QRectF(m["slot_x0"] + float(index) * (slot + m["gap_x"]), m["slots_y"], slot, slot)
+        slot = float(m["slot"])
+        return QRectF(float(m["slot_x0"]) + float(index) * (slot + float(m["gap"])),
+                      float(m["slots_y"]), slot, slot)
+
+    def _alt_icon_rect(self, index: int) -> QRectF:
+        m = self._metrics()
+        slot = float(m["slot"])
+        y = float(m["band_top"]) + float(index) * (slot + float(m["alt_row_gap"]))
+        return QRectF(float(m["alt_x0"]), y, slot, slot)
+
+    def _alt_text_rect(self, index: int) -> QRectF:
+        m = self._metrics()
+        ic = self._alt_icon_rect(index)
+        return QRectF(ic.right() + float(m["alt_icon_gap"]), ic.top(),
+                      float(m["alt_text_w"]), ic.height())
+
+    def _alt_row_rect(self, index: int) -> QRectF:
+        ic = self._alt_icon_rect(index)
+        tr = self._alt_text_rect(index)
+        return QRectF(ic.left(), ic.top(), (tr.right() - ic.left()), ic.height())
+
+    def _alt_header_rect(self) -> QRectF:
+        m = self._metrics()
+        return QRectF(float(m["alt_x0"]), float(m["btn_top"]),
+                      float(m["alt_col_w"]), float(m["btn_h"]))
 
     def slot_at(self, pos: QPointF) -> Optional[int]:
-        """Index (0..5) of the item slot under `pos`, or None."""
+        """Index (0..5) of the main item slot under `pos`, or None."""
         for i in range(6):
             if self._slot_rect(i).contains(pos):
+                return i
+        return None
+
+    def alt_at(self, pos: QPointF) -> Optional[int]:
+        """Index of the right-side alternative under `pos`, or None."""
+        for i in range(len(self.alternatives)):
+            if self._alt_row_rect(i).contains(pos):
                 return i
         return None
 
@@ -2546,6 +2620,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         directions: Optional[list[dict[str, Any]]] = None,
         selected: Optional[str] = None,
         auto: Optional[str] = None,
+        alternatives: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.items = list(items or [])[:6]
         self.steps = int(steps or 0)
@@ -2566,17 +2641,31 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             self.selected_direction = str(selected)
         if auto is not None:
             self.auto_direction = str(auto)
+        if alternatives is not None:
+            self.alternatives = []
+            for a in list(alternatives)[:2]:
+                if not isinstance(a, dict) or a.get("id") is None:
+                    continue
+                self.alternatives.append({
+                    "id": int(a["id"]),
+                    "name": str(a.get("name") or a["id"]),
+                    "reason": str(a.get("reason") or ""),
+                    "short": str(a.get("short") or a.get("reason") or ""),
+                    "axis": str(a.get("axis") or ""),
+                })
         if self.icons is not None:
             for it in self.items:
                 if it.get("id") is not None:
                     self.icons.request(int(it["id"]))
+            for a in self.alternatives:
+                self.icons.request(int(a["id"]))
         self._apply_min_size()
         self._resize_keep_anchor()
 
     def _resize_keep_anchor(self) -> None:
         if self._user_resized:
             # the user chose this size (dragged or restored): keep it and just
-            # re-layout the buttons + 6 slots inside it
+            # re-layout the buttons, slots and alternatives inside it
             self.update()
             return
         old = self.size()
@@ -2624,6 +2713,21 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 out.append({"id": None, "name": "", "order": None, "dim": False, "bought": False})
         return out
 
+    def alt_state(self) -> list[dict[str, Any]]:
+        """Right-side alternative recommendation entries with rects and reasons."""
+        out: list[dict[str, Any]] = []
+        for i, a in enumerate(self.alternatives):
+            out.append({
+                "id": int(a["id"]),
+                "name": str(a.get("name", "")),
+                "short": str(a.get("short", "")),
+                "reason": str(a.get("reason", "")),
+                "axis": str(a.get("axis", "")),
+                "icon_rect": self._alt_icon_rect(i),
+                "text_rect": self._alt_text_rect(i),
+            })
+        return out
+
     def direction_buttons_state(self) -> list[dict[str, Any]]:
         """Direction buttons as painted (id, label, selected, auto, rect)."""
         out = []
@@ -2638,19 +2742,23 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         return out
 
     def tooltip_for_slot(self, index: int) -> str:
-        """Exact Korean item name + status line shown when hovering slot `index`."""
+        """Exact Korean item name ONLY — no 추천 순번 / 보유 완료 text."""
         st = self.items_state()
         if not (0 <= int(index) < len(st)):
             return ""
         row = st[int(index)]
         if row["id"] is None:
             return ""
-        name = row["name"] or str(row["id"])
-        if row["bought"]:
-            return f"{name}\n보유 완료"
-        if row.get("order"):
-            return f"{name}\n추천 {row['order']}순번"
-        return name
+        return str(row["name"] or row["id"])
+
+    def tooltip_for_alt(self, index: int) -> str:
+        """Alternative item hover tooltip: name + full situational reason."""
+        if not (0 <= int(index) < len(self.alternatives)):
+            return ""
+        a = self.alternatives[int(index)]
+        name = str(a.get("name") or a.get("id") or "")
+        reason = str(a.get("reason") or "")
+        return f"{name} — {reason}" if reason else name
 
     def tooltip_for_button(self, direction_id: str) -> str:
         d = next((x for x in self.directions if str(x.get("id")) == str(direction_id)), None)
@@ -2665,9 +2773,23 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
 
     # -- placement / dragging ----------------------------------------------
     def place(self, screen_geo: QRect, dpr: float = 1.0, saved_pos: Optional[list[int]] = None,
-              saved_rect: Optional[Any] = None) -> None:
+              saved_rect: Optional[Any] = None, legacy_rect: bool = False) -> None:
         self._screen_geo = QRect(screen_geo)
         rect = _rect_from_setting(saved_rect) if saved_rect else None
+        if rect is not None and legacy_rect:
+            # pre-compact-layout saved rect (34px slots): keep the position
+            # (bottom edge anchored) but switch to the new compact design size
+            design = self._calc_size()
+            rx, ry, _rw, rh = rect
+            x = rx
+            y = ry + (rh - design.height())
+            screens = self._window_screens() or [self._screen_geo]
+            mw, mh = self._min_size()
+            x, y, w, h = _clamp_rect_to_screens(
+                x, y, design.width(), design.height(), screens, mw, mh)
+            self._user_resized = False
+            self.setGeometry(int(x), int(y), int(w), int(h))
+            return
         if rect is not None:
             # restart: restore the exact saved x/y/w/h, clamped to a monitor
             screens = self._window_screens() or [self._screen_geo]
@@ -2715,16 +2837,23 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     # -- mouse / tooltip ----------------------------------------------------
     def _update_hover(self, pos: QPointF) -> None:
         btn = self.button_at(pos)
-        idx = None if btn is not None else self.slot_at(pos)
-        if btn == self._hover_btn and idx == self._hover_item:
+        idx = None
+        alt_idx = None
+        if btn is not None:
+            tip = self.tooltip_for_button(btn)
+        else:
+            alt_idx = self.alt_at(pos)
+            if alt_idx is not None:
+                tip = self.tooltip_for_alt(alt_idx)
+            else:
+                idx = self.slot_at(pos)
+                tip = self.tooltip_for_slot(idx) if idx is not None else ""
+        if btn == self._hover_btn and idx == self._hover_item and alt_idx == self._hover_alt:
+            # same element: keep the shown tooltip (avoid re-showing every move)
             return
         self._hover_btn = btn
         self._hover_item = idx
-        tip = ""
-        if btn is not None:
-            tip = self.tooltip_for_button(btn)
-        elif idx is not None:
-            tip = self.tooltip_for_slot(idx)
+        self._hover_alt = alt_idx
         if tip:
             self._last_tooltip = tip
             try:
@@ -2742,6 +2871,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     def leaveEvent(self, e):  # noqa: N802
         self._hover_item = None
         self._hover_btn = None
+        self._hover_alt = None
         if not self._resize_edges:
             self.unsetCursor()
         try:
@@ -2829,7 +2959,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
 
-        # --- direction buttons row ---
+        # --- archetype buttons row (left aligned) ---
         m = self._metrics()
         us = float(m["us"])
         btn_font = self._button_font()
@@ -2855,19 +2985,19 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             p.setPen(txt_color)
             p.drawText(_aligned(inner), Qt.AlignCenter, label)
             if is_auto and not selected:
-                # small gold dot = auto recommended 1순위
+                # small gold dot = auto recommended archetype
                 dot = max(1.6, 2.4 * us)
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor("#f2d13a"))
                 p.drawEllipse(QPointF(inner.right() - dot - 1.0, inner.top() + dot + 1.0), dot, dot)
 
-        # --- 6 item slots ---
+        # --- main 6 item slots (left aligned, compact) ---
         states = self.items_state()
         slot = float(m["slot"])
         rad = max(2.0, min(7.0, slot * 0.2))
         slot_font = _ui_font(int(m["slot_font_px"]), True)
         badge_font = _ui_font(int(m["badge_font_px"]), True)
-        br = max(4.0, slot * 0.19)          # badge radius (6.5 at the default 34px slot)
+        br = max(3.0, slot * 0.19)
         inset = max(1.0, slot * 0.06)
         for i, st in enumerate(states):
             box = self._slot_rect(i)
@@ -2921,7 +3051,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 p.setPen(QColor(4, 36, 26))
                 p.drawText(_aligned(QRectF(c.x() - br, c.y() - br, br * 2.0, br * 2.0)), Qt.AlignCenter, "✓")
             order = st["order"]
-            if order:
+            if order and not bought:
                 c = QPointF(box.left() + br * 0.6, box.top() + br * 0.6)
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(242, 209, 58, 255))
@@ -2929,8 +3059,51 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 p.setFont(badge_font)
                 p.setPen(QColor(11, 15, 30))
                 p.drawText(_aligned(QRectF(c.x() - br, c.y() - br, br * 2.0, br * 2.0)), Qt.AlignCenter, str(order))
-        p.end()
 
+        # --- right-side alternatives: divider + 대안 header + reason labels ---
+        alts = self.alternatives
+        if alts:
+            dp = QPen(QColor(255, 255, 255, 52))
+            dp.setWidthF(max(1.0, us))
+            p.setPen(dp)
+            p.drawLine(QPointF(float(m["div_x"]), float(m["band_top"])),
+                       QPointF(float(m["div_x"]), float(m["band_top"]) + float(m["band_h"])))
+            hf = _ui_font(int(m["alt_header_px"]), True)
+            p.setFont(hf)
+            p.setPen(QColor("#9fb0c8"))
+            p.drawText(_aligned(self._alt_header_rect()), Qt.AlignLeft | Qt.AlignVCenter, "대안")
+            alt_font = _ui_font(int(m["alt_font_px"]), False)
+            fm = QFontMetrics(alt_font)
+            for ai, a in enumerate(alts):
+                box = self._alt_icon_rect(ai)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(245, 166, 35, 28))
+                p.drawRoundedRect(box, rad, rad)
+                pm = self.icons.pixmap(int(a["id"])) if self.icons is not None else None
+                if pm is not None and not pm.isNull():
+                    clip = QPainterPath()
+                    clip.addRoundedRect(box.adjusted(2.0, 2.0, -2.0, -2.0), max(1.5, rad - 2.0), max(1.5, rad - 2.0))
+                    p.save()
+                    p.setClipPath(clip)
+                    p.drawPixmap(QRectF(box.adjusted(inset, inset, -inset, -inset)).toRect(), pm)
+                    p.restore()
+                else:
+                    p.setFont(slot_font)
+                    p.setPen(QColor(225, 232, 246))
+                    p.drawText(_aligned(box), Qt.AlignCenter, (a["name"] or str(a["id"]))[:2])
+                hovered = self._hover_alt == ai
+                ap = QPen(QColor(245, 166, 35, 240 if hovered else 170))
+                ap.setWidthF(1.5 if hovered else 1.1)
+                p.setPen(ap)
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(box, rad, rad)
+                trect = self._alt_text_rect(ai)
+                raw = str(a.get("short") or a.get("reason") or "")
+                txt = fm.elidedText(raw, Qt.ElideRight, int(max(1.0, trect.width())))
+                p.setFont(alt_font)
+                p.setPen(QColor("#ffe2a8") if hovered else QColor("#d5dde9"))
+                p.drawText(_aligned(trect), Qt.AlignLeft | Qt.AlignVCenter, txt)
+        p.end()
 
 # ---------------------------------------------------------------------------
 # Toast (#1) — short click-through recognition feedback at the top of the screen
@@ -4799,6 +4972,8 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._render_header()
 
     def _on_push_result(self, ok: bool, message: str) -> None:
+        # Shop item-set reflection stays silent: update the internal status only
+        # (no ToastWindow notification for success/failure/auto reflection).
         if ok:
             self.lcu_status = "ok"
             self._note = message
@@ -4809,14 +4984,13 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self._note = message
             self._note_is_warn = not soft
         self._render_header()
-        self._notify_note()
 
     def push_item_set_now(self) -> None:
+        # Silent: pushes the shop set without any ToastWindow notification.
         sig, item_set = self._current_item_set()
         if item_set is None:
             self._note = "챔피언을 먼저 선택하세요"
             self._note_is_warn = True
-            self._notify_note()
             return
         self._last_queued_sig = sig
         self.lcu_status = "pending"
@@ -4829,7 +5003,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self._note = "LCU 작업이 꺼져 있어요"
             self._note_is_warn = True
         self._render_header()
-        self._notify_note()
 
     # -- overlay rendering --------------------------------------------------
     def _render_card_overlay(self) -> None:
@@ -4916,28 +5089,44 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.card_overlay.configure(self._monitor_rect, self._screen_geo, self._dpr)
         # item bar: restore its saved rect (x/y/w/h) when present, else place
         # inside the overlay monitor — both clamped on-screen inside place()
+        saved_rect = self.settings.get("item_bar_rect")
+        legacy_rect = bool(saved_rect) and int(self.settings.get("item_bar_layout", 1) or 1) < 2
         self.item_bar.place(
             self._screen_geo, self._dpr, self.settings.get("item_bar_pos"),
-            saved_rect=self.settings.get("item_bar_rect"),
+            saved_rect=saved_rect, legacy_rect=legacy_rect,
         )
 
     def _update_item_bar(self) -> None:
         if self._screen_geo is None:
             self._ensure_overlay_screen()
         ch = self.store.champion(self.state.get("champion"))
-        # enemy-composition situational recommendation (kept for threat analysis
-        # + backward-compatible data exposed as `self.situational`)
+        rec = self.directions
+        # Right-side alternative recommendation: situational counter items from
+        # enemy composition, shown ONLY in the bar's right `대안` area with a
+        # short reason (they are no longer build-direction buttons).
         sit: Optional[dict[str, Any]] = None
+        alts: list[dict[str, Any]] = []
         if ch and self.enemies:
             try:
+                main_ids = {int(s["id"]) for s in (rec.get("slots") or [])} if rec else set()
                 sit = situational.recommend_situational(
-                    self.store, champion=ch, owned_items=self.owned_item_ids,
-                    enemies=self.enemies,
+                    self.store, champion=ch,
+                    owned_items=set(self.owned_item_ids) | main_ids,
+                    enemies=self.enemies, max_items=2,
                 )
             except Exception:
                 sit = None
+            if sit:
+                alts = [
+                    {
+                        "id": int(it["id"]), "name": str(it.get("name", "")),
+                        "reason": str(it.get("reason", "")),
+                        "short": str(it.get("short") or it.get("reason", "")),
+                        "axis": str(it.get("axis", "")),
+                    }
+                    for it in (sit.get("items") or [])[:2]
+                ]
         self.situational = sit
-        rec = self.directions
         if rec and ch:
             options = [
                 {"id": o["id"], "label": o["label"], "auto": bool(o.get("auto"))}
@@ -4946,10 +5135,12 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self.item_bar.set_build(
                 rec.get("slots") or [], int(rec.get("steps") or 0), self.owned_item_ids,
                 directions=options, selected=rec.get("selected"), auto=rec.get("auto"),
+                alternatives=alts,
             )
             show = bool(self.item_bar_visible and (rec.get("slots") or []))
         else:
-            self.item_bar.set_build([], 0, self.owned_item_ids, directions=[], selected="", auto="")
+            self.item_bar.set_build([], 0, self.owned_item_ids, directions=[], selected="", auto="",
+                                    alternatives=[])
             show = False
         if show:
             self.item_bar.show_overlay()
@@ -5336,6 +5527,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             # positions + sizes of both overlays survive a restart
             "control_rect": {"x": int(g.x()), "y": int(g.y()), "w": int(g.width()), "h": int(g.height())},
             "item_bar_rect": {"x": int(ib.x()), "y": int(ib.y()), "w": int(ib.width()), "h": int(ib.height())},
+            # layout generation of the item bar: 2 = compact left-aligned slots
+            # (24px) + right-side alternatives; older saved rects migrate once
+            "item_bar_layout": 2,
         })
         pos = self.item_bar.relative_pos()
         if pos:

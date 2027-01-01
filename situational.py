@@ -380,142 +380,54 @@ def analyze_enemies(store: Optional[Any], enemies: Iterable[dict[str, Any]]) -> 
 
 
 # ---------------------------------------------------------------------------
-# Build directions (#2, #4) + dynamic build from owned items (#8)
+# Build archetypes (#2, #4) + dynamic build from owned items (#8)
 # ---------------------------------------------------------------------------
 
 # Every direction button label is <= 6 characters and contains no spaces.
 MAX_DIRECTION_LABEL_LEN = 6
 
+# Build archetype buttons come ONLY from the champion's onnj.gg statistical
+# builds: `default` (the champion's default build with picked augments applied)
+# plus each `builds[].type` the champion actually has (AP / AD / 치명타 / 공속 /
+# 방관 / 탱커).  The old rule-based `~대응` buttons are gone.
 DIRECTION_LABELS: dict[str, str] = {
-    "default": "기본추천",
-    "tank": "탱커대응",
-    "hp": "높은체력대응",
-    "ap": "AP대응",
-    "ad": "AD대응",
-    "crit": "치명타대응",
-    "nuker": "누커대응",
-    "heal": "치감대응",
-    "shield": "보호막대응",
-    "mr": "고마저대응",
+    "default": "기본",
+    "ap": "AP",
+    "ad": "AD",
+    "crit": "치명타",
+    "speed": "공속",
+    "lethality": "방관",
+    "tank": "탱커",
 }
 
 DIRECTION_TITLES: dict[str, str] = {
-    "default": "기본 추천 빌드",
-    "tank": "탱커·방어력/체력 대응",
-    "hp": "높은 체력 대응",
-    "ap": "적 AP 위협 대응 (마법 방어)",
-    "ad": "적 AD 위협 대응 (방어·생존)",
-    "crit": "치명타 대응",
-    "nuker": "누커·암살자 대응 (생존)",
-    "heal": "치유 감소 대응",
-    "shield": "보호막 파괴 대응",
-    "mr": "적 고마법저항 대응 (마법 관통)",
-}
-
-# Which enemy-threat axes each direction answers (used to rank the buttons).
-DIRECTION_AXES: dict[str, tuple[str, ...]] = {
-    "tank": ("armor_tank", "hp_tank"),
-    "hp": ("hp_tank",),
-    "ap": ("ap_threat",),
-    "ad": ("ad_threat", "crit_threat"),
-    "crit": ("crit_threat",),
-    "nuker": ("ap_threat", "ad_threat"),
-    "heal": ("heal_threat",),
-    "shield": ("shield_threat",),
-    "mr": ("mr_stack",),
-}
-
-# Direction-specific core items per role (all IDs exist in data/mayhem_data.json
-# itemNames).  These are listed FIRST after the owned items / fixed augment
-# items, then the champion's default core build fills the remaining slots.
-DIRECTION_ITEM_POOLS: dict[str, dict[str, list[int]]] = {
-    "marksman": {
-        "tank": [3036, 3033, 3153, 6672],
-        "hp": [3153, 3036, 3033, 6672],
-        "ap": [3156, 3139, 6673],
-        "ad": [6673, 3072, 3031],
-        "crit": [6673, 3072, 3031],
-        "nuker": [6673, 3156, 3139],
-        "heal": [3033, 3165, 3075],
-        "shield": [6695, 3036],
-        "mr": [3156, 3139],
-    },
-    "ad_fighter": {
-        "tank": [3071, 6694, 3036, 6333],
-        "hp": [3153, 6692, 3071, 6333],
-        "ap": [3156, 3053, 3814],
-        "ad": [6333, 3053, 3814],
-        "crit": [6333, 3053, 6673],
-        "nuker": [3814, 3053, 3156],
-        "heal": [3033, 3165],
-        "shield": [6695, 6694],
-        "mr": [3156, 3053, 8020],
-    },
-    "ap_mage": {
-        "tank": [6653, 3135, 3137],
-        "hp": [6653, 3135, 3089],
-        "ap": [3102, 3157, 3116],
-        "ad": [3157, 3102, 6657],
-        "crit": [3157, 3102],
-        "nuker": [3157, 3102, 6657],
-        "heal": [3165, 123430],
-        "shield": [3165, 3135],
-        "mr": [3135, 3137, 3089],
-    },
-    "tank": {
-        "tank": [6665, 3068, 3084],
-        "hp": [6665, 3084, 3083],
-        "ap": [2504, 4401, 3065, 8020],
-        "ad": [3143, 3110, 3075, 3742],
-        "crit": [3143, 3110, 3075],
-        "nuker": [2504, 6665, 3110],
-        "heal": [3075, 3068],
-        "shield": [2504, 3110],
-        "mr": [2504, 4401, 3065, 8020],
-    },
-    "enchanter": {
-        "tank": [3165, 3107, 3222],
-        "hp": [3165, 3107],
-        "ap": [3222, 3190, 3102, 2065],
-        "ad": [3190, 3107, 3222],
-        "crit": [3190, 3107],
-        "nuker": [3222, 3190, 3102],
-        "heal": [3165, 3190],
-        "shield": [3190, 3222],
-        "mr": [3190, 3222, 3065],
-    },
-}
-
-# Directions always offered (in this order) when there is no enemy data yet.
-ROLE_DEFAULT_DIRECTIONS: dict[str, list[str]] = {
-    "marksman": ["tank", "hp", "nuker"],
-    "ad_fighter": ["tank", "hp", "ap"],
-    "ap_mage": ["mr", "hp", "tank"],
-    "tank": ["ap", "ad", "heal"],
-    "enchanter": ["ap", "heal", "shield"],
+    "default": "챔피언 기본·증강 반영 통계 빌드",
+    "ap": "onnj.gg AP 통계 빌드",
+    "ad": "onnj.gg AD 통계 빌드",
+    "crit": "onnj.gg 치명타 통계 빌드",
+    "speed": "onnj.gg 공속 통계 빌드",
+    "lethality": "onnj.gg 방관 통계 빌드",
+    "tank": "onnj.gg 탱커 통계 빌드",
 }
 
 
 def direction_label(direction: str) -> str:
-    return DIRECTION_LABELS.get(str(direction), "기본추천")
+    return DIRECTION_LABELS.get(str(direction), DIRECTION_LABELS["default"])
 
 
-def direction_score(direction: str, an: dict[str, Any]) -> float:
-    """How strongly the enemy composition calls for one build direction."""
-    norm = (an or {}).get("norm") or {}
-    if direction == "nuker":
-        top = (an or {}).get("top_enemy")
-        total = float((an or {}).get("total_threat") or 0.0)
-        if top and total > 0 and str(top.get("role")) in ("ap_mage", "ad_fighter", "marksman"):
-            return round(float(top.get("threat", 0.0)) / total, 3)
-        return 0.0
-    axes = DIRECTION_AXES.get(direction, ())
-    if not axes:
-        return 0.0
-    vals = [float(norm.get(k, 0.0) or 0.0) for k in axes]
-    if direction in ("ad", "tank"):
-        return round(max(vals), 3)
-    return round((sum(vals) / len(vals)) + 0.5 * max(vals), 3)
+def direction_title(direction: str) -> str:
+    return DIRECTION_TITLES.get(str(direction), DIRECTION_TITLES["default"])
+
+
+def archetype_ids(champion: Optional[dict[str, Any]]) -> list[str]:
+    """`기본` + every distinct `builds[].type` the champion has in onnj.gg data."""
+    ids = ["default"]
+    if isinstance(champion, dict):
+        for b in champion.get("builds") or []:
+            t = str(b.get("type") or "")
+            if t and t not in ids and t in DIRECTION_LABELS:
+                ids.append(t)
+    return ids
 
 
 def infer_build_type(champion: Optional[dict[str, Any]], owned_items: Iterable[int]) -> Optional[str]:
@@ -557,22 +469,6 @@ def infer_build_type(champion: Optional[dict[str, Any]], owned_items: Iterable[i
     return best if scores[best] > 0 else None
 
 
-def _direction_specific_items(role: str, direction: str, an: dict[str, Any], has_enemy_data: bool) -> list[int]:
-    items = [int(x) for x in DIRECTION_ITEM_POOLS.get(role, {}).get(direction, ())]
-    if has_enemy_data:
-        axes = set(DIRECTION_AXES.get(direction, ()))
-        if direction == "crit":
-            axes.add("ad_threat")
-        if direction == "tank":
-            axes.add("mixed")
-        for rule in _rules_for_role(role, an):
-            if str(rule.get("axis")) in axes:
-                for it in rule.get("items", []):
-                    if int(it) not in items:
-                        items.append(int(it))
-    return items
-
-
 def build_direction_options(
     store: Any,
     *,
@@ -586,18 +482,20 @@ def build_direction_options(
     slot_count: int = 6,
     max_options: int = 5,
 ) -> dict[str, Any]:
-    """Multiple selectable build directions + the dynamic 6-slot item plan (#2/#4/#8).
+    """onnj.gg build-archetype buttons + the dynamic 6-slot item plan (#2/#4/#8).
 
-    * Always offers `기본추천` plus 3-4 enemy/role-relevant direction buttons
-      whose labels are <= 6 characters with no spaces (e.g. `탱커대응`,
-      `높은체력대응`, `누커대응`, `AP대응`, `치감대응`).
-    * `auto` is the auto-recommended direction (1순위) — the user's explicit
-      `selected` direction always wins and stays highlighted.
+    * The button row is 100% onnj.gg statistics: `기본` (the champion's default
+      / augment-reflected build) plus ONLY the `builds[].type` values the
+      champion actually has (`AP`, `AD`, `치명타`, `공속`, `방관`, `탱커`).
+      No rule-based `~대응` buttons exist any more; a champion with no builds
+      simply shows the single `기본` button.
+    * `auto` is the recommended archetype: the build type inferred from the
+      items already bought (when it is one of the champion's archetypes),
+      otherwise `기본`. The user's explicit `selected` archetype always wins
+      and stays highlighted.
     * Already owned completed items are pinned at the FRONT of the 6 slots as
       보유 완료; they are never recommended again and any item sharing an
       `EXCLUSIVE_GROUPS` group with an owned item is excluded everywhere.
-    * The champion's build type is inferred from owned items when no explicit
-      build type is set (e.g. tank items → tank build).
     """
     picks_l = [_to_int(p) for p in (picks or ()) if _to_int(p) > 0]
     owned_all = [_to_int(x) for x in (owned_items or ()) if _to_int(x) > 0]
@@ -615,63 +513,18 @@ def build_direction_options(
         else (role if role in ROLE_LABELS else "ad_fighter")
     )
     an = analyze_enemies(store, enemy_list)
-    eff_build_type = build_type or infer_build_type(champion, owned_known)
 
-    base_ids: list[int] = []
-    builds_raw: list[dict[str, Any]] = []
-    weapon: Optional[dict[str, Any]] = None
-    if isinstance(champion, dict):
-        builds_raw = engine.build_for_picks(champion, picks_l, eff_build_type)
-        if builds_raw:
-            base_ids = [_to_int(x) for x in builds_raw[0].get("items", [])]
-            weapon = builds_raw[0].get("weapon")
-
-    fixed_ids: list[int] = []
-    for p in picks_l:
-        for it in engine.AUGMENT_ITEMS.get(p, []):
-            if int(it) not in fixed_ids:
-                fixed_ids.append(int(it))
-    if 3081 in picks_l and isinstance(champion, dict):
-        w = champion.get("weapon") or {}
-        for it in (w.get("items") or [])[:1]:
-            if _to_int(it) not in fixed_ids:
-                fixed_ids.append(_to_int(it))
-    fixed_ids = engine.filter_exclusive([], fixed_ids)
-
-    # ---- rank direction buttons ----
-    scores = {d: direction_score(d, an) for d in DIRECTION_AXES}
-    role_defaults = list(ROLE_DEFAULT_DIRECTIONS.get(my_role, ["tank", "hp", "ap"]))
-    if has_enemy_data:
-        ranked = sorted(
-            [d for d in DIRECTION_AXES if scores.get(d, 0.0) >= 0.20],
-            key=lambda d: (-scores[d], list(DIRECTION_AXES).index(d)),
-        )
-        chosen = ranked[: max(0, int(max_options) - 2)]
-        for d in role_defaults + list(DIRECTION_AXES):
-            if len(chosen) >= max(0, int(max_options) - 2):
-                break
-            if d not in chosen:
-                chosen.append(d)
-    else:
-        chosen = role_defaults[: max(0, int(max_options) - 2)]
-    if not chosen:
-        chosen = ["tank"]
-    option_ids = ["default"] + chosen
-    if selected and selected in DIRECTION_LABELS and selected not in option_ids:
-        if len(option_ids) < int(max_options):
-            option_ids.append(selected)
-        else:
-            option_ids[-1] = selected
-    default_score = 0.45 if has_enemy_data else 1.0
-    option_scores = {"default": default_score, **{d: float(scores.get(d, 0.0)) for d in option_ids if d != "default"}}
-    auto = max(option_ids, key=lambda d: (option_scores.get(d, 0.0), -option_ids.index(d)))
+    option_ids = archetype_ids(champion)
+    if len(option_ids) > int(max_options):
+        option_ids = option_ids[: int(max_options)]
+    inferred = infer_build_type(champion, owned_known)
+    auto = inferred if (inferred and inferred in option_ids and inferred != "default") else "default"
     if selected in option_ids:
         sel = str(selected)
-    elif not selected:
-        # No explicit choice yet → show the auto-recommended 1순위 direction.
-        sel = auto
+    elif build_type and build_type in option_ids and build_type != "default":
+        sel = str(build_type)
     else:
-        sel = "default"
+        sel = auto
 
     fallback: list[int] = []
     if isinstance(champion, dict):
@@ -688,7 +541,7 @@ def build_direction_options(
             for it in b.get("fill") or []:
                 fallback.append(_to_int(it))
 
-    def assemble(direction: str) -> list[dict[str, Any]]:
+    def assemble(direction: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         slots: list[dict[str, Any]] = []
         seen: list[int] = []
 
@@ -709,14 +562,15 @@ def build_direction_options(
 
         for iid in owned_known:
             push(iid, True)
-        if direction == "default":
-            sources = [fixed_ids, base_ids]
-        else:
-            sources = [fixed_ids, _direction_specific_items(my_role, direction, an, has_enemy_data), base_ids]
-        sources.append(fallback)
-        for src in sources:
-            for iid in src:
+        raw: list[dict[str, Any]] = []
+        if isinstance(champion, dict):
+            bt = None if direction == "default" else direction
+            raw = engine.build_for_picks(champion, picks_l, bt)
+            base_ids = [_to_int(x) for x in (raw[0].get("items") or [])] if raw else []
+            for iid in base_ids:
                 push(iid, False)
+        for iid in fallback:
+            push(iid, False)
 
         order = 0
         chips: list[dict[str, Any]] = []
@@ -731,34 +585,37 @@ def build_direction_options(
                 "order": None if s["owned"] else order,
                 "dim": False,
             })
-        return chips
+        return chips, raw
 
     options: list[dict[str, Any]] = []
     selected_chips: list[dict[str, Any]] = []
+    selected_raw: list[dict[str, Any]] = []
     for did in option_ids:
-        chips = assemble(did)
+        chips, raw = assemble(did)
         rem = [c["id"] for c in chips if not c["owned"]]
         if did == sel:
             selected_chips = chips
+            selected_raw = raw
         options.append({
             "id": did,
             "label": DIRECTION_LABELS.get(did, did),
             "title": DIRECTION_TITLES.get(did, did),
-            "score": round(float(option_scores.get(did, 0.0)), 3),
             "auto": did == auto,
             "items": rem,
             "slots": [c["id"] for c in chips],
             "steps": sum(1 for c in chips if not c["owned"]),
             "reason": DIRECTION_TITLES.get(did, did),
+            "build_type": None if did == "default" else did,
         })
 
     remaining = [c["id"] for c in selected_chips if not c["owned"]]
     steps = len(remaining)
-    weapon_hint = engine.weapon_hint(builds_raw, store.item_names) if (store is not None and builds_raw) else None
+    weapon = selected_raw[0].get("weapon") if selected_raw else None
+    weapon_hint = engine.weapon_hint(selected_raw, store.item_names) if (store is not None and selected_raw) else None
     return {
         "role": my_role,
         "role_label": ROLE_LABELS.get(my_role, my_role),
-        "build_type": eff_build_type,
+        "build_type": None if sel == "default" else sel,
         "auto": auto,
         "selected": sel,
         "options": options,
@@ -772,7 +629,6 @@ def build_direction_options(
         "labels": an["labels"],
         "has_enemies": has_enemy_data,
     }
-
 
 # ---------------------------------------------------------------------------
 # In-game view helpers (#7 page 2): enemy summary + short tips
@@ -849,9 +705,9 @@ def ingame_tips(
     traits = list(es.get("traits") or [])
     enemy_tips: list[str] = []
     if any("치유" in t for t in traits):
-        enemy_tips.append("적 치유가 강해요 — 치감대응 방향의 아이템을 먼저 올리세요")
+        enemy_tips.append("적 치유가 강해요 — 오른쪽 대안 추천의 치감 아이템을 먼저 올리세요")
     if any("보호막" in t for t in traits):
-        enemy_tips.append("적 보호막이 있어요 — 보호막대응 방향을 고려하세요")
+        enemy_tips.append("적 보호막이 있어요 — 오른쪽 대안 추천의 보호막 파괴 아이템을 고려하세요")
     if any("치명타" in t for t in traits):
         enemy_tips.append("적 치명타가 커요 — 방어력 위주로 버티세요")
     elif float(es.get("ap_share") or 0.0) >= 0.62 and es.get("count"):
@@ -859,15 +715,15 @@ def ingame_tips(
     elif float(es.get("ad_share") or 0.0) >= 0.62 and es.get("count"):
         enemy_tips.append("적 AD 비중이 높아요 — 방어력 위주로 버티세요")
     if not enemy_tips and es.get("count"):
-        enemy_tips.append(f"적 조합: {es.get('damage') or '혼합'} — 방향 버튼으로 템트리를 바꿀 수 있어요")
+        enemy_tips.append(f"적 조합: {es.get('damage') or '혼합'} — 오른쪽 대안 추천을 확인하세요")
     if not es.get("count"):
-        enemy_tips.append("게임이 시작되면 적 조합에 맞춰 방향 버튼이 자동 정렬돼요")
+        enemy_tips.append("게임이 시작되면 적 조합에 맞춰 오른쪽 대안 추천이 표시돼요")
     other: list[str] = []
     remaining = list(d.get("remaining") or [])
     if remaining and store is not None:
         other.append(f"다음 추천 아이템: {store.item_name(remaining[0])}")
     elif owned_items:
-        other.append("추천 아이템을 모두 갖췄어요 — 방향을 바꿔 나머지 칸을 채우세요")
+        other.append("추천 아이템을 모두 갖췄어요 — 아키타입 버튼으로 나머지 칸을 채우세요")
     if not picks:
         other.append("증강을 고르면 시너지에 맞춰 템트리가 자동으로 바뀝니다")
     # 1 enemy-driven tip, then the actionable next-item tip, then the rest
@@ -880,9 +736,25 @@ def ingame_tips(
 # ---------------------------------------------------------------------------
 
 
-def _rule(axis: str, score: float, items: list[int], reason: str, take: int = 1) -> dict[str, Any]:
+_SHORT_REASONS: dict[str, str] = {
+    "heal_threat": "치유↑ · 치감",
+    "armor_tank": "고방어 · 관통",
+    "hp_tank": "고체력 · 비례피해",
+    "ap_threat": "AP↑ · 마저",
+    "ad_threat": "AD↑ · 방어",
+    "crit_threat": "치명타↑ · 방어",
+    "shield_threat": "보호막↑ · 파괴",
+    "mr_stack": "고마저 · 마관",
+    "mixed": "혼합 · 균형방어",
+    "base": "기본 방어·유틸",
+}
+
+
+def _rule(axis: str, score: float, items: list[int], reason: str, take: int = 1,
+          short: Optional[str] = None) -> dict[str, Any]:
     return {"axis": axis, "score": float(score), "items": [int(i) for i in items],
-            "reason": reason, "take": int(take)}
+            "reason": reason, "short": str(short or _SHORT_REASONS.get(axis, reason)),
+            "take": int(take)}
 
 
 def _rules_for_role(role: str, an: dict[str, Any]) -> list[dict[str, Any]]:
@@ -901,54 +773,54 @@ def _rules_for_role(role: str, an: dict[str, Any]) -> list[dict[str, Any]]:
 
     if role == "marksman":
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처"))
+            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치유↑ · 치감"))
         if norm["armor_tank"] >= 0.35:
-            rules.append(_rule("armor_tank", armor, [3036], "적 방어력이 높아요 — 방어구 관통"))
+            rules.append(_rule("armor_tank", armor, [3036], "적 방어력이 높아요 — 방어구 관통", short="고방어 · 관통"))
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [3153], "적 체력이 높아요 — 현재 체력 비례 피해"))
+            rules.append(_rule("hp_tank", hp, [3153], "적 체력이 높아요 — 현재 체력 비례 피해", short="고체력 · 비례피해"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3156, 3139], "적 AP 위협이 커요 — 마법 방어", take=2))
+            rules.append(_rule("ap_threat", ap, [3156, 3139], "적 AP 위협이 커요 — 마법 방어", take=2, short="AP↑ · 마저"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [6673, 3072], "적 AD·암살 위협이 커요 — 생존", take=2))
+            rules.append(_rule("ad_threat", max(ad, crit), [6673, 3072], "적 AD·암살 위협이 커요 — 생존", take=2, short="AD↑ · 생존"))
     elif role == "ad_fighter":
         if norm["armor_tank"] >= 0.35:
-            rules.append(_rule("armor_tank", armor, [3071, 6694], "적 방어력이 높아요 — 방어력 감소/관통", take=2))
+            rules.append(_rule("armor_tank", armor, [3071, 6694], "적 방어력이 높아요 — 방어력 감소/관통", take=2, short="고방어 · 관통"))
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [3153, 6692], "적 체력이 높아요 — 현재 체력 비례 피해", take=2))
+            rules.append(_rule("hp_tank", hp, [3153, 6692], "적 체력이 높아요 — 현재 체력 비례 피해", take=2, short="고체력 · 비례피해"))
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처"))
+            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치유↑ · 치감"))
         if norm["shield_threat"] >= 0.20:
-            rules.append(_rule("shield_threat", shield, [6695], "적 보호막이 강해요 — 보호막 파괴"))
+            rules.append(_rule("shield_threat", shield, [6695], "적 보호막이 강해요 — 보호막 파괴", short="보호막↑ · 파괴"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3156, 3053], "적 AP 위협이 커요 — 마법 방어/생명선", take=2))
+            rules.append(_rule("ap_threat", ap, [3156, 3053], "적 AP 위협이 커요 — 마법 방어/생명선", take=2, short="AP↑ · 마저"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [6333], "적 AD 위협이 커요 — 피해 분산"))
+            rules.append(_rule("ad_threat", max(ad, crit), [6333], "적 AD 위협이 커요 — 피해 분산", short="AD↑ · 분산"))
     elif role == "ap_mage":
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [6653], "적 체력이 높아요 — 최대 체력 비례 피해"))
+            rules.append(_rule("hp_tank", hp, [6653], "적 체력이 높아요 — 최대 체력 비례 피해", short="고체력 · 비례피해"))
         if norm["mr_stack"] >= 0.35:
-            rules.append(_rule("mr_stack", mr, [3135, 3137], "적 마법 저항력이 높아요 — 마법 관통", take=2))
+            rules.append(_rule("mr_stack", mr, [3135, 3137], "적 마법 저항력이 높아요 — 마법 관통", take=2, short="고마저 · 마관"))
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소"))
+            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치유↑ · 치감"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3102], "적 AP·누커가 많아요 — 주문 방어막"))
+            rules.append(_rule("ap_threat", ap, [3102], "적 AP·누커가 많아요 — 주문 방어막", short="AP↑ · 마저"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [3157], "적 AD·암살 위협이 커요 — 존야"))
+            rules.append(_rule("ad_threat", max(ad, crit), [3157], "적 AD·암살 위협이 커요 — 존야", short="AD↑ · 존야"))
     elif role == "tank":
         if norm["ap_threat"] >= 0.30:
-            rules.append(_rule("ap_threat", ap, [2504, 4401, 3065], "적 AP가 잘 컸어요 — 마법 저항", take=3))
+            rules.append(_rule("ap_threat", ap, [2504, 4401, 3065], "적 AP가 잘 컸어요 — 마법 저항", take=3, short="AP↑ · 마저"))
         if norm["ad_threat"] >= 0.30 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [3143, 3110], "적 AD·치명타가 잘 컸어요 — 방어력", take=2))
+            rules.append(_rule("ad_threat", max(ad, crit), [3143, 3110], "적 AD·치명타가 잘 컸어요 — 방어력", take=2, short="AD·치명타↑ · 방어"))
         if norm["heal_threat"] >= 0.20 and (norm["ad_threat"] >= 0.20 or norm["crit_threat"] >= 0.20):
-            rules.append(_rule("heal_threat", heal, [3075], "적 치유·AD가 강해요 — 가시 갑옷"))
+            rules.append(_rule("heal_threat", heal, [3075], "적 치유·AD가 강해요 — 가시 갑옷", short="치유·AD↑ · 가시"))
         if norm["ap_threat"] >= 0.25 and norm["ad_threat"] >= 0.25:
-            rules.append(_rule("mixed", min(ap, ad), [6665], "적 AP·AD가 섞여 있어요 — 혼합 방어"))
+            rules.append(_rule("mixed", min(ap, ad), [6665], "적 AP·AD가 섞여 있어요 — 혼합 방어", short="혼합 · 균형방어"))
     elif role == "enchanter":
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소"))
+            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치유↑ · 치감"))
         if norm["ap_threat"] >= 0.35:
-            rules.append(_rule("ap_threat", ap, [3222, 3190], "적 AP·군중제어 위협 — 아군 보호", take=2))
-        rules.append(_rule("base", 0.0, [3107], "기본 방어·유틸"))
+            rules.append(_rule("ap_threat", ap, [3222, 3190], "적 AP·군중제어 위협 — 아군 보호", take=2, short="AP↑ · 아군 보호"))
+        rules.append(_rule("base", 0.0, [3107], "기본 방어·유틸", short="기본 방어·유틸"))
     rules.sort(key=lambda r: -r["score"])
     return rules
 
@@ -1035,6 +907,7 @@ def recommend_situational(
                 "id": iid,
                 "name": store.item_name(iid),
                 "reason": rule["reason"],
+                "short": rule.get("short") or rule["reason"],
                 "axis": rule["axis"],
             })
             got += 1

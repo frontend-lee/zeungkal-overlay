@@ -537,11 +537,15 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.directions["selected"], "default")
         self.assertEqual(w.directions["auto"], "default")
         labels = [o["label"] for o in w.directions["options"]]
-        self.assertGreaterEqual(len(labels), 4)
+        # onnj.gg archetypes only: 기본 + the champion's builds[].type (Jinx: 치명타, 방관)
+        self.assertEqual(labels[0], "기본")
+        self.assertGreaterEqual(len(labels), 1)
         self.assertLessEqual(len(labels), 5)
+        self.assertEqual(labels[1:], ["치명타", "방관"])
         for lab in labels:
             self.assertLessEqual(len(lab), 6)
             self.assertNotIn(" ", lab)
+            self.assertNotIn("대응", lab)
 
         def enemy(champ, level, item_ids, k, d, a):
             c = store.champion(champ)
@@ -585,28 +589,47 @@ class OverlaySmokeTests(unittest.TestCase):
         for opt in rec["options"]:
             self.assertLessEqual(len(opt["label"]), 6)
             self.assertNotIn(" ", opt["label"])
+            self.assertNotIn("대응", opt["label"])
             self.assertNotIn(3036, opt["items"])
             self.assertNotIn(3033, opt["items"])
             self.assertFalse(overlay.engine.exclusive_conflict(
                 [3036] + list(opt["items"]), ignore_duplicates=True), opt["label"])
-        # enemy-driven auto 1순위 direction is highlighted & selected
-        self.assertNotEqual(rec["auto"], "default")
+        # archetypes are 기본 + Jinx's onnj.gg builds only (no rule-based ~대응)
+        self.assertEqual([o["id"] for o in rec["options"]], ["default", "crit", "lethality"])
+        for opt in rec["options"]:
+            self.assertIn(opt["label"], ("기본", "치명타", "방관", "AP", "AD", "공속", "탱커"))
+        # owned 3036 points at Jinx's crit build → auto/selected crit
+        self.assertEqual(rec["auto"], "crit")
         self.assertEqual(rec["selected"], rec["auto"])
         bar = w.item_bar
         btn_states = bar.direction_buttons_state()
         self.assertEqual([b["label"] for b in btn_states], [o["label"] for o in rec["options"]])
         self.assertTrue(any(b["auto"] for b in btn_states))
         self.assertTrue(next(b for b in btn_states if b["auto"])["selected"])
-        # #3: the mini bar is ONLY buttons + 6 item slots (no hint row, no header)
-        self.assertEqual(bar.height(), bar.PAD + bar.BTN_H + bar.BTN_GAP + bar.SLOT + bar.PAD)
+        # 6 compact main slots (left aligned) + right-side 대안 area with reasons
+        self.assertEqual(len(bar.items_state()), 6)
+        self.assertLessEqual(bar.SLOT, 25)
         self.assertTrue(bar.items_state()[0]["bought"])
         self.assertEqual(bar.items_state()[0]["id"], 3036)
-        self.assertEqual(bar.tooltip_for_slot(0), "도미닉 경의 인사\n보유 완료")
+        self.assertEqual(bar.tooltip_for_slot(0), "도미닉 경의 인사")
+        alts = bar.alt_state()
+        self.assertTrue(alts, "expected right-side 대안 recommendations")
+        self.assertLessEqual(len(alts), 2)
+        for a in alts:
+            self.assertTrue(a["reason"])
+            self.assertTrue(a["short"])
+            self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right())
+            self.assertIn(a["reason"], bar.tooltip_for_alt(alts.index(a)))
+        # the bar grew in height for the stacked alt rows but stays only buttons+slots+대안
+        self.assertEqual(bar.height(), bar.PAD + bar.BTN_H + bar.BTN_GAP
+                         + max(bar.SLOT, len(alts) * bar.SLOT + (len(alts) - 1) * bar.ALT_ROW_GAP) + bar.PAD)
 
-        # user presses another direction button → selection persists, ONLY the
+        # user presses another archetype button → selection persists, ONLY the
         # remaining slots are recalculated (#4/#8)
         before = [(s["id"], s["owned"], s["order"]) for s in rec["slots"]]
-        alt = next(o for o in rec["options"] if o["id"] != rec["auto"])
+        alt = next(o for o in rec["options"] if o["slots"] != [s["id"] for s in rec["slots"]])
+        self.assertEqual(alt["id"], "lethality")
+        sig_before, set_before = w._current_item_set()
         w.item_bar.direction_clicked.emit(alt["id"])
         self._pump()
         self.assertEqual(w.directions["selected"], alt["id"])
@@ -614,6 +637,11 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(after[0], before[0])            # owned item stays pinned
         self.assertNotEqual(after[1:], before[1:])       # remaining slots recalculated
         self.assertEqual(len(after), 6)
+        # the selected onnj.gg archetype also drives the LCU shop item set
+        sig_after, set_after = w._current_item_set()
+        self.assertNotEqual(sig_before, sig_after)
+        self.assertIsNotNone(set_after)
+        self.assertEqual(set_after["uid"], overlay.engine.ITEM_SET_UID)
 
         # #7 page 2 (인게임 뷰): enemy summary + selected direction + owned/next + tips
         ing = w.ingame_view
@@ -641,14 +669,17 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.owned_item_ids, set())
         self.assertIn("대기", w.ingame_view.enemy_label.text())
 
-        # in-game again without enemy data: no enemy data → default stays auto,
-        # the role's default direction buttons are offered
+        # in-game again without enemy data: only onnj.gg archetypes remain and
+        # the right-side 대안 area disappears (no enemies → nothing situational)
         w.apply_live_update({**live, "owned_item_ids": [], "enemies": [], "game_time": 30.0})
         self._pump()
         self.assertEqual(w.directions["auto"], "default")
-        self.assertEqual(w.directions["selected"], "default")
-        self.assertGreaterEqual(len(w.directions["options"]), 4)
-        self.assertTrue(all(len(o["label"]) <= 6 for o in w.directions["options"]))
+        self.assertEqual(w.directions["selected"], "lethality")  # manual choice persisted
+        self.assertEqual([o["label"] for o in w.directions["options"]], ["기본", "치명타", "방관"])
+        self.assertTrue(all("대응" not in o["label"] for o in w.directions["options"]))
+        self.assertEqual(w.item_bar.alt_state(), [])
+        self.assertEqual(w.item_bar.height(), w.item_bar.PAD + w.item_bar.BTN_H
+                         + w.item_bar.BTN_GAP + w.item_bar.SLOT + w.item_bar.PAD)
 
 
 
@@ -664,9 +695,9 @@ class OverlaySmokeTests(unittest.TestCase):
             {"id": 3083, "name": "경계의 와드", "order": 4},
         ]
         directions = [
-            {"id": "default", "label": "기본추천", "auto": True},
-            {"id": "tank", "label": "탱커대응", "auto": False},
-            {"id": "hp", "label": "높은체력대응", "auto": False},
+            {"id": "default", "label": "기본", "auto": True},
+            {"id": "tank", "label": "탱커", "auto": False},
+            {"id": "ad", "label": "AD", "auto": False},
         ]
         bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
                       selected="default", auto="default")
@@ -684,7 +715,7 @@ class OverlaySmokeTests(unittest.TestCase):
             self.assertFalse(hasattr(bar, gone), gone)
         self.assertEqual(bar.height(), bar.PAD + bar.BTN_H + bar.BTN_GAP + bar.SLOT + bar.PAD)
         btns = bar.direction_buttons_state()
-        self.assertEqual([b["label"] for b in btns], ["기본추천", "탱커대응", "높은체력대응"])
+        self.assertEqual([b["label"] for b in btns], ["기본", "탱커", "AD"])
         self.assertTrue(btns[0]["selected"])
         self.assertTrue(btns[0]["auto"])
         self.assertFalse(btns[1]["selected"])
@@ -701,15 +732,20 @@ class OverlaySmokeTests(unittest.TestCase):
         bar.mousePressEvent(ev)
         self.assertEqual(connected, ["tank"])
         self.assertIsNone(bar._drag)
-        # #3 tooltips: exact Korean item name + 보유/추천 status on hover
+        # tooltips: exact Korean item name ONLY (no 순번/보유/추천 text)
         self.assertTrue(bar.hasMouseTracking())
-        self.assertEqual(bar.tooltip_for_slot(0), "발걸음 분쇄기\n보유 완료")
-        self.assertEqual(bar.tooltip_for_slot(2), "도미닉 경의 인사\n추천 1순번")
+        self.assertEqual(bar.tooltip_for_slot(0), "발걸음 분쇄기")
+        self.assertEqual(bar.tooltip_for_slot(2), "도미닉 경의 인사")
+        for i in range(4):
+            tip = bar.tooltip_for_slot(i)
+            self.assertNotIn("순번", tip)
+            self.assertNotIn("추천", tip)
+            self.assertNotIn("보유", tip)
         self.assertIn("자동 추천 1순위", bar.tooltip_for_button("default"))
         slot2 = bar._slot_rect(2)
         bar._update_hover(slot2.center())
         self.assertEqual(bar._hover_item, 2)
-        self.assertTrue(bar._last_tooltip.startswith("도미닉 경의 인사"))
+        self.assertEqual(bar._last_tooltip, "도미닉 경의 인사")
         bar._update_hover(btns[0]["rect"].center())
         self.assertIsNone(bar._hover_item)
         self.assertEqual(bar._hover_btn, "default")
@@ -887,28 +923,35 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertNotEqual(sig, sig2)
         self.assertEqual(item_set2["title"], "[ARAM Mayhem] 가렌")
         # without a live worker the status stays pending and the note explains why
+        w.toast.finish_now()
+        before_toast = w.toast.toast_text()
         w.push_item_set_now()
         self.assertEqual(w.lcu_status, "pending")
         self.assertIn("LCU", w._note or "")
-        # ...and now surfaces as a toast instead of the removed footer
-        self.assertIn("LCU", w.toast.toast_text())
-        # worker results drive the internal status (the UI no longer shows a status line)
+        # shop-set reflection is SILENT: no ToastWindow notification
+        self.assertFalse(w.toast.isVisible())
+        self.assertEqual(w.toast.toast_text(), before_toast)
+        # worker results drive the internal status only (no toast either)
         w._on_push_result(True, "LCU 상점 세트 반영됨")
         self.assertEqual(w.lcu_status, "ok")
         self.assertIn("반영됨", w._note or "")
-        self.assertIn("반영됨", w.toast.toast_text())
+        self.assertFalse(w.toast.isVisible())
         w._on_push_result(False, "LoL 클라이언트를 찾지 못했습니다")
         self.assertEqual(w.lcu_status, "idle")
+        self.assertFalse(w.toast.isVisible())
         w._on_push_result(False, "상점 세트 쓰기 실패 (HTTP 500)")
         self.assertEqual(w.lcu_status, "fail")
         self.assertIn("실패", w._note or "")
+        self.assertFalse(w.toast.isVisible())
+        self.assertEqual(w.toast.toast_text(), before_toast)
         self.assertFalse(hasattr(w, "lcu_label"))
         self.assertFalse(hasattr(w, "footer"))
-        # no champion → no item set
+        # no champion → no item set (still no toast)
         w.reset_all()
         self.assertEqual(w._current_item_set(), (None, None))
         w.push_item_set_now()
         self.assertIn("챔피언", w._note or "")
+        self.assertFalse(w.toast.isVisible())
     # ------------------------------------------------------------------ 11
     def test_11_control_window_three_pages_and_hidden_settings(self):
         w = self.win
@@ -1056,7 +1099,10 @@ class OverlaySmokeTests(unittest.TestCase):
         idx = next(i for i, s in enumerate(st) if s["id"] is not None)
         bar._update_hover(bar._slot_rect(idx).center())
         tip = bar._last_tooltip
-        self.assertTrue(tip.startswith(st[idx]["name"]), (tip, st[idx]))
+        self.assertEqual(tip, st[idx]["name"], (tip, st[idx]))
+        self.assertNotIn("순번", tip)
+        self.assertNotIn("추천", tip)
+        self.assertNotIn("보유", tip)
         bar.leaveEvent(None)
         self.assertIsNone(bar._hover_item)
 

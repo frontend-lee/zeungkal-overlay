@@ -149,6 +149,29 @@ class UiDietTests(unittest.TestCase):
         # no screens at all → only the minimum size applies
         self.assertEqual(overlay._clamp_rect_to_screens(-9, -9, 10, 10, [], 120, 80), (-9, -9, 120, 80))
 
+    def test_screen_rects_use_full_geometry_including_taskbar_area(self):
+        """Bounds use geometry() (whole monitor, taskbar included), never availableGeometry()."""
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        self.assertIsNotNone(app)
+        screens = overlay._screen_rects()
+        geos = [s.geometry() for s in app.screens()]
+        self.assertTrue(screens)
+        self.assertEqual(
+            [(r.x(), r.y(), r.width(), r.height()) for r in screens],
+            [(g.x(), g.y(), g.width(), g.height()) for g in geos],
+        )
+        # a window can be placed right down to the monitor's bottom edge (the
+        # taskbar strip) and is still clamped so it cannot leave the monitor
+        scr = screens[0]
+        x, y, w, h = overlay._clamp_rect_to_screens(
+            scr.x() + 30, scr.y() + scr.height() - 15, 200, 120, screens)
+        self.assertEqual((x, w, h), (scr.x() + 30, 200, 120))
+        self.assertEqual(y + h, scr.y() + scr.height())
+        x2, y2, _w2, _h2 = overlay._clamp_rect_to_screens(
+            scr.x() + 30, scr.y() + scr.height() + 5000, 200, 120, screens)
+        self.assertEqual(y2 + h, scr.y() + scr.height())
+
     def test_rect_from_setting_parses_dict_list_and_rejects_garbage(self):
         self.assertEqual(overlay._rect_from_setting({"x": 1, "y": 2, "w": 3, "h": 4}), (1, 2, 3, 4))
         self.assertEqual(overlay._rect_from_setting([5, 6, 7, 8]), (5, 6, 7, 8))
@@ -213,6 +236,23 @@ class UiDietTests(unittest.TestCase):
         w2.choose_champion("Garen")
         self._pump()
         self.assertEqual((bar2.width(), bar2.height()), (320, 90))
+
+    def test_legacy_item_bar_rect_migrates_to_compact_design(self):
+        # settings saved before the compact layout (no item_bar_layout key, old
+        # 34px-slot size): the bar keeps its position but switches once to the
+        # new compact design size instead of scaling the old size up
+        legacy = {"item_bar_rect": {"x": 120, "y": 700, "w": 342, "h": 79}}
+        w = self._new_window(settings=legacy)
+        w.apply_monitor({"left": 0, "top": 0, "width": 1920, "height": 1080})
+        bar = w.item_bar
+        design = bar._calc_size()
+        self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
+        self.assertFalse(bar._user_resized)
+        self.assertEqual(bar.x(), 120)
+        self.assertEqual(bar.y() + bar.height(), 700 + 79)   # bottom edge kept
+        # saving now records the new layout generation
+        w._save_settings()
+        self.assertEqual(overlay.load_settings()["item_bar_layout"], 2)
 
     def test_item_bar_restore_clamps_offscreen_rect(self):
         scr = self._screen_size()
@@ -580,9 +620,9 @@ class UiDietTests(unittest.TestCase):
             {"id": 3083, "name": "경계의 와드", "order": 4},
         ]
         directions = [
-            {"id": "default", "label": "기본추천", "auto": True},
-            {"id": "tank", "label": "탱커대응", "auto": False},
-            {"id": "hp", "label": "높은체력대응", "auto": False},
+            {"id": "default", "label": "기본", "auto": True},
+            {"id": "crit", "label": "치명타", "auto": False},
+            {"id": "tank", "label": "탱커", "auto": False},
         ]
         bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
                       selected="default", auto="default")
@@ -600,7 +640,7 @@ class UiDietTests(unittest.TestCase):
         self.assertGreater(big["btn_font_px"], 10)            # button font scales up
         # every button and slot stays inside the window and keeps hit-testing
         btns = bar.direction_buttons_state()
-        self.assertEqual([b["label"] for b in btns], ["기본추천", "탱커대응", "높은체력대응"])
+        self.assertEqual([b["label"] for b in btns], ["기본", "치명타", "탱커"])
         prev_right = -1.0
         for b in btns:
             r = b["rect"]
@@ -635,6 +675,94 @@ class UiDietTests(unittest.TestCase):
         r = bar._slot_rect(5)
         self.assertLessEqual(r.right(), bar.width() + 0.01)
         self.assertGreater(r.width(), 3.0)
+        # the icon scale is capped so resizing never balloons the portraits
+        bar._user_resized = False
+        bar.resize(design.width() * 4, design.height() * 4)
+        self._pump()
+        capped = bar._metrics()
+        self.assertLessEqual(capped["slot"], bar.SLOT * bar.MAX_SCALE + 0.01)
+        self.assertGreater(capped["slot"], bar.SLOT * 1.2)
+        bar.close()
+
+    def test_item_bar_main_slots_compact_left_aligned_and_right_alts(self):
+        bar = overlay.ItemBarWindow(None)
+        self._wins.append(bar)
+        items = [
+            {"id": 3031, "name": "무한의 대검", "order": 1},
+            {"id": 6676, "name": "징수의 총", "order": 2},
+            {"id": 3085, "name": "루난의 허리케인", "order": 3},
+            {"id": 3036, "name": "도미닉 경의 인사", "order": 4},
+            {"id": 3032, "name": "수은 탈출구", "order": 5},
+            {"id": 3153, "name": "몰락한 왕의 검", "order": 6},
+        ]
+        directions = [
+            {"id": "default", "label": "기본", "auto": True},
+            {"id": "crit", "label": "치명타", "auto": False},
+            {"id": "lethality", "label": "방관", "auto": False},
+        ]
+        alts = [
+            {"id": 3156, "name": "맬모셔스의 아귀", "short": "AP↑ · 마저",
+             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
+            {"id": 3139, "name": "헤르메스의 시미터", "short": "AP↑ · 마저",
+             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
+        ]
+        # compact slot ratio: 34px before → 24px now (smaller, but legible)
+        self.assertLess(bar.SLOT, 28)
+        self.assertGreaterEqual(bar.SLOT, 20)
+        bar.set_build(items, 6, owned_ids=set(), directions=directions,
+                      selected="default", auto="default", alternatives=alts)
+        self.assertEqual((bar.width(), bar.height()), (bar._calc_size().width(), bar._calc_size().height()))
+        # main 6 slots share one compact square size and start at the left padding
+        m = bar._metrics()
+        self.assertAlmostEqual(m["slot"], bar.SLOT, delta=0.01)
+        slots = [bar._slot_rect(i) for i in range(6)]
+        self.assertAlmostEqual(slots[0].left(), m["pad_x"], delta=0.01)
+        self.assertLess(slots[0].left(), 10.0)
+        for i in range(1, 6):
+            self.assertAlmostEqual(slots[i].width(), slots[0].width(), delta=0.01)
+            self.assertAlmostEqual(slots[i].left(), slots[i - 1].right() + bar.GAP, delta=0.01)
+        # widening the window keeps the slots left-anchored and the same size
+        x0 = slots[0].left()
+        w0 = slots[0].width()
+        bar.resize(bar.width() + 220, bar.height())
+        self._pump()
+        self.assertAlmostEqual(bar._slot_rect(0).left(), x0, delta=0.01)
+        self.assertAlmostEqual(bar._slot_rect(0).width(), w0, delta=0.01)
+        self.assertGreater(bar._slot_rect(5).right(), 0)
+        self.assertLess(bar._slot_rect(5).right(), bar.width() - 200)
+        # buttons are left aligned in the main area too
+        btn_rects = [b["rect"] for b in bar.direction_buttons_state()]
+        self.assertAlmostEqual(btn_rects[0].left(), bar._metrics()["pad_x"], delta=0.01)
+        for i in range(1, len(btn_rects)):
+            self.assertAlmostEqual(btn_rects[i].left(), btn_rects[i - 1].right() + bar.BTN_GAP,
+                                   delta=0.05)
+        # alternatives sit to the RIGHT of the main 6 slots with a visible gap
+        alts_state = bar.alt_state()
+        self.assertEqual([a["id"] for a in alts_state], [3156, 3139])
+        for a in alts_state:
+            self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right() + bar.DIV_GAP)
+            self.assertLessEqual(a["icon_rect"].right(), bar.width() + 0.01)
+            self.assertEqual(a["short"], "AP↑ · 마저")
+            self.assertIn("적 AP 위협", a["reason"])
+        # reason labels are drawn beside the alt icons and the tooltip shows name + reason
+        self.assertEqual(bar.tooltip_for_alt(0), "맬모셔스의 아귀 — 적 AP 위협이 커요 — 마법 방어")
+        bar._update_hover(alts_state[0]["text_rect"].center())
+        self.assertEqual(bar._hover_alt, 0)
+        self.assertIn("적 AP 위협", bar._last_tooltip)
+        # main slot hover stays name-only
+        bar._update_hover(bar._slot_rect(1).center())
+        self.assertEqual(bar._hover_item, 1)
+        self.assertEqual(bar._last_tooltip, "징수의 총")
+        # paints cleanly with the alt area
+        pm = QPixmap(bar.width(), bar.height())
+        pm.fill(Qt.transparent)
+        bar.render(pm)
+        self.assertGreater(pm.toImage().pixelColor(alts_state[0]["icon_rect"].center().toPoint()).alpha(), 0)
+        # no alternatives → main-only, compact height, no 대안 area
+        bar.set_build(items, 6, owned_ids=set(), directions=directions,
+                      selected="default", auto="default", alternatives=[])
+        self.assertEqual(bar.alt_state(), [])
+        self.assertEqual(bar._calc_size().height(), bar.PAD * 2 + bar.BTN_H + bar.BTN_GAP + bar.SLOT)
         bar.close()
 
     def test_control_window_content_reflows_when_resized(self):

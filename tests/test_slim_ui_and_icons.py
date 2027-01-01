@@ -535,8 +535,8 @@ class SlimUiRoundTests(unittest.TestCase):
             {"id": 6676, "name": "징수의 총", "order": 2},
         ]
         directions = [
-            {"id": "default", "label": "기본추천", "auto": True},
-            {"id": "tank", "label": "탱커대응", "auto": False},
+            {"id": "default", "label": "기본", "auto": True},
+            {"id": "tank", "label": "탱커", "auto": False},
         ]
         bar.set_build(items, 4, owned_ids={6631}, directions=directions,
                       selected="default", auto="default")
@@ -595,8 +595,8 @@ class SlimUiRoundTests(unittest.TestCase):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
         directions = [
-            {"id": "default", "label": "기본추천", "auto": True},
-            {"id": "tank", "label": "탱커대응", "auto": False},
+            {"id": "default", "label": "기본", "auto": True},
+            {"id": "tank", "label": "탱커", "auto": False},
             {"id": "hp", "label": "높은체력대응", "auto": False},
             {"id": "shield", "label": "보호막대응", "auto": False},
             {"id": "burst", "label": "순간폭딜", "auto": False},
@@ -620,8 +620,8 @@ class SlimUiRoundTests(unittest.TestCase):
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
         bar._apply_edge_resize(QPoint(bar.x() - 2000, bar.y() - 2000))
         self.assertEqual((bar.width(), bar.height()), (bar.minimumWidth(), bar.minimumHeight()))
-        self.assertGreaterEqual(bar.minimumWidth(), 180)   # 6 slots + paddings at 75%
-        self.assertGreaterEqual(bar.minimumHeight(), 56)   # button row + slot row
+        self.assertGreaterEqual(bar.minimumWidth(), 120)   # compact 6 slots + paddings at 75%
+        self.assertGreaterEqual(bar.minimumHeight(), 40)   # button row + slot row at 75%
         # at the minimum size nothing overflows the window
         for b in bar.direction_buttons_state():
             r = b["rect"]

@@ -359,25 +359,32 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         ]
 
     # ------------------------------------------------------------------
-    def test_direction_labels_are_short_and_options_are_few(self):
+    def test_archetype_labels_are_short_and_onnj_builds_only(self):
         s = self.store
         enemies = [
             _enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),
             _enemy(s, "DrMundo", 15, [3083, 3084, 3075, 3065], 5, 1, 5),
         ]
+        # no rule-based ~대응 buttons remain — labels are the onnj.gg build types only
         for label in situational.DIRECTION_LABELS.values():
             self.assertLessEqual(len(label), 6, label)
             self.assertNotIn(" ", label)
-        # requested examples exist exactly as written by the user
-        self.assertEqual(situational.DIRECTION_LABELS["tank"], "탱커대응")
-        self.assertEqual(situational.DIRECTION_LABELS["hp"], "높은체력대응")
-        self.assertEqual(situational.DIRECTION_LABELS["nuker"], "누커대응")
-        self.assertEqual(len("높은체력대응"), 6)
+            self.assertNotIn("대응", label)
+        self.assertEqual(situational.DIRECTION_LABELS["default"], "기본")
+        self.assertEqual(situational.DIRECTION_LABELS["lethality"], "방관")
+        self.assertEqual(set(situational.DIRECTION_LABELS),
+                         {"default", "ap", "ad", "crit", "speed", "lethality", "tank"})
         for ch in s.champions:
+            want_types = []
+            for b in ch.get("builds") or []:
+                t = str(b.get("type") or "")
+                if t and t not in want_types:
+                    want_types.append(t)
             for en in ([], enemies, self._armor_tanks()):
                 rec = situational.build_direction_options(s, champion=ch, enemies=en)
                 opts = rec["options"]
-                self.assertGreaterEqual(len(opts), 4, ch["id"])
+                # exactly 기본 + the champion's own builds[].type (no invented buttons)
+                self.assertEqual([o["id"] for o in opts], ["default"] + want_types, ch["id"])
                 self.assertLessEqual(len(opts), 5, ch["id"])
                 labels = [o["label"] for o in opts]
                 self.assertEqual(len(labels), len(set(labels)))
@@ -385,46 +392,55 @@ class DirectionDynamicBuildTests(unittest.TestCase):
                 for o in opts:
                     self.assertLessEqual(len(o["label"]), 6, (ch["id"], o["label"]))
                     self.assertNotIn(" ", o["label"])
+                    self.assertNotIn("대응", o["label"])
+                    self.assertIn(o["id"], situational.DIRECTION_LABELS)
                 self.assertIn(rec["selected"], [o["id"] for o in opts])
                 self.assertEqual(rec["selected"], rec["auto"])
                 self.assertEqual(len(rec["slots"]), 6)
-        # no champion → still valid buttons, no crash
+            if not want_types:
+                # single-archetype champion → only 기본, no forced rule buttons
+                rec = situational.build_direction_options(s, champion=ch)
+                self.assertEqual([o["label"] for o in rec["options"]], ["기본"])
+        # no champion → only 기본, no crash
         rec = situational.build_direction_options(s, champion=None)
-        self.assertGreaterEqual(len(rec["options"]), 4)
+        self.assertEqual([o["id"] for o in rec["options"]], ["default"])
         self.assertEqual(rec["slots"], [])
 
-    def test_auto_ranking_and_manual_selection_persists(self):
+    def test_auto_from_owned_build_items_and_manual_selection_persists(self):
         s = self.store
         aps = [
             _enemy(s, "Lux", 15, [3089, 6655, 3135], 10, 1, 5),
             _enemy(s, "Xerath", 14, [4645, 6655, 4646], 7, 2, 4),
         ]
         rec = self._opts("Jinx", enemies=aps)
-        self.assertEqual(rec["auto"], "ap")
-        self.assertEqual(rec["selected"], "ap")
-        self.assertEqual([o["id"] for o in rec["options"]].count("ap"), 1)
-        self.assertTrue(next(o for o in rec["options"] if o["id"] == "ap")["auto"])
-        # every non-auto option is NOT flagged auto
+        # no owned items → 기본 is auto & selected; Jinx's builds are 치명타/방관
+        self.assertEqual(rec["auto"], "default")
+        self.assertEqual(rec["selected"], "default")
+        self.assertEqual([o["id"] for o in rec["options"]], ["default", "crit", "lethality"])
         self.assertEqual(sum(1 for o in rec["options"] if o["auto"]), 1)
-        # user presses another direction → selection stays even though auto is different
-        rec2 = self._opts("Jinx", enemies=aps, selected="tank")
-        self.assertEqual(rec2["selected"], "tank")
-        self.assertEqual(rec2["auto"], "ap")
+        # owned crit item (3036) → crit build becomes auto & selected
+        rec_owned = self._opts("Jinx", owned_items=[3036])
+        self.assertEqual(rec_owned["auto"], "crit")
+        self.assertEqual(rec_owned["selected"], "crit")
+        self.assertTrue(next(o for o in rec_owned["options"] if o["id"] == "crit")["auto"])
+        # user presses another archetype → selection persists even though auto differs
+        rec2 = self._opts("Jinx", enemies=aps, selected="lethality")
+        self.assertEqual(rec2["selected"], "lethality")
+        self.assertEqual(rec2["auto"], "default")
         self.assertNotEqual(rec2["slots"], rec["slots"])
-        # explicit 기본추천 stays 기본추천
-        rec3 = self._opts("Jinx", enemies=aps, selected="default")
+        # explicit 기본 stays 기본 even when owned items point at crit
+        rec3 = self._opts("Jinx", owned_items=[3036], selected="default")
         self.assertEqual(rec3["selected"], "default")
-        self.assertEqual(rec3["auto"], "ap")
-        # a direction outside the top buttons is still kept when the user chose it
+        self.assertEqual(rec3["auto"], "crit")
+        # an id that is not one of this champion's onnj.gg archetypes is ignored
         rec4 = self._opts("Jinx", enemies=aps, selected="shield")
-        self.assertEqual(rec4["selected"], "shield")
-        self.assertIn("shield", [o["id"] for o in rec4["options"]])
-        self.assertLessEqual(len(rec4["options"]), 5)
-        # tank-heavy enemies push anti-tank directions to the top
-        rec5 = self._opts("Jinx", enemies=self._armor_tanks())
-        ids = [o["id"] for o in rec5["options"]]
-        self.assertTrue("tank" in ids or "hp" in ids, ids)
-        self.assertIn(rec5["auto"], ("tank", "hp"))
+        self.assertEqual(rec4["selected"], rec4["auto"])
+        self.assertNotIn("shield", [o["id"] for o in rec4["options"]])
+        # Garen: 기본 + 치명타/탱커/AD, owned tank items → 탱커 auto
+        g = self._opts("Garen", owned_items=[3084, 3083])
+        self.assertEqual([o["id"] for o in g["options"]], ["default", "crit", "tank", "ad"])
+        self.assertEqual(g["auto"], "tank")
+        self.assertEqual(g["selected"], "tank")
 
     def test_owned_items_pinned_front_and_never_repeated(self):
         s = self.store
@@ -499,10 +515,10 @@ class DirectionDynamicBuildTests(unittest.TestCase):
             self.assertEqual(len(rest), 4)
             self.assertEqual(len(rest), len(set(rest)))
             self.assertFalse(engine.exclusive_conflict(owned + rest, ignore_duplicates=True))
-        # e.g. 탱커대응/기본추천 give different remaining slots
-        tank = self._opts("Jinx", owned_items=owned, enemies=enemies, selected="tank")
-        default = self._opts("Jinx", owned_items=owned, enemies=enemies, selected="default")
-        self.assertNotEqual([c["id"] for c in tank["slots"][2:]], [c["id"] for c in default["slots"][2:]])
+        # Jinx's onnj.gg archetypes (치명타 / 방관) give different remaining slots
+        crit = self._opts("Jinx", owned_items=owned, enemies=enemies, selected="crit")
+        leth = self._opts("Jinx", owned_items=owned, enemies=enemies, selected="lethality")
+        self.assertNotEqual([c["id"] for c in crit["slots"][2:]], [c["id"] for c in leth["slots"][2:]])
 
     def test_infer_build_type_from_already_bought_items(self):
         s = self.store
@@ -511,13 +527,22 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         self.assertIsNone(situational.infer_build_type(s.champion("Garen"), []))
         self.assertIsNone(situational.infer_build_type(s.champion("Lux"), [3089]))  # no builds at all
         self.assertIsNone(situational.infer_build_type(None, [3084]))
-        # the inferred build type feeds the dynamic build for an explicit default direction
-        rec = self._opts("Garen", owned_items=[3084, 3083], selected="default")
+        # owned tank items select Garen's 탱커 archetype automatically
+        rec = self._opts("Garen", owned_items=[3084, 3083])
+        self.assertEqual(rec["selected"], "tank")
         self.assertEqual(rec["build_type"], "tank")
         self.assertEqual([c["id"] for c in rec["slots"][:2]], [3084, 3083])
-        # explicit build type (user pressed a build button) wins over inference
-        rec2 = self._opts("Garen", owned_items=[3084, 3083], build_type="crit", selected="default")
+        # explicit archetype (user pressed a build button) wins over inference
+        rec2 = self._opts("Garen", owned_items=[3084, 3083], selected="crit")
+        self.assertEqual(rec2["selected"], "crit")
         self.assertEqual(rec2["build_type"], "crit")
+        # build_type param also works when no explicit archetype is selected
+        rec3 = self._opts("Garen", owned_items=[3084, 3083], build_type="crit")
+        self.assertEqual(rec3["selected"], "crit")
+        # explicit 기본 uses the champion default build, not the inferred one
+        rec4 = self._opts("Garen", owned_items=[3084, 3083], selected="default")
+        self.assertEqual(rec4["selected"], "default")
+        self.assertIsNone(rec4["build_type"])
 
     def test_unknown_owned_ids_and_components_are_ignored(self):
         s = self.store
@@ -531,6 +556,17 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         self.assertNotIn(1001, ids)
         self.assertEqual(len(ids), len(set(ids)))
         self.assertTrue(all(i in s.item_names for i in ids))
+
+    def test_situational_items_carry_short_reason_for_right_alt_area(self):
+        s = self.store
+        rec = situational.recommend_situational(
+            s, champion=s.champion("Jinx"), owned_items=(), enemies=mr_enemies(s), max_items=2)
+        self.assertLessEqual(len(rec["items"]), 2)
+        self.assertTrue(rec["items"])
+        for it in rec["items"]:
+            self.assertTrue(it["short"])
+            self.assertLessEqual(len(it["short"]), 14, it["short"])
+            self.assertTrue(it["reason"])
 
     def test_enemy_summary_and_ingame_tips(self):
         s = self.store
