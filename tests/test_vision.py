@@ -1,0 +1,219 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for vision.py using synthetic 16:9 screens drawn with the same
+geometry the in-game card row uses (see vision.make_synthetic_screen).
+
+Run with:  python -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import engine  # noqa: E402
+import vision  # noqa: E402
+
+DATA_PATH = ROOT / "data" / "mayhem_data.json"
+
+
+@unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
+class VisionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.store = engine.DataStore.load()
+        cls.bank = vision.IconBank.from_store(cls.store)
+        cls.matcher = vision.TextMatcher(cls.store)
+        cls.listed = [int(a["id"]) for a in cls.store.listed_augments]
+        cls.unique = [
+            aid for aid in cls.listed if len(cls.store.cell_augments[cls.store.sprite_cell[aid]]) == 1
+        ]
+        cls.shared = [
+            aid for aid in cls.listed if len(cls.store.cell_augments[cls.store.sprite_cell[aid]]) > 1
+        ]
+
+    def detect(self, arr, **kw):
+        return vision.detect_cards(arr, self.bank, text_matcher=self.matcher, all_listed_ids=self.listed, **kw)
+
+    def test_icon_bank(self):
+        b = self.bank
+        self.assertEqual(len(b.cells), 197)
+        self.assertEqual(b.matrix.shape, (197, vision.MATCH_VEC * vision.MATCH_VEC))
+        norms = np.linalg.norm(b.matrix, axis=1)
+        self.assertTrue(np.allclose(norms, 1.0, atol=1e-3))
+        # cells map to listed augment ids
+        for cell, ids in list(b.cell_to_ids.items())[:10]:
+            self.assertTrue(all(isinstance(i, int) for i in ids))
+            self.assertTrue(len(ids) >= 1)
+
+    def test_detect_three_unique_cards(self):
+        ids = self.unique[:3]
+        arr = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        det = self.detect(arr)
+        self.assertIsNotNone(det)
+        self.assertEqual(det.count, 3)
+        self.assertEqual(det.ids(), ids)
+        self.assertEqual(det.row["count"], 3)
+        # cards ordered left to right
+        xs = [c.x for c in det.cards]
+        self.assertEqual(xs, sorted(xs))
+        for c in det.cards:
+            self.assertGreater(c.icon_score, 0.8)
+            self.assertFalse(c.ambiguous)
+
+    def test_detect_four_cards(self):
+        ids = self.unique[3:7]
+        arr = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        det = self.detect(arr)
+        self.assertIsNotNone(det)
+        self.assertEqual(det.count, 4)
+        self.assertEqual(det.ids(), ids)
+
+    def test_detect_other_resolutions_and_scales(self):
+        ids = self.unique[7:10]
+        for (w, h, sc) in ((2560, 1440, 1.0), (1600, 900, 1.0), (1920, 1080, 0.85), (1920, 1080, 1.2)):
+            arr = vision.make_synthetic_screen(self.store, ids, width=w, height=h, scale=sc)
+            det = self.detect(arr)
+            self.assertIsNotNone(det, f"{w}x{h} scale={sc}")
+            self.assertEqual(det.ids(), ids, f"{w}x{h} scale={sc}")
+            self.assertAlmostEqual(det.cards[0].scale, sc, delta=0.08)
+
+    def test_roi(self):
+        ids = self.unique[10:13]
+        screen = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        # embed the screen into a bigger canvas and search only inside the ROI
+        big = np.zeros((1400, 2400, 3), dtype=np.uint8)
+        big[100:100 + 1080, 200:200 + 1920] = screen
+        det = vision.detect_cards(
+            big, self.bank, text_matcher=self.matcher, all_listed_ids=self.listed,
+            roi=(200, 100, 1920, 1080), read_reroll_badge=False,
+        )
+        self.assertIsNotNone(det)
+        self.assertEqual(det.ids(), ids)
+        self.assertEqual(det.roi, (200, 100, 1920, 1080))
+
+    def test_blank_screen_returns_none(self):
+        arr = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+        self.assertIsNone(self.detect(arr))
+        rng = np.random.default_rng(0)
+        noise = rng.integers(0, 40, size=(1080, 1920, 3), dtype=np.uint8)
+        self.assertIsNone(self.detect(noise))
+
+    def test_shared_icon_disambiguation(self):
+        aid = self.shared[0]
+        ids = [aid, self.unique[0], self.unique[1]]
+        arr = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        det = self.detect(arr)
+        self.assertIsNotNone(det)
+        self.assertEqual(det.cards[0].cell, self.store.sprite_cell[aid])
+        self.assertGreater(len(det.cards[0].candidates), 1)
+        if self.matcher.enabled:
+            # the optional name-text matcher resolves the shared icon
+            self.assertEqual(det.cards[0].augment_id, aid, det.cards[0].to_dict())
+            self.assertEqual(det.ids(), ids)
+        else:
+            self.assertIsNone(det.cards[0].augment_id)
+            self.assertTrue(det.cards[0].ambiguous)
+        # icon-only mode keeps the shared card unresolved, unique ones resolved
+        det_icon = vision.detect_cards(arr, self.bank, text_matcher=None)
+        self.assertIsNotNone(det_icon)
+        self.assertIsNone(det_icon.cards[0].augment_id)
+        self.assertTrue(det_icon.cards[0].ambiguous)
+        self.assertEqual(det_icon.ids()[1:], [self.unique[0], self.unique[1]])
+
+    def test_resolve_detection(self):
+        # craft a Detection with one ambiguous card sharing a cell
+        cell = None
+        for c, augs in self.store.cell_augments.items():
+            if len(augs) > 1:
+                # find a shared cell whose augments include >1 rarity to test the filter
+                if len({self.store.rarity_of(a) for a in augs}) > 1:
+                    cell = c
+                    break
+        if cell is None:
+            self.skipTest("no shared cell with mixed rarities")
+        augs = self.store.cell_augments[cell]
+        card = vision.CardMatch(
+            x=100, y=100, size=107, scale=1.0, cell=cell, icon_score=0.9, icon_margin=0.1,
+            candidates=list(augs),
+        )
+        det = vision.Detection(cards=[card], method="icon", screen_size=(1920, 1080))
+        rarities = sorted({self.store.rarity_of(a) for a in augs})
+        ids, unresolved = vision.resolve_detection(self.store, det, rarity=rarities[0])
+        expected = [a for a in augs if self.store.rarity_of(a) == rarities[0]]
+        if len(expected) == 1:
+            self.assertEqual(ids, expected)
+            self.assertEqual(unresolved, [])
+        else:
+            self.assertEqual(ids, [expected[0]])
+            self.assertEqual(len(unresolved), 1)
+        # excluding picked narrows down too
+        ids2, _ = vision.resolve_detection(self.store, det, rarity=None, picked=augs[:-1])
+        self.assertEqual(ids2, [augs[-1]])
+
+    def test_detection_dict_serialisable(self):
+        ids = self.unique[:3]
+        arr = vision.make_synthetic_screen(self.store, ids)
+        det = self.detect(arr)
+        d = det.to_dict()
+        self.assertEqual(d["count"], 3)
+        self.assertEqual(d["method"], "icon+text" if self.matcher.enabled else "icon")
+        self.assertTrue(0.0 < d["confidence"] <= 1.0)
+
+    def test_card_screen_rects_with_origin(self):
+        """Detection carries global virtual-screen geometry for the overlay badges."""
+        ids = self.unique[:3]
+        arr = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        det = vision.detect_cards(
+            arr, self.bank, text_matcher=self.matcher, all_listed_ids=self.listed, origin=(320, 40),
+        )
+        self.assertIsNotNone(det)
+        self.assertEqual(det.origin, (320, 40))
+        self.assertAlmostEqual(det.unit, 1080.0 / 720.0, delta=0.01)
+        rects = det.card_rects()
+        self.assertEqual(len(rects), 3)
+        xs = [r["center_x"] for r in rects]
+        self.assertEqual(xs, sorted(xs))
+        # synthetic row is centred on the screen: local 960 + origin 320
+        self.assertAlmostEqual(sum(xs) / 3.0, 320 + 960.0, delta=25.0)
+        sc = det.cards[0].scale
+        for r in rects:
+            # synthetic card centre y = 0.57 * 1080 = 615.6 (+ origin 40)
+            self.assertAlmostEqual(r["center_y"], 40 + 615.6, delta=16.0)
+            self.assertAlmostEqual(r["width"], 200.0 * sc * 1.5, delta=8.0)
+            self.assertAlmostEqual(r["height"], 338.0 * sc * 1.5, delta=12.0)
+        # neighbouring card rects never overlap (spacing 236.4 units > card width 200)
+        for a, b in zip(rects, rects[1:]):
+            self.assertLessEqual(a["left"] + a["width"], b["left"] + 1.0)
+        d = det.to_dict()
+        self.assertEqual(d["origin"], [320, 40])
+        self.assertIn("screen_rect", d["cards"][0])
+
+    def test_card_screen_rects_include_roi_offset(self):
+        ids = self.unique[10:13]
+        screen = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        big = np.zeros((1400, 2400, 3), dtype=np.uint8)
+        big[100:100 + 1080, 200:200 + 1920] = screen
+        det_roi = vision.detect_cards(
+            big, self.bank, text_matcher=self.matcher, all_listed_ids=self.listed,
+            roi=(200, 100, 1920, 1080), read_reroll_badge=False, origin=(0, 0),
+        )
+        det_direct = vision.detect_cards(
+            screen, self.bank, text_matcher=self.matcher, all_listed_ids=self.listed, read_reroll_badge=False,
+        )
+        self.assertIsNotNone(det_roi)
+        r_roi = det_roi.card_rects()
+        r_direct = det_direct.card_rects()
+        for a, b in zip(r_direct, r_roi):
+            self.assertAlmostEqual(a["center_x"] + 200.0, b["center_x"], delta=3.0)
+            self.assertAlmostEqual(a["center_y"] + 100.0, b["center_y"], delta=3.0)
+            self.assertAlmostEqual(a["width"], b["width"], delta=4.0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

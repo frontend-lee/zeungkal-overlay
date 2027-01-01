@@ -1,0 +1,14 @@
+# ARAM Mayhem Overlay - runtime dependencies (Windows / Python 3.10+)
+PySide6-Essentials>=6.6
+mss>=9.0
+numpy>=1.26
+Pillow>=10.0
+
+# Windows built-in OCR (Windows.Media.Ocr) - installed on Windows only; other OSes skip these.
+winrt-Windows.Media.Ocr>=2.0 ; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=2.0 ; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=2.0 ; sys_platform == "win32"
+winrt-Windows.Globalization>=2.0 ; sys_platform == "win32"
+
+
+# Optional (not required): OpenCV is NOT needed - vision.py works with numpy + Pillow only.

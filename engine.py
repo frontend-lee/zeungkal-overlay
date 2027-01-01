@@ -1,0 +1,1576 @@
+# -*- coding: utf-8 -*-
+"""ARAM: Mayhem pick recommendation engine.
+
+This module is a faithful Python port of the recommendation logic that runs in
+the browser on https://onnj.gg/aram-mayhem/pick (client chunk
+`2-ldmgyo5zfl0.js`, functions `D`, verdict, risky-pick and build builder).
+It has zero GUI / network dependencies so it can be unit-tested on its own.
+
+All game data (champions, augments, synergy, item names) comes from
+`data/mayhem_data.json`, produced by `sync_data.py`.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+# ---------------------------------------------------------------------------
+# Constants (ported 1:1 from the site's client chunk)
+# ---------------------------------------------------------------------------
+
+TIER_LETTERS = ["S", "A", "B", "C", "D"]
+# R in the original code: index = index of the first synergy group of the new
+# augment that contains the already-picked augment.
+SYNERGY_DELTA = [-2, -1, 1, 2]
+
+RARITY_LABELS = {1: "실버", 2: "골드", 3: "프리즘"}
+RARITY_NAMES_EN = {1: "Silver", 2: "Gold", 3: "Prismatic"}
+
+BUILD_TYPE_LABELS = {
+    "ap": "AP",
+    "ad": "AD",
+    "crit": "치명타",
+    "speed": "공속",
+    "lethality": "방관",
+    "tank": "탱커",
+}
+
+# B: fixed augment -> item recommendations (item ids).
+AUGMENT_ITEMS: dict[int, list[int]] = {
+    1152: [3084],
+    1156: [3089, 3157],
+    1318: [3157],
+    1320: [6676],
+    1336: [3031],
+    1361: [3068, 6664],
+    2140: [3074],
+    2141: [3074, 3748, 6698],
+    2143: [6610],
+    2157: [6333],
+    3150: [4646],
+}
+
+# L: mutually exclusive item groups (you cannot own two items of the same group).
+# Validated against the current LoL item-group table (wiki.leagueoflegends.com/en-us/Item_group)
+# and only using item IDs that exist in data/mayhem_data.json `itemNames`.
+# Group names are noted for maintainability; one item (3302 Terminus) belongs to two groups.
+EXCLUSIVE_GROUPS: list[list[int]] = [
+    [3102, 3814],                    # Annul — 무효화 주문 방어막 (밴시의 장막, 밤의 끝자락)
+    [3135, 3137, 3302, 8010],        # Blight — 마법 관통 (공허의 지팡이, 무덤꽃, 경계, 핏빛 저주)
+    [3033, 3036, 3071, 3302, 6694],  # Fatality — 방어구 관통 (필멸자, 도미닉, 칠흑, 경계, 세릴다)
+    [3074, 3748, 6631, 6698],        # Hydra — 쪼개기 (굶주린/거대한/불경한 히드라, 발걸음 분쇄기)
+    [3068, 6664],                    # Immolate — 불사르기 (태양불꽃 방패, 공허한 광휘)
+    [3003, 3053, 3156, 6673],        # Lifeline — 생명선 (대천사, 스테락, 맬모셔스, 불멸의 철갑궁)
+    [3003, 3004, 3119, 2526],        # Manaflow — 여신의 눈물 (대천사, 마나무네, 혹한의 손길, 속삭이는 머리띠)
+    [2510, 3078, 3100, 3508, 6662],  # Spellblade — 주문 검 (황혼과 새벽, 삼위일체, 리치베인, 정수 약탈자, 얼어붙은 건틀릿)
+]
+# Note: Energized items (고연포/스태틱 등) are NOT a purchase-restricted item group in LoL,
+# so they are intentionally not listed here. itemNames has no Boots items either.
+EXCLUSIVE_GROUP_NAMES: list[str] = [
+    "Annul", "Blight", "Fatality", "Hydra", "Immolate", "Lifeline", "Manaflow", "Spellblade",
+]
+
+# Headliners ("encounters"). `rule` is the tiny badge text, `bonus` the
+# sticker labels cycled by the bonus button (HEARTSTEEL / Debonair).
+ENCOUNTERS: list[dict[str, Any]] = [
+    {
+        "id": "maestro",
+        "name": "마에스트로 진",
+        "effect": "증강 4개 중 하나를 고른다",
+        "rule": "증강 4장",
+        "offers": 4,
+        "color": "205 45 60",
+    },
+    {
+        "id": "commandline",
+        "name": "커맨드 라인",
+        "effect": "프로젝트 · 첫 리롤은 한 등급 위로",
+        "rule": "첫 리롤 등급↑",
+        "hacked": True,
+        "color": "240 90 50",
+    },
+    {
+        "id": "kda",
+        "name": "K/DA",
+        "effect": "포토카드 4장을 모으면 증강 추가",
+        "rule": "증강 +1",
+        "rounds": 5,
+        "color": "225 60 120",
+    },
+    {
+        "id": "worlds",
+        "name": "열혈 팬",
+        "effect": "21레벨에 증강 추가",
+        "rule": "증강 +1",
+        "rounds": 5,
+        "color": "60 145 230",
+    },
+    {
+        "id": "heartsteel",
+        "name": "HEARTSTEEL",
+        "effect": "스티커 붙은 증강은 추가 효과",
+        "rule": "스티커",
+        "bonus": ["스티커"],
+        "color": "190 205 70",
+    },
+    {
+        "id": "debonair",
+        "name": "연미복",
+        "effect": "증강마다 추가 골드",
+        "rule": "추가 골드",
+        "bonus": ["200골드", "350골드", "500골드", "750골드"],
+        "color": "110 195 50",
+    },
+    {
+        "id": "pentakill",
+        "name": "펜타킬",
+        "effect": "스킬 하나를 강화",
+        "color": "205 165 85",
+    },
+    {
+        "id": "truedamage",
+        "name": "True Damage",
+        "effect": "다중 킬·포탑으로 모루 획득",
+        "color": "20 200 185",
+    },
+    {
+        "id": "disco",
+        "name": "우주 그루브",
+        "effect": "무대에서 춤추면 1,000골드",
+        "color": "165 110 255",
+    },
+    {
+        "id": "arcade",
+        "name": "비트 러시",
+        "effect": "토큰 4개로 부활",
+        "color": "255 95 180",
+    },
+    {
+        "id": "cafecuties",
+        "name": "귀염둥이 카페",
+        "effect": "체력 유물 강화",
+        "color": "255 150 195",
+    },
+    {
+        "id": "bees",
+        "name": "꿀벌 유랑단",
+        "effect": "꿀은 줍고 벌은 피하기",
+        "color": "245 180 50",
+    },
+    {
+        "id": "lailusion",
+        "name": "망자의 환영",
+        "effect": "죽은 아군의 양초가 보호막",
+        "color": "140 110 255",
+    },
+]
+
+NO_ENCOUNTER: dict[str, Any] = {
+    "id": "none",
+    "name": "모르겠어요",
+    "effect": "보통 규칙으로",
+    "color": "110 120 140",
+}
+
+_ENCOUNTER_BY_ID = {e["id"]: e for e in ENCOUNTERS}
+_ENCOUNTER_BY_ID[NO_ENCOUNTER["id"]] = NO_ENCOUNTER
+
+
+def encounter_by_id(encounter_id: Optional[str]) -> dict[str, Any]:
+    """Return the encounter definition (falls back to '모르겠어요' / none)."""
+    return _ENCOUNTER_BY_ID.get(encounter_id or "none", NO_ENCOUNTER)
+
+
+def encounter_list() -> list[dict[str, Any]]:
+    return [*ENCOUNTERS, NO_ENCOUNTER]
+
+
+def rarity_label(rarity: int) -> str:
+    return RARITY_LABELS.get(int(rarity), "?")
+
+
+# ---------------------------------------------------------------------------
+# Korean search (substring + 초성)
+# ---------------------------------------------------------------------------
+
+_CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+
+
+def to_choseong(text: str) -> str:
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            out.append(_CHOSEONG[(code - 0xAC00) // 588])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def match_query(text: str, query: str) -> bool:
+    """Match like the site's search box: plain substring or Korean 초성."""
+    q = (query or "").strip().lower().replace(" ", "")
+    if not q:
+        return True
+    t = (text or "").lower()
+    if q in t.replace(" ", ""):
+        return True
+    if q in to_choseong(t).lower():
+        return True
+    # word-start initials (e.g. "ㅇㅅㅈ" for "운명의 무기"? -> full initials is enough)
+    for word in t.split():
+        if to_choseong(word).lower().startswith(q):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Data store
+# ---------------------------------------------------------------------------
+
+
+def _resource_dir() -> Path:
+    """Directory that holds bundled read-only resources (PyInstaller aware)."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parent
+
+
+def _app_dir() -> Path:
+    """Writable directory next to the exe (or the script when run from source)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def default_data_paths() -> list[Path]:
+    """Candidate locations of mayhem_data.json (app dir first, bundled second)."""
+    paths: list[Path] = []
+    env = os.environ.get("ARAM_MAYHEM_DATA")
+    if env:
+        paths.append(Path(env))
+    paths.append(_app_dir() / "data" / "mayhem_data.json")
+    paths.append(_resource_dir() / "data" / "mayhem_data.json")
+    # de-dup, keep order
+    seen = set()
+    out = []
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _num(x, default: float = 0.0) -> float:
+    """Coerce a data value to float (tolerates RSC's "$-0" negative zero)."""
+    if isinstance(x, (int, float)):
+        return float(x)
+    if isinstance(x, str):
+        t = x.strip()
+        if t == "$-0":
+            return -0.0
+        try:
+            return float(t)
+        except ValueError:
+            return default
+    return default
+
+
+def _to_int_keys(d: dict, int_values: bool = False) -> dict:
+    if not d:
+        return {}
+    if int_values:
+        return {int(k): [int(x) for x in v] for k, v in d.items()}
+    return {int(k): v for k, v in d.items()}
+
+
+class DataStore:
+    """Holds the synced ONNJ data and offers convenient lookups."""
+
+    def __init__(self, raw: dict[str, Any], sprite_path: Optional[Path] = None):
+        self.raw = raw
+        self.version: str = str(raw.get("version", ""))
+        self.synced_at: str = str(raw.get("synced_at", "") or "")
+        self.source: str = str(raw.get("source", "https://onnj.gg/aram-mayhem/pick"))
+
+        self.champions: list[dict] = raw.get("champions", [])
+        self.champion_by_id: dict[str, dict] = {c["id"]: c for c in self.champions}
+        self.champion_by_key: dict[int, dict] = {int(c["key"]): c for c in self.champions if "key" in c}
+
+        self.augments: list[dict] = raw.get("augments", [])
+        self.augment_by_id: dict[int, dict] = {int(a["id"]): a for a in self.augments}
+        self.listed_augments: list[dict] = [a for a in self.augments if not a.get("unlisted")]
+
+        self.item_names: dict[int, str] = {}
+        for k, v in (raw.get("itemNames") or raw.get("item_names") or {}).items():
+            self.item_names[int(k)] = v
+
+        self.sprite_icons: list[str] = list(raw.get("sprite_icons") or raw.get("spriteIcons") or [])
+        self.sprite_index: dict[str, int] = {n: i for i, n in enumerate(self.sprite_icons)}
+
+        # synergy is {augment_id(str): [[ids], [ids], [ids], [ids]]}
+        self.synergy: dict[int, list[list[int]]] = {}
+        for k, groups in (raw.get("synergy") or {}).items():
+            self.synergy[int(k)] = [[int(x) for x in g] for g in groups]
+
+        # cell index per augment id (-1 when the icon is not in the sprite sheet)
+        self.sprite_cell: dict[int, int] = {}
+        self.cell_augments: dict[int, list[int]] = {}
+        for a in self.listed_augments:
+            key = str(a.get("icon", "")).split("/")[-1]
+            if key.endswith(".png"):
+                key = key[:-4]
+            cell = self.sprite_index.get(key, -1)
+            self.sprite_cell[int(a["id"])] = cell
+            if cell >= 0:
+                self.cell_augments.setdefault(cell, []).append(int(a["id"]))
+
+        if sprite_path is None:
+            sprite_path = self.find_sprite()
+        self.sprite_path: Optional[Path] = sprite_path
+
+    # -- loading ----------------------------------------------------------
+    @classmethod
+    def load(cls, path: Optional[Path | str] = None) -> "DataStore":
+        if path is not None:
+            p = Path(path)
+            if not p.exists():
+                raise FileNotFoundError(str(p))
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            return cls(raw, sprite_path=cls._sprite_beside(p))
+        for cand in default_data_paths():
+            if cand.exists():
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                return cls(raw, sprite_path=cls._sprite_beside(cand))
+        raise FileNotFoundError(
+            "mayhem_data.json not found. Run `python sync_data.py` once while online."
+        )
+
+    @staticmethod
+    def _sprite_beside(data_path: Path) -> Optional[Path]:
+        p = data_path.parent / "augments.webp"
+        return p if p.exists() else None
+
+    def find_sprite(self) -> Optional[Path]:
+        for base in (self._writable_dir(), _resource_dir()):
+            p = base / "data" / "augments.webp"
+            if p.exists():
+                return p
+        return None
+
+    def _writable_dir(self) -> Path:
+        env = os.environ.get("ARAM_MAYHEM_DATA")
+        if env:
+            return Path(env).parent.parent
+        return _app_dir()
+
+    # -- lookups ------------------------------------------------------------
+    def champion(self, cid: Optional[str]) -> Optional[dict]:
+        if not cid:
+            return None
+        return self.champion_by_id.get(cid)
+
+    def champion_name(self, cid: Optional[str]) -> str:
+        c = self.champion(cid)
+        return c["name"] if c else ""
+
+    def augment(self, aid: int) -> Optional[dict]:
+        return self.augment_by_id.get(int(aid))
+
+    def augment_name(self, aid: Optional[int]) -> str:
+        if aid is None:
+            return ""
+        a = self.augment(aid)
+        return a["name"] if a else f"#{aid}"
+
+    def item_name(self, iid: int) -> str:
+        return self.item_names.get(int(iid), f"아이템 {iid}")
+
+    def rarity_of(self, aid: int) -> int:
+        a = self.augment(aid)
+        return int(a.get("rarity", 0)) if a else 0
+
+    def pool_for_rarity(self, rarity: int, exclude: Iterable[int] = ()) -> list[int]:
+        ex = {int(x) for x in exclude}
+        return [int(a["id"]) for a in self.listed_augments if int(a.get("rarity", 0)) == int(rarity) and int(a["id"]) not in ex]
+
+    def tier_flat(self, champion: dict) -> list[int]:
+        return [int(x) for row in champion.get("tiers", []) for x in row]
+
+    def tier_set(self, champion: Optional[dict]) -> set[int]:
+        if not champion:
+            return set()
+        return set(self.tier_flat(champion))
+
+    def search_champions(self, query: str = "") -> list[dict]:
+        out = []
+        for c in self.champions:
+            if match_query(c["name"], query) or match_query(c["id"], query):
+                out.append(c)
+        return out
+
+    def search_augments(
+        self,
+        query: str = "",
+        rarity: Optional[int] = None,
+        exclude: Iterable[int] = (),
+    ) -> list[dict]:
+        ex = {int(x) for x in exclude}
+        out = []
+        for a in self.listed_augments:
+            if rarity is not None and int(a.get("rarity", 0)) != int(rarity):
+                continue
+            if int(a["id"]) in ex:
+                continue
+            if match_query(a["name"], query):
+                out.append(a)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Tier scoring (function `D` on the site)
+# ---------------------------------------------------------------------------
+
+
+def score_cards(
+    ids: Iterable[int],
+    picked: Iterable[int],
+    tiers: list[list[int]],
+    synergy: dict[int, list[list[int]]],
+    bonus: Optional[dict[int, int]] = None,
+) -> list[dict[str, Any]]:
+    """Score offered augments and sort them exactly like the site does.
+
+    Sort order: (score asc, bonus desc, raw asc, tier-list index asc).
+    `score` is 0..4 (0=S .. 4=D); augments that are not in the champion's tier
+    list get score 5, tier None and raw Infinity.
+    """
+    picks = [int(p) for p in picked]
+    bonus = bonus or {}
+    flat: list[int] = []
+    for row in tiers:
+        for x in row:
+            flat.append(int(x))
+    pos: dict[int, int] = {}
+    for i, x in enumerate(flat):
+        pos.setdefault(x, i)
+
+    rows: list[dict[str, Any]] = []
+    for cid in ids:
+        cid = int(cid)
+        groups = synergy.get(cid, [])
+        deltas: list[int] = []
+        for p in picks:
+            idx = -1
+            for gi, g in enumerate(groups):
+                if p in g:
+                    idx = gi
+                    break
+            deltas.append(SYNERGY_DELTA[idx] if 0 <= idx < len(SYNERGY_DELTA) else 0)
+
+        row_idx = -1
+        for i, row in enumerate(tiers):
+            if cid in row:
+                row_idx = i
+                break
+
+        if row_idx < 0:
+            raw = math.inf
+            score = len(TIER_LETTERS)  # 5
+            base = None
+            tier = None
+        else:
+            raw = row_idx + sum(deltas)
+            score = min(len(TIER_LETTERS) - 1, max(0, raw))
+            base = TIER_LETTERS[row_idx]
+            tier = TIER_LETTERS[score]
+
+        good = [p for p, d in zip(picks, deltas) if d < 0]
+        bad = [p for p, d in zip(picks, deltas) if d > 0]
+        rows.append(
+            {
+                "id": cid,
+                "base": base,
+                "tier": tier,
+                "good": good,
+                "bad": bad,
+                "raw": raw,
+                "score": score,
+                # exact per-pick synergy delta from the SYNERGY_DELTA buckets
+                # (negative = tier up, positive = tier down); used for the
+                # human-readable reason lines shown under each card.
+                "pick_deltas": list(zip(picks, deltas)),
+            }
+        )
+
+    def _key(e: dict[str, Any]):
+        return (
+            e["score"],
+            -int(bonus.get(e["id"], 0)),
+            e["raw"],
+            pos.get(e["id"], math.inf),
+        )
+
+    rows.sort(key=_key)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Reroll verdict
+# ---------------------------------------------------------------------------
+
+
+def verdict(
+    slots: list[dict[str, Any]],
+    picked: Iterable[int],
+    tiers: list[list[int]],
+    synergy: dict[int, list[list[int]]],
+    pool: Iterable[int],
+    upgrade: bool = False,
+) -> dict[str, Any]:
+    """Decide `take` (one augment id) or `reroll` (list of augment ids).
+
+    `slots`: [{id, left, rarity, bonus?}] – the offered cards.
+    `pool` : augment ids that could show up after a reroll (listed, same rarity).
+    `upgrade`: True when the next reroll is guaranteed one rarity higher
+               (PROJECT / 커맨드 라인, first reroll only).
+    """
+    picks = [int(p) for p in picked]
+    slots = [
+        {
+            "id": int(s["id"]),
+            "left": int(s.get("left", 0)),
+            "rarity": int(s.get("rarity", 0)),
+            "bonus": int(s.get("bonus", 0)),
+        }
+        for s in slots
+    ]
+    bonus = {s["id"]: 10 * s["rarity"] + s["bonus"] for s in slots}
+    ranked = score_cards([s["id"] for s in slots], picks, tiers, synergy, bonus)
+
+    taken = set(picks) | {s["id"] for s in slots}
+    pool_scores = [
+        e for e in score_cards([int(a) for a in pool if int(a) not in taken], picks, tiers, synergy) if e["tier"]
+    ]
+
+    top = ranked[0]
+    better = sum(1 for e in pool_scores if e["score"] < top["score"])
+    meta: dict[str, Any] = {"ranked": ranked, "better": better, "total": len(pool_scores)}
+
+    left_map = {s["id"]: s["left"] for s in slots}
+    rerollable = [e for e in ranked[1:] if left_map.get(e["id"], 0) > 0]
+
+    if upgrade and rerollable:
+        return {**meta, "take": None, "reroll": [rerollable[-1]["id"]]}
+    if better == 0:
+        return {**meta, "take": top["id"], "reroll": []}
+    if rerollable:
+        return {**meta, "take": None, "reroll": [e["id"] for e in rerollable]}
+
+    second_score = ranked[1]["score"] if len(ranked) > 1 else len(TIER_LETTERS)
+    if pool_scores:
+        expected = sum(min(e["score"], second_score) for e in pool_scores) / len(pool_scores)
+        # JS: NaN < score === false; with an empty pool we never reroll the top card.
+        if left_map.get(top["id"], 0) > 0 and expected < top["score"]:
+            return {**meta, "take": None, "reroll": [top["id"]]}
+    return {**meta, "take": top["id"], "reroll": []}
+
+
+# ---------------------------------------------------------------------------
+# Risky high-roll pick warning
+# ---------------------------------------------------------------------------
+
+
+def risky_pick(
+    entry: dict[str, Any],
+    picked: Iterable[int],
+    tiers: list[list[int]],
+    synergy: dict[int, list[list[int]]],
+    rounds_left: int,
+) -> Optional[dict[str, Any]]:
+    """C/D tier pick that could jump to S/A if synergy partners show up later."""
+    if not entry.get("tier") or entry["score"] < 3 or rounds_left < 1:
+        return None
+    picks = [int(p) for p in picked]
+    flat: list[int] = [int(x) for row in tiers for x in row]
+    pos = {x: i for i, x in enumerate(flat)}
+    groups = synergy.get(int(entry["id"]), [])
+    first = groups[0] if groups else []
+    partners = [int(x) for x in first if int(x) in pos and int(x) not in picks]
+    partners.sort(key=lambda x: pos[x])
+    reach = max(0, entry["score"] + SYNERGY_DELTA[0] * min(2, rounds_left))
+    if len(partners) > 1 and reach <= 1:
+        return {"tier": TIER_LETTERS[reach], "partners": partners}
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Item build recommendation
+# ---------------------------------------------------------------------------
+
+
+def append_exclusive(base: Iterable[int], extra: Iterable[int]) -> list[int]:
+    """`W(base, extra)`: append items, skipping duplicates and exclusive clashes."""
+    out: list[int] = []
+    seen: set[int] = set()
+    for x in base:
+        x = int(x)
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    for x in extra:
+        x = int(x)
+        if x in seen:
+            continue
+        clash = False
+        for group in EXCLUSIVE_GROUPS:
+            if x in group and any(y in group for y in out):
+                clash = True
+                break
+        if clash:
+            continue
+        seen.add(x)
+        out.append(x)
+    return out
+
+
+def exclusive_conflict(ids: Iterable[int], *, ignore_duplicates: bool = False) -> bool:
+    """True when `ids` repeats an item or holds two items of one exclusive group.
+
+    With `ignore_duplicates=True` a repeated item is fine (e.g. an order listing an
+    item already granted by a fixed augment) and only *different* items from the
+    same exclusive group count as a conflict.
+    """
+    seen: set[int] = set()
+    for x in ids:
+        x = int(x)
+        if x in seen:
+            if ignore_duplicates:
+                continue
+            return True
+        for group in EXCLUSIVE_GROUPS:
+            if x in group and any(y in group for y in seen):
+                return True
+        seen.add(x)
+    return False
+
+
+def filter_exclusive(owned: Iterable[int], candidates: Iterable[int]) -> list[int]:
+    """Keep `candidates` that are not already in `owned`, not duplicated, and do not
+    share an exclusive group with `owned` or with an earlier accepted candidate.
+
+    Used for situational recommendations and any item list built outside
+    `append_exclusive` (e.g. shop item sets, enemy-aware picks).
+    """
+    out: list[int] = []
+    seen: set[int] = set()
+    for x in owned:
+        x = int(x)
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    accepted: list[int] = []
+    for x in candidates:
+        x = int(x)
+        if x in seen:
+            continue
+        if any(x in g and any(y in g for y in out) for g in EXCLUSIVE_GROUPS):
+            continue
+        seen.add(x)
+        out.append(x)
+        accepted.append(x)
+    return accepted
+
+
+def aggregate_with_items(item_lists: list[list[int]]) -> list[int]:
+    """`aggregatePicks`: items from the picked augments' `with` lists, most
+    frequent first, then earliest position."""
+    stats: dict[int, list[float]] = {}
+    order: list[int] = []
+    for arr in item_lists:
+        for idx, item in enumerate(arr):
+            item = int(item)
+            if item not in stats:
+                stats[item] = [0, 0.0]
+                order.append(item)
+            stats[item][0] += 1
+            stats[item][1] += idx
+    order.sort(key=lambda it: (-stats[it][0], stats[it][1] / stats[it][0]))
+    return order
+
+
+def weapon_hint(builds: list[dict[str, Any]], item_names: dict[int, str]) -> Optional[str]:
+    """Korean '운명의 무기' recommendation line (same wording as the site)."""
+    if not builds:
+        return None
+    weapon = builds[0].get("weapon")
+    if not weapon:
+        return None
+    ids = [int(x) for x in weapon.get("items", [])][:2]
+    names = [item_names.get(i, "") for i in ids]
+    first = names[0] if names else ""
+    second = names[1] if len(names) > 1 else ""
+    if second:
+        return f"운명의 무기 추천: {first} 또는 {second}. 승률 차이가 거의 없어요"
+    if weapon.get("strong"):
+        return f"운명의 무기 추천: {first}. 다른 아이템보다 확실히 잘 이겨요"
+    return f"운명의 무기 추천: {first}"
+
+
+def build_for_picks(
+    champion: Optional[dict[str, Any]],
+    picks: Iterable[int],
+    build_type: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Recommended 6-slot item build(s) for the picked (or hypothetical) augments.
+
+    Returns a list of entries `{camp, items, steps, weapon}`:
+      * `camp`  : 'ap' / 'ad' when the champion has two camp builds, else None
+      * `items` : up to 6 item ids (slot order)
+      * `steps` : how many of the leading items are the core build order
+                  (numbered 1..steps in the UI; the rest are follow-up picks)
+      * `weapon`: Weapon of Destiny recommendation when augment 3081 is picked
+    """
+    if not champion:
+        return []
+    picks = [int(p) for p in picks]
+    with_map: dict[str, list[int]] = champion.get("with") or {}
+    with_lists = [[int(x) for x in with_map[str(p)]] for p in picks if str(p) in with_map]
+
+    weapon = champion.get("weapon") if 3081 in picks else None
+    weapon_item = []
+    if weapon and weapon.get("items"):
+        weapon_item = [int(weapon["items"][0])]
+    aug_items: list[int] = []
+    seen_aug: set[int] = set()
+    for it in weapon_item + [int(i) for p in picks for i in AUGMENT_ITEMS.get(p, [])]:
+        if it not in seen_aug:
+            seen_aug.add(it)
+            aug_items.append(it)
+    # Fixed augment items can clash with each other (e.g. augment 1361 lists both
+    # Sunfire Aegis and Hollow Radiance of the Immolate group) → keep only the
+    # first item of each exclusive group so no build ever recommends two.
+    aug_items = filter_exclusive([], aug_items)
+
+    build_entry = None
+    if build_type:
+        for b in champion.get("builds", []) or []:
+            if b.get("type") == build_type:
+                build_entry = b
+                break
+
+    entries: list[dict[str, Any]] = []
+    if build_entry is not None:
+        def count_with(it: int) -> int:
+            return sum(1 for arr in with_lists if it in arr)
+
+        merged = sorted([int(x) for x in build_entry.get("items", [])], key=lambda it: -count_with(it))
+        merged += [int(x) for x in build_entry.get("fill", [])]
+        entries.append({"camp": None, "items": append_exclusive(aug_items, merged)[:6]})
+    else:
+        if with_lists:
+            agg = aggregate_with_items(with_lists)
+        else:
+            agg = [int(x) for x in champion.get("items", [])]
+        camps = champion.get("camps")
+        if camps:
+            ap = [int(x) for x in camps.get("ap", [])]
+            ad = [int(x) for x in camps.get("ad", [])]
+            first_item = next((it for it in agg if it in ap or it in ad), 0)
+            order = ["ap", "ad"] if first_item in ap else ["ad", "ap"]
+            for c in order:
+                camp_items = ap if c == "ap" else ad
+                t = [it for it in agg if it in camp_items]
+                base = (t + camp_items) if len(t) >= 3 else camp_items
+                entries.append({"camp": c, "items": append_exclusive(aug_items, base)[:6]})
+        else:
+            entries.append({"camp": None, "items": append_exclusive(aug_items, agg)[:6]})
+
+    gain: dict[int, float] = {}
+    for p in picks:
+        for k, v in ((champion.get("gain") or {}).get(str(p), {}) or {}).items():
+            gain[int(k)] = gain.get(int(k), 0.0) + _num(v)
+
+    out_items: set[int] = set()
+    for p in picks:
+        out_items.update(int(x) for x in ((champion.get("out") or {}).get(str(p), []) or []))
+
+    orders = [
+        {"ids": [int(x) for x in o["ids"]], "win": _num(o.get("win", 0))}
+        for o in champion.get("orders", []) or []
+        if not any(int(x) in out_items for x in o["ids"])
+        and not exclusive_conflict(list(aug_items) + [int(x) for x in o["ids"]], ignore_duplicates=True)
+    ]
+    pool = [
+        {"id": int(p["id"]), "pick": _num(p.get("pick", 0)), "value": _num(p.get("value", 0))}
+        for p in champion.get("pool", []) or []
+        if int(p["id"]) not in out_items
+        and not exclusive_conflict(list(aug_items) + [int(p["id"])], ignore_duplicates=True)
+    ]
+
+    results: list[dict[str, Any]] = []
+    for e in entries:
+        if build_entry is not None:
+            allowed: Optional[set[int]] = set(int(x) for x in build_entry.get("items", [])) | set(
+                int(x) for x in build_entry.get("fill", [])
+            )
+        elif e["camp"]:
+            allowed = set(int(x) for x in champion["camps"][e["camp"]])
+        else:
+            allowed = None
+
+        def ok(it: int) -> bool:
+            return allowed is None or it in allowed
+
+        def g(it: int) -> float:
+            return gain.get(it, 0.0)
+
+        best: Optional[tuple[float, list[int]]] = None
+        for o in orders:
+            if all(ok(i) for i in o["ids"]):
+                sc = o["win"] + sum(g(i) for i in o["ids"])
+                if best is None or sc > best[0]:
+                    best = (sc, o["ids"])
+
+        res: dict[str, Any] = {
+            "camp": e["camp"],
+            "items": list(e["items"]),
+            "steps": 0,
+            "weapon": weapon,
+        }
+        if best is not None:
+            extra = [
+                p["id"]
+                for p in sorted(pool, key=lambda p: -(p["value"] + g(p["id"])))
+                if ok(p["id"]) and (p["pick"] >= 15 or g(p["id"]) > 0)
+                and not exclusive_conflict(list(aug_items) + list(best[1]) + [p["id"]], ignore_duplicates=True)
+            ]
+            c = len(append_exclusive(aug_items, best[1]))
+            res["items"] = append_exclusive(aug_items, list(best[1]) + extra)[:6]
+            res["steps"] = min(c, 6)
+        results.append(res)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# UI state & view model (pure, so it can be tested without Qt)
+# ---------------------------------------------------------------------------
+
+
+def empty_state(**kw: Any) -> dict[str, Any]:
+    s: dict[str, Any] = {
+        "encounter": None,
+        "champion": None,
+        "build": None,
+        "picks": [],
+        "rarity": 0,
+        "slots": [],          # [{id, left, bonus}]
+        "replacing": None,    # slot index being rerolled
+        "rerolls": 0,
+        "having": False,      # "이미 고른 증강 넣기" mode
+        "golden": False,      # "금빛 리롤" toggle in the reroll picker
+    }
+    s.update(kw)
+    return s
+
+
+def encounter_rules(encounter: dict[str, Any]) -> tuple[int, int, bool]:
+    """(offers X, rounds Z, hacked)"""
+    return int(encounter.get("offers", 3)), int(encounter.get("rounds", 4)), bool(encounter.get("hacked"))
+
+
+def current_step(store: DataStore, state: dict[str, Any]) -> str:
+    enc = encounter_by_id(state.get("encounter"))
+    X, Z, _ = encounter_rules(enc)
+    ch = store.champion(state.get("champion"))
+    if not state.get("encounter"):
+        return "encounter"
+    if not ch:
+        return "champion"
+    if state.get("having"):
+        return "have"
+    if len(state.get("picks", [])) >= Z:
+        return "done"
+    if not state.get("rarity"):
+        return "rarity"
+    if state.get("replacing") is not None or len(state.get("slots", [])) < X:
+        return "offers"
+    return "verdict"
+
+
+def build_type_note(champion: Optional[dict], build_type: Optional[str], aug_id: int) -> int:
+    """`U(id)`: <0 fits the selected build type better, >0 worse, 0 neutral."""
+    if not champion or not build_type:
+        return 0
+    entry = None
+    for b in champion.get("builds", []) or []:
+        if b.get("type") == build_type:
+            entry = b
+            break
+    if entry is None:
+        return 0
+    moved = entry.get("moved") or {}
+    if str(aug_id) not in moved:
+        return 0
+    base_idx = -1
+    for i, row in enumerate(champion.get("tiers", [])):
+        if aug_id in row:
+            base_idx = i
+            break
+    if base_idx < 0:
+        return 0
+    return int(moved[str(aug_id)]) - base_idx
+
+
+def _item_chips(store: DataStore, items: list[int], steps: int) -> list[dict[str, Any]]:
+    out = []
+    for i, it in enumerate(items):
+        out.append(
+            {
+                "id": it,
+                "name": store.item_name(it),
+                "order": (i + 1) if i < steps else None,
+                "dim": bool(steps and i >= steps),
+            }
+        )
+    return out
+
+
+def _build_view(store: DataStore, builds: list[dict[str, Any]]) -> dict[str, Any]:
+    cards = []
+    for b in builds:
+        cards.append(
+            {
+                "camp": b.get("camp"),
+                "steps": b.get("steps", 0),
+                "items": _item_chips(store, b.get("items", []), b.get("steps", 0)),
+                "weapon": b.get("weapon"),
+            }
+        )
+    return {"builds": cards, "weapon_hint": weapon_hint(builds, store.item_names)}
+
+
+# ---------------------------------------------------------------------------
+# Human-readable reason lines (shown below each augment card)
+# ---------------------------------------------------------------------------
+
+REASON_SYNERGY = "synergy"        # ✓ 'A'와 시너지 (+2단계)
+REASON_ANTI = "anti"              # ⚠ 'B'와 역시너지 (-1단계)
+REASON_FIT = "fit"                # 빌드 궁합 +1단계
+REASON_FIT_BAD = "fit_bad"        # 빌드 궁합 -1단계
+REASON_ITEM = "item"              # 고정템: 강철심장
+REASON_RISKY = "risky"            # 고점: 'A', 'B' 뜨면 S티어
+REASON_NO_DATA = "nodata"         # 표본 부족 · 추천 데이터 없음
+
+
+def _quoted(names: list[str]) -> str:
+    return ", ".join(f"'{n}'" for n in names)
+
+
+def card_reasons(
+    store: DataStore,
+    *,
+    aug_id: int,
+    tier: Optional[str],
+    pick_deltas: Iterable[tuple[int, int]] = (),
+    build_type: Optional[str] = None,
+    build_fit: int = 0,
+    champion: Optional[dict[str, Any]] = None,
+    risky: Optional[dict[str, Any]] = None,
+) -> list[dict[str, str]]:
+    """Concise Korean reason lines for one offered augment card.
+
+    * positive synergy: `✓ 'A', 'B'와 시너지 (+2단계)` (shift = sum of |delta|
+      from the real SYNERGY_DELTA bucket of every synergy pick)
+    * negative synergy: `⚠ 'C'와 역시너지 (-1단계)`
+    * selected build type: `빌드 궁합 +N단계` / `빌드 궁합 -N단계`
+    * fixed items for this augment (`B` map, or the Weapon of Destiny item):
+      `고정템: 아이템명`
+    * risky high-roll pick: `고점: 'A', 'B' 뜨면 S티어`
+    * no tier data: `표본 부족 · 추천 데이터 없음`
+    """
+    reasons: list[dict[str, str]] = []
+    if tier is None:
+        reasons.append({
+            "kind": REASON_NO_DATA,
+            "text": "아직 통계 표본이 충분하지 않아 티어와 시너지를 판단하기 어려워요.",
+        })
+        return reasons
+
+    deltas = [(int(p), int(d)) for p, d in pick_deltas]
+    good = [(p, d) for p, d in deltas if d < 0]
+    bad = [(p, d) for p, d in deltas if d > 0]
+    if good:
+        names = [store.augment_name(p) for p, _ in good]
+        shift = sum(-d for _, d in good)
+        reasons.append({
+            "kind": REASON_SYNERGY,
+            "text": f"✓ 이미 고른 {_quoted(names)} 증강과 잘 맞아 기본 티어보다 {shift}단계 올라가요.",
+        })
+    if bad:
+        names = [store.augment_name(p) for p, _ in bad]
+        shift = sum(d for _, d in bad)
+        reasons.append({
+            "kind": REASON_ANTI,
+            "text": f"⚠ 이미 고른 {_quoted(names)} 증강과 궁합이 맞지 않아 기본 티어보다 {shift}단계 내려가요.",
+        })
+
+    if build_type and build_fit:
+        label = BUILD_TYPE_LABELS.get(build_type, str(build_type).upper())
+        if build_fit < 0:
+            reasons.append({
+                "kind": REASON_FIT,
+                "text": f"선택한 {label} 빌드 방향에 잘 어울려 {-build_fit}단계 더 높게 평가돼요.",
+            })
+        else:
+            reasons.append({
+                "kind": REASON_FIT_BAD,
+                "text": f"선택한 {label} 빌드 방향과 잘 맞지 않아 {build_fit}단계 낮게 평가돼요.",
+            })
+
+    fixed = [int(x) for x in AUGMENT_ITEMS.get(int(aug_id), [])]
+    if not fixed and int(aug_id) == 3081 and champion:
+        w = champion.get("weapon") or {}
+        fixed = [int(x) for x in (w.get("items") or [])][:1]
+    if fixed:
+        item_names = ", ".join(store.item_name(i) for i in fixed)
+        reasons.append({
+            "kind": REASON_ITEM,
+            "text": f"이 증강을 고르면 {item_names} 아이템을 함께 올리는 구성이 핵심이에요.",
+        })
+
+    if risky:
+        names = list(risky.get("partners") or [])[:3]
+        if names:
+            reasons.append({
+                "kind": REASON_RISKY,
+                "text": f"지금 단독 효율은 낮지만, 다음 증강에서 {_quoted(names)} 같은 짝이 뜨면 최대 {risky.get('tier', 'S')}티어까지 노릴 수 있어요.",
+            })
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# League of Legends Item Set (for the LCU shop "아이템 세트" tab)
+# ---------------------------------------------------------------------------
+
+ITEM_SET_UID = "aram-mayhem-overlay"     # fixed id of OUR item set (never touch others)
+ITEM_SET_PREFIX = "[ARAM Mayhem]"
+ITEM_SET_BLOCK_CORE = "추천 코어 순서"
+ITEM_SET_BLOCK_NEXT = "이후 후보"
+ITEM_SET_BLOCK_WEAPON = "운명의 무기"
+
+
+def build_shop_item_set(
+    view: Optional[dict[str, Any]],
+    champion_key: Any,
+    champion_name: str,
+    title: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Build a valid League of Legends Item Set JSON object for the LCU shop.
+
+    Blocks: 추천 코어 순서 (numbered core order) / 이후 후보 (follow-up picks) /
+    운명의 무기 (Weapon of Destiny). The set is tagged with the fixed `uid`
+    `aram-mayhem-overlay` and the title prefix `[ARAM Mayhem]` so the LCU
+    push only ever replaces this set and leaves every user item set untouched.
+    Returns None when there is no recommended item to build.
+    """
+    view = view or {}
+    rec = view.get("recommended") or view.get("main_build") or {}
+    builds = rec.get("builds") or []
+    b = builds[0] if builds else {}
+    chips = b.get("items") or []
+    # Final guard: even if a view was built elsewhere, never put two items of one
+    # exclusive group (or a duplicate) into the LCU shop item set.
+    ids = filter_exclusive([], [int(c["id"]) for c in chips])
+    if not ids:
+        return None
+    steps = int(b.get("steps") or 0)
+    if steps > 0:
+        core = ids[:steps]
+        rest = ids[steps:]
+    else:
+        core = []
+        rest = ids
+
+    blocks: list[dict[str, Any]] = []
+    if core:
+        blocks.append({
+            "type": ITEM_SET_BLOCK_CORE,
+            "items": [{"id": str(i), "count": 1} for i in core],
+        })
+    if rest:
+        blocks.append({
+            "type": ITEM_SET_BLOCK_NEXT if core else "추천 아이템",
+            "items": [{"id": str(i), "count": 1} for i in rest],
+        })
+    weapon = b.get("weapon") or {}
+    w_items: list[int] = filter_exclusive(ids, [int(x) for x in (weapon.get("items") or [])])
+    if w_items:
+        blocks.append({
+            "type": ITEM_SET_BLOCK_WEAPON,
+            "items": [{"id": str(i), "count": 1} for i in w_items[:2]],
+        })
+    if not blocks:
+        return None
+
+    name = (champion_name or "").strip()
+    t = (title or "").strip()
+    if not t:
+        t = f"{ITEM_SET_PREFIX} {name}".strip()
+    elif not t.startswith(ITEM_SET_PREFIX):
+        t = f"{ITEM_SET_PREFIX} {t}"
+    out: dict[str, Any] = {
+        "title": t,
+        "type": "custom",
+        "map": "any",
+        "mode": "any",
+        "priority": False,
+        "sortrank": 0,
+        "blocks": blocks,
+        "uid": ITEM_SET_UID,
+    }
+    try:
+        if champion_key not in (None, ""):
+            out["associatedChampions"] = [int(champion_key)]
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
+    """Everything the overlay needs to draw the current screen."""
+    enc = encounter_by_id(state.get("encounter"))
+    X, Z, hacked = encounter_rules(enc)
+    step = current_step(store, state)
+    ch = store.champion(state.get("champion"))
+    picks = [int(p) for p in state.get("picks", [])]
+    slots = state.get("slots", []) or []
+    rarity = int(state.get("rarity", 0) or 0)
+    rerolls = int(state.get("rerolls", 0) or 0)
+    build_type = state.get("build")
+    upgrade = hacked and rerolls == 0
+    picks_done = max(0, Z - len(picks)) <= 1  # cannot add "already have" at the last round
+
+    view: dict[str, Any] = {
+        "step": step,
+        "encounter": enc,
+        "offers": X,
+        "rounds": Z,
+        "champion": {"id": ch["id"], "name": ch["name"]} if ch else None,
+        "build_type": build_type,
+        "build_options": [],
+        "rarity": rarity,
+        "rarity_label": rarity_label(rarity),
+        "upgrade": upgrade,
+        "picks": [
+            {
+                "id": p,
+                "name": store.augment_name(p),
+                "rarity": store.rarity_of(p),
+                "cell": store.sprite_cell.get(p, -1),
+            }
+            for p in picks
+        ],
+        "round_text": f"{len(picks) + 1}번째 증강" if step in ("rarity", "offers", "verdict") else "",
+        "headline": "",
+        "subline": None,
+        "cards": [],
+        "main_build": None,
+        "verdict": None,
+        "slot_chips": [],
+        "show_have_button": False,
+    }
+
+    if ch:
+        view["build_options"] = [
+            {"type": b.get("type"), "label": BUILD_TYPE_LABELS.get(b.get("type"), str(b.get("type")).upper())}
+            for b in ch.get("builds", []) or []
+        ]
+        # Always available recommended build (for the mini item bar + LCU shop
+        # item set), even before the verdict step.
+        rec_builds = build_for_picks(ch, picks, build_type)
+        rec_view = _build_view(store, rec_builds)
+        view["recommended"] = {
+            "title": "추천 아이템",
+            "builds": rec_view["builds"],
+            "weapon_hint": rec_view["weapon_hint"],
+        }
+
+    if step == "encounter":
+        view["headline"] = "이번 판 조우자는?"
+        return view
+    if step == "champion":
+        view["headline"] = enc["name"]
+        view["subline"] = "내 챔피언은?"
+        return view
+    if step == "rarity":
+        view["headline"] = "무슨 등급이 떴나요?"
+        view["show_have_button"] = len(picks) < Z - 1
+        return view
+    if step == "have":
+        view["headline"] = "이미 고른 증강은?"
+        return view
+
+    # ---- offers / verdict / done all need the champion ----
+    if not ch:
+        return view
+
+    tiers = ch.get("tiers", [])
+    synergy = store.synergy
+
+    # slots chips (also shown in offers picker)
+    view["slot_chips"] = [
+        {
+            "index": i,
+            "id": int(s["id"]),
+            "name": store.augment_name(int(s["id"])),
+            "rarity": store.rarity_of(int(s["id"])) or rarity,
+            "cell": store.sprite_cell.get(int(s["id"]), -1),
+            "left": int(s.get("left", 0)),
+        }
+        for i, s in enumerate(slots)
+    ]
+
+    if step == "offers":
+        replacing = state.get("replacing")
+        eff = rarity + 1 if (replacing is not None and (upgrade or state.get("golden"))) else rarity
+        if replacing is None:
+            view["headline"] = f"나온 증강 {X}개를 눌러 주세요"
+        else:
+            view["headline"] = "리롤해서 뭐가 나왔나요?"
+        view["subline"] = f"{view['round_text']} · {rarity_label(rarity)}"
+        view["offers_rarity"] = eff
+        view["offers_rarity_label"] = rarity_label(eff)
+        view["show_have_button"] = len(picks) < Z - 1
+        return view
+
+    if step == "done":
+        builds = build_for_picks(ch, picks, build_type)
+        mb = _build_view(store, builds)
+        if build_type:
+            label = f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 추천 빌드"
+        elif any(str(p) in (ch.get("with") or {}) for p in picks):
+            label = "고른 증강에 맞는 추천 코어 아이템"
+        else:
+            label = "챔피언 기본 빌드"
+        view["main_build"] = {"title": label, **mb}
+        view["headline"] = "증강 완성!"
+        view["subline"] = ch["name"]
+        return view
+
+    # ---- verdict ----
+    slot_objs = [
+        {
+            "id": int(s["id"]),
+            "left": int(s.get("left", 0)),
+            "bonus": int(s.get("bonus", 0)),
+            "rarity": store.rarity_of(int(s["id"])) or rarity,
+        }
+        for s in slots
+    ]
+    pool_rarity = rarity + 1 if upgrade else rarity
+    pool = store.pool_for_rarity(pool_rarity)
+    v = verdict(slot_objs, picks, tiers, synergy, pool, upgrade=upgrade)
+    view["offers_rarity"] = pool_rarity
+    view["offers_rarity_label"] = rarity_label(pool_rarity)
+    view["verdict"] = {
+        "take": v["take"],
+        "reroll": v["reroll"],
+        "better": v["better"],
+        "total": v["total"],
+        "ranked": v["ranked"],
+    }
+
+    ranked_by_id = {e["id"]: e for e in v["ranked"]}
+    top_id = v["ranked"][0]["id"]
+    take = v["take"]
+    reroll = v["reroll"]
+    names = lambda ids: " · ".join(store.augment_name(i) for i in ids)  # noqa: E731
+    eff_label = rarity_label(rarity + 1 if upgrade else rarity)
+    if take is not None:
+        view["headline"] = f"{names([take])} 고르세요!"
+    elif len(reroll) == 1 and reroll[0] == top_id:
+        view["headline"] = "이것도 리롤해 보세요"
+    elif upgrade:
+        view["headline"] = f"{names(reroll)} 먼저 리롤!"
+    else:
+        view["headline"] = f"{names([top_id])} 남기고 리롤!"
+    if take is None:
+        if upgrade:
+            view["subline"] = f"첫 리롤은 {eff_label} 증강이 나와요"
+        else:
+            view["subline"] = f"티어가 더 높은 {eff_label} 증강: {v['total']}개 중 {v['better']}개"
+
+    rounds_left = Z - len(picks) - 1
+    bonus_labels = enc.get("bonus") or []
+    cards = []
+    for idx, s in enumerate(slot_objs):
+        sid = s["id"]
+        aug = store.augment(sid)
+        entry = ranked_by_id.get(sid)
+        if not aug or not entry:
+            continue
+        if sid == take:
+            action = "take"
+        elif sid in reroll:
+            action = "reroll"
+        elif sid == top_id:
+            action = "keep"
+        else:
+            action = None
+
+        risky = risky_pick(entry, picks, tiers, synergy, rounds_left)
+        risky_view = None
+        if risky:
+            partners = " · ".join(store.augment_name(p) for p in risky["partners"][:3])
+            if action == "reroll":
+                tail = "리롤이 안전합니다. 그래도 고점을 노려 보시겠습니까?"
+            else:
+                tail = "고점을 노려 보시겠습니까?"
+            risky_view = {
+                "tier": risky["tier"],
+                "partners": [store.augment_name(p) for p in risky["partners"]],
+                "text": f"승리를 보장하지 않습니다. 하지만 {partners} 같은 짝이 뜨면 최대 {risky['tier']}티어. {tail}",
+            }
+
+        fit = build_type_note(ch, build_type, sid)
+        fit_view = None
+        if build_type and fit < 0:
+            fit_view = {"good": True, "text": f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 빌드에 잘 맞음"}
+        elif build_type and fit > 0:
+            fit_view = {"good": False, "text": f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 빌드에 안 맞음"}
+
+        builds = build_for_picks(ch, [sid] + picks, build_type)
+        if build_type:
+            b_label = f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 추천 빌드"
+        elif str(sid) in (ch.get("with") or {}):
+            b_label = "추천 빌드"
+        elif any(str(p) in (ch.get("with") or {}) for p in picks):
+            b_label = "고른 증강 기준 빌드"
+        else:
+            b_label = "챔피언 기본 빌드"
+        b_view = _build_view(store, builds)
+
+        reasons = card_reasons(
+            store,
+            aug_id=sid,
+            tier=entry["tier"],
+            pick_deltas=entry.get("pick_deltas", []),
+            build_type=build_type,
+            build_fit=fit,
+            champion=ch,
+            risky=risky_view,
+        )
+
+        cards.append(
+            {
+                "index": idx,
+                "id": sid,
+                "name": aug["name"],
+                "text": aug.get("text", ""),
+                "rarity": s["rarity"],
+                "rarity_label": rarity_label(s["rarity"]),
+                "cell": store.sprite_cell.get(sid, -1),
+                "base": entry["base"],
+                "tier": entry["tier"],
+                "tier_changed": entry["base"] != entry["tier"],
+                "must": sid in (ch.get("must") or []),
+                "good": [store.augment_name(p) for p in entry["good"]],
+                "bad": [store.augment_name(p) for p in entry["bad"]],
+                "pick_deltas": [[int(p), int(d)] for p, d in entry.get("pick_deltas", [])],
+                "reasons": reasons,
+                "reasons_text": [r["text"] for r in reasons],
+                "fit": fit_view,
+                "risky": risky_view,
+                "action": action,
+                "action_label": {"take": "★ 선택", "reroll": "↻ 리롤", "keep": "남기기"}.get(action),
+                "left": s["left"],
+                "bonus": s["bonus"],
+                "bonus_label": bonus_labels[s["bonus"] - 1] if bonus_labels and 0 < s["bonus"] <= len(bonus_labels) else None,
+                "has_bonus_button": bool(bonus_labels),
+                "bonus_rule": enc.get("rule", ""),
+                "build_label": b_label,
+                "build": b_view["builds"],
+                "weapon_hint": b_view["weapon_hint"],
+                "upgrade_note": upgrade and s["left"] > 0,
+            }
+        )
+    view["cards"] = cards
+
+    # main build shown under the verdict is the build for already-picked augments
+    if picks:
+        mb_builds = build_for_picks(ch, picks, build_type)
+        mb = _build_view(store, mb_builds)
+        if build_type:
+            label = f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 추천 코어 아이템"
+        elif any(str(p) in (ch.get("with") or {}) for p in picks):
+            label = "고른 증강에 맞는 추천 코어 아이템"
+        else:
+            label = "챔피언 기본 빌드"
+        view["main_build"] = {"title": label, **mb}
+    return view
+
+
+# ---------------------------------------------------------------------------
+# State transitions (shared by the GUI and tests)
+# ---------------------------------------------------------------------------
+
+
+def new_game_state(state: dict[str, Any]) -> dict[str, Any]:
+    """`새 판 시작`: keep nothing but the defaults."""
+    return empty_state()
+
+
+def default_slot_left(picks: list[int]) -> int:
+    """Augment 1402 grants an extra reroll on each slot of the next offer."""
+    return 2 if picks and int(picks[-1]) == 1402 else 1
+
+
+def pick_offer_augment(store: DataStore, state: dict[str, Any], aug_id: int) -> dict[str, Any]:
+    """User selected an augment in the offer/reroll picker."""
+    enc = encounter_by_id(state.get("encounter"))
+    X, Z, _ = encounter_rules(enc)
+    st = {**state, "picks": list(state.get("picks", [])), "slots": [dict(s) for s in state.get("slots", [])]}
+    aug_id = int(aug_id)
+    if st.get("replacing") is None:
+        if len(st["slots"]) >= X:
+            return st
+        st["slots"].append({"id": aug_id, "left": default_slot_left(st["picks"]), "bonus": 0})
+    else:
+        idx = int(st["replacing"])
+        if 0 <= idx < len(st["slots"]):
+            old = st["slots"][idx]
+            st["slots"][idx] = {"id": aug_id, "left": max(0, int(old.get("left", 0)) - 1), "bonus": 0}
+        st["replacing"] = None
+        st["rerolls"] = int(st.get("rerolls", 0)) + 1
+    st["golden"] = False
+    return st
+
+
+def take_card(store: DataStore, state: dict[str, Any], aug_id: int) -> dict[str, Any]:
+    """`이걸로 골랐어요`: add the card to picks and reset the offer."""
+    enc = encounter_by_id(state.get("encounter"))
+    X, Z, _ = encounter_rules(enc)
+    if aug_id not in [int(s["id"]) for s in state.get("slots", [])]:
+        return state
+    if len(state.get("picks", [])) >= Z:
+        return state
+    return {
+        **empty_state(),
+        "encounter": state.get("encounter"),
+        "champion": state.get("champion"),
+        "build": state.get("build"),
+        "picks": list(state.get("picks", [])) + [int(aug_id)],
+        "rerolls": int(state.get("rerolls", 0)),
+    }
+
+
+def start_reroll(state: dict[str, Any], slot_index: int) -> dict[str, Any]:
+    slots = state.get("slots", [])
+    if not (0 <= slot_index < len(slots)) or int(slots[slot_index].get("left", 0)) <= 0:
+        return state
+    return {**state, "replacing": slot_index, "golden": False}
+
+
+def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]) -> Optional[dict[str, Any]]:
+    """Apply a screen-read set of 3-4 augment ids (ONNJ live-read behaviour).
+
+    Returns the new state or None when the detection does not fit the current
+    state (e.g. containing an augment that was already picked).
+    """
+    enc = encounter_by_id(state.get("encounter"))
+    X, Z, _ = encounter_rules(enc)
+    ch = store.champion(state.get("champion"))
+    if not ch:
+        return None
+    ids = [int(i) for i in ids]
+    picks = [int(p) for p in state.get("picks", [])]
+    if len(picks) >= Z:
+        return None
+    if any(i in picks for i in ids):
+        return None
+    if len(ids) < X and all(any(i == int(s["id"]) for s in state.get("slots", [])) for i in ids):
+        return None
+    old_slots = state.get("slots", [])
+    old_by_id = {int(s["id"]): s for s in old_slots}
+    rarity = min((store.rarity_of(i) or 3) for i in ids)
+    new_slots = []
+    for i in ids:
+        prev = old_by_id.get(i)
+        left = int(prev["left"]) if prev else default_slot_left(picks)
+        bonus = int(prev.get("bonus", 0)) if prev else 0
+        new_slots.append({"id": i, "left": left, "bonus": bonus})
+    rerolled = any(int(s["id"]) in ids for s in old_slots)
+    new_state = {
+        **state,
+        "encounter": state.get("encounter") or "none",
+        "picks": picks,
+        "rarity": rarity,
+        "slots": new_slots,
+        "replacing": None,
+        "having": False,
+        "rerolls": int(state.get("rerolls", 0)) + (1 if rerolled else 0),
+        "golden": False,
+    }
+    return new_state
+
+
+def random_draw(store: DataStore, state: dict[str, Any], rng=None) -> dict[str, Any]:
+    """`랜덤으로 뽑기` button: fill the remaining slots with random augments.
+    Prefers augments that appear in the champion's tier list."""
+    import random
+
+    rng = rng or random
+    enc = encounter_by_id(state.get("encounter"))
+    X, Z, hacked = encounter_rules(enc)
+    ch = store.champion(state.get("champion"))
+    if not ch:
+        return state
+    rarity = int(state.get("rarity", 0))
+    rerolls = int(state.get("rerolls", 0))
+    replacing = state.get("replacing")
+    upgrade = hacked and rerolls == 0
+    eff = rarity + 1 if (replacing is not None and (upgrade or state.get("golden"))) else rarity
+    taken = set(int(p) for p in state.get("picks", [])) | {int(s["id"]) for s in state.get("slots", [])}
+    pool = [int(a["id"]) for a in store.listed_augments if int(a.get("rarity", 0)) == eff and int(a["id"]) not in taken]
+    tier = store.tier_set(ch)
+    in_tier = [i for i in pool if i in tier]
+    other = [i for i in pool if i not in tier]
+    need = (X - len(state.get("slots", []))) if replacing is None else 1
+    need = min(need, len(in_tier) + len(other))
+    picked: list[int] = []
+    lists = [list(in_tier), list(other)]
+    for _ in range(need):
+        src = lists[0] if lists[0] else lists[1]
+        if not src:
+            break
+        idx = int(rng.random() * len(src))
+        picked.append(src.pop(idx))
+    st = state
+    for i in picked:
+        st = pick_offer_augment(store, st, i)
+    return st
+
+
+# ---------------------------------------------------------------------------
+# CLI smoke test
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    store = DataStore.load()
+    print(f"data version {store.version}, champions {len(store.champions)}, augments {len(store.augments)} (listed {len(store.listed_augments)})")
+    garen = store.champion("Garen")
+    state = empty_state(encounter="none", champion="Garen", rarity=2)
+    slots = [940, 2100]  # placeholder ids replaced below
+    pool = store.pool_for_rarity(2)
+    slots = [{"id": pool[0], "left": 1, "bonus": 0}, {"id": pool[1], "left": 1, "bonus": 0}, {"id": pool[2], "left": 1, "bonus": 0}]
+    st = {**state, "slots": slots}
+    view = compute_view(store, st)
+    print("headline:", view["headline"])
+    for c in view["cards"]:
+        print(" -", c["name"], c["base"], "->", c["tier"], c["action_label"], "| build:", [i["name"] for i in c["build"][0]["items"]])
