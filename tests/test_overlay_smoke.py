@@ -28,9 +28,9 @@ DATA_PATH = ROOT / "data" / "mayhem_data.json"
 try:
     import overlay  # noqa: E402
     import vision  # noqa: E402
-    from PySide6.QtCore import QRect, Qt  # noqa: E402
+    from PySide6.QtCore import QPoint, QRect, Qt  # noqa: E402
     from PySide6.QtGui import QImage, QPixmap  # noqa: E402
-    from PySide6.QtWidgets import QApplication  # noqa: E402
+    from PySide6.QtWidgets import QApplication, QLabel, QScrollArea  # noqa: E402
 
     _QT_OK = True
     _QT_ERR = ""
@@ -321,7 +321,7 @@ class OverlaySmokeTests(unittest.TestCase):
                 self.assertGreaterEqual(p["rect"].top(), prect.top() - 1e-6)
                 self.assertLessEqual(p["rect"].bottom(), prect.bottom() + 1e-6)
             kinds = [p["kind"] for p in pills]
-            self.assertTrue(any(k in ("tier", "tier_none") for k in kinds))
+            self.assertTrue(any(k in ("tier", "tier_none", "tier_global") for k in kinds))
             if card.get("action"):
                 self.assertIn("action_" + card["action"], kinds)
             if card.get("must"):
@@ -850,19 +850,38 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.state["picks"], [])
         self.assertEqual(w.state["champion"], "Garen")
 
-        # the startup control panel auto-hides when the game is first detected
-        # (F7 reopens it); a panel the user opened by hand is left alone
+        # game start never auto-hides the control panel: it stays visible as-is
+        # and switches to the read-only 인게임 뷰 page (1)
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
         w.show_panel()
+        w.show_page(0)
         w._panel_user_opened = False
+        self.assertTrue(w.isVisible())
+        self.assertEqual(w.current_page, 0)
         w.apply_live_update({
             "in_game": True, "champion_name": "Garen", "raw_champion_name": "",
             "level": 4, "game_time": 20.0, "game_mode": "ARAM", "owned_item_ids": [],
         })
         self._pump()
-        self.assertFalse(w.manual_open)
-        self.assertFalse(w.isVisible())
-        w.toggle_manual(True)          # user reopens with F7
+        self.assertTrue(w.manual_open)
+        self.assertTrue(w.isVisible())
+        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.page_stack.currentIndex(), 1)
+        self.assertTrue(w.btn_tab_ingame.isChecked())
+        # a settings page the user opened on purpose is respected on game start
+        w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
+        w.toggle_settings(True)
+        self.assertEqual(w.current_page, 2)
+        w.apply_live_update({
+            "in_game": True, "champion_name": "Garen", "raw_champion_name": "",
+            "level": 4, "game_time": 25.0, "game_mode": "ARAM", "owned_item_ids": [],
+        })
+        self._pump()
+        self.assertEqual(w.current_page, 2)
+        self.assertTrue(w.isVisible())
+        w.toggle_settings(False)
+        self.assertEqual(w.current_page, 1)
+        w.toggle_manual(True)          # panel stays reachable with F7 too
         self.assertTrue(w.manual_open)
         self.assertTrue(w.isVisible())
 
@@ -1289,6 +1308,163 @@ class OverlaySmokeTests(unittest.TestCase):
             worker._last_tooltip_poll = 0.0
             worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
         self.assertEqual(got, [aid])
+
+    # ------------------------------------------------------------------ 16
+    def test_16_exhausted_rerolls_only_top_card_shows_pick_badge(self):
+        w = self.win
+        self._verdict_garen()
+        self.assertEqual(len(w.state["slots"]), 3)
+        # spend every slot's reroll → all left == 0
+        w.state["slots"] = [{**s, "left": 0} for s in w.state["slots"]]
+        w.state["rerolled_slots"] = [True] * len(w.state["slots"])
+        w.refresh()
+        self._pump()
+        cards = w.view["cards"]
+        top_id = w.view["verdict"]["ranked"][0]["id"]
+        top = next(c for c in cards if c["id"] == top_id)
+        self.assertEqual(top["action"], "pick")
+        self.assertEqual(top["action_label"], "★ 고르세요")
+        for c in cards:
+            if c["id"] != top_id:
+                self.assertIsNone(c["action"])
+                self.assertIsNone(c["action_label"])
+        # the card overlay draws exactly one 고르세요 pill — on the top card only
+        w.last_detection = _fake_detection([c["id"] for c in cards], store=w.store)
+        w._render_card_overlay()
+        self._pump()
+        ov = w.card_overlay
+        self.assertEqual(len(ov.layout_records), 3)
+        seen = []
+        for rec, ent in zip(ov.layout_records, ov.entries):
+            pill_kinds = [p["kind"] for p in rec["pills"]]
+            pick_pills = [p for p in rec["pills"] if p["kind"] == "action_pick"]
+            if ent["card"]["id"] == top_id:
+                self.assertEqual(len(pick_pills), 1)
+                self.assertEqual(pick_pills[0]["text"], "★ 고르세요")
+                seen.append(ent["card"]["id"])
+            else:
+                self.assertFalse(any(k.startswith("action_") for k in pill_kinds))
+                self.assertEqual(pick_pills, [])
+        self.assertEqual(seen, [top_id])
+        # a card that explicitly carries `action_label: None` never gets a verdict pill
+        specs = overlay.CardOverlayWindow._panel_specs(
+            {"tier": "A", "action": "pick", "action_label": None}
+        )
+        self.assertEqual([s[0] for s in specs], ["tier"])
+
+    # ------------------------------------------------------------------ 17
+    def test_17_global_tier_pill_for_unranked_and_clean_card_for_unlisted(self):
+        w = self.win
+        s = w.store
+        eng = overlay.engine
+        garen = s.champion("Garen")
+        known = s.tier_set(garen)
+        unranked = next(int(a["id"]) for a in s.listed_augments if int(a["id"]) not in known)
+        blank = next(
+            int(a["id"]) for a in s.augments
+            if not s.global_augment_stats(int(a["id"])) and not (a.get("text") or "").strip()
+        )
+        rarity = s.rarity_of(unranked) or 2
+        others = [x for x in s.pool_for_rarity(rarity) if x not in (unranked, blank)][:2]
+        w.reset_all()
+        w.choose_encounter("none")
+        w.choose_champion("Garen")
+        st = eng.empty_state(encounter="none", champion="Garen", rarity=rarity)
+        for x in [unranked] + others:
+            st = eng.pick_offer_augment(s, st, x)
+        w.state = st
+        w.refresh()
+        self._pump()
+        stats = s.global_augment_stats(unranked)
+        card = next(c for c in w.view["cards"] if c["id"] == unranked)
+        self.assertIsNone(card["tier"])
+        self.assertEqual(card["global_tier"], stats["avg_tier"])
+        self.assertEqual(card["reasons"], [
+            {"kind": eng.REASON_TIER, "text": f"전체 기준 평균 {stats['avg_tier']}티어예요."}
+        ])
+        # the badge shows the whole-roster average confidently — no "표본 부족" wording
+        specs = overlay.CardOverlayWindow._panel_specs(card)
+        tier_pills = [sp for sp in specs if sp[0] == "tier_global"]
+        self.assertEqual(len(tier_pills), 1)
+        self.assertEqual(tier_pills[0][1], f"전체 평균 {stats['avg_tier']}")
+        self.assertFalse(any("표본" in str(sp[1]) or "부족" in str(sp[1]) for sp in specs))
+
+        # an unlisted augment with neither stats nor description → no reason line, no panel
+        blank_card = {
+            "name": s.augment_name(blank), "tier": None, "global_tier": None,
+            "action": None, "action_label": None, "must": False, "reasons": [],
+        }
+        self.assertEqual(overlay.CardOverlayWindow._panel_specs(blank_card), [])
+        ov = overlay.CardOverlayWindow(w.icons)
+        det = _fake_detection([blank], store=s)
+        ov.configure({"left": 0, "top": 0, "width": 1920, "height": 1080}, QRect(0, 0, 1920, 1080), 1.0)
+        ov.set_cards(det, [blank_card], s)
+        self.assertEqual(len(ov.layout_records), 1)
+        self.assertIsNone(ov.layout_records[0]["panel"])
+        self.assertEqual(ov.layout_records[0]["pills"], [])
+        ov.clear()
+
+    # ------------------------------------------------------------------ 18
+    def test_18_control_window_labels_wrap_and_scroll_areas_never_overflow(self):
+        w = self.win
+        self._verdict_garen(2)
+        self._pump()
+        # every text label in the control panel wraps
+        for lbl in w.findChildren(QLabel):
+            pm = lbl.pixmap()
+            if pm is not None and not pm.isNull():
+                continue
+            if lbl.objectName() in ("numBadge", "numBadgeOff"):
+                continue
+            if lbl.minimumWidth() == lbl.maximumWidth() and lbl.minimumWidth() > 0:
+                continue          # fixed-size badge / icon cell
+            self.assertTrue(lbl.wordWrap(), f"{lbl.objectName() or lbl.text()!r} does not wrap")
+        # in-game view labels wrap for long content too
+        ing = w.ingame_view
+        long_name = "아주아주 긴 이름의 증강 테스트 케이스입니다 정말로 깁니다"
+        ing.set_content({
+            "picks": [
+                {"id": 1, "name": long_name, "cell": -1, "rarity": 2},
+                {"id": 2, "name": long_name, "cell": -1, "rarity": 2},
+                {"id": 3, "name": long_name, "cell": -1, "rarity": 2},
+            ],
+            "synergy": [long_name + " + " + long_name],
+            "direction": {"label": "기본", "title": long_name, "auto_selected": True, "auto_label": long_name},
+            "slots": [{"id": 1, "name": long_name, "owned": True}] * 6,
+            "owned_names": [long_name] * 3,
+            "next_names": [long_name] * 3,
+            "enemies": {"lines": [long_name] * 3},
+            "tips": [long_name] * 3,
+        })
+        self._pump()
+        for lbl in (ing.picks_label, ing.synergy_label, ing.direction_label,
+                    ing.owned_label, ing.next_label, ing.enemy_label, ing.tip_label):
+            self.assertTrue(lbl.wordWrap())
+        for name_lbl in ing.picks_row.findChildren(QLabel):
+            pm = name_lbl.pixmap()
+            if pm is None or pm.isNull():
+                self.assertTrue(name_lbl.wordWrap())
+        w.show_page(1)
+        self._pump()
+        self.assertEqual(w.current_page, 1)
+        # at the default (narrow) width no scroll page overflows horizontally
+        for width in (w.width(), w.minimumWidth()):
+            w.resize(width, w.height())
+            self._pump()
+            for i in range(w.page_stack.count()):
+                page = w.page_stack.widget(i)
+                if not isinstance(page, QScrollArea):
+                    continue
+                inner = page.widget()
+                self.assertIsNotNone(inner)
+                self.assertLessEqual(inner.width(), page.viewport().width() + 1, (i, width))
+                self.assertLessEqual(inner.minimumSizeHint().width(), page.viewport().width() + 1, (i, width))
+                self.assertEqual(page.horizontalScrollBar().maximum(), 0, (i, width))
+                for lbl in inner.findChildren(QLabel):
+                    if not lbl.isVisible():
+                        continue
+                    g = lbl.mapTo(inner, QPoint(0, 0))
+                    self.assertLessEqual(g.x() + lbl.width(), inner.width() + 2, (i, width, lbl.text()[:30]))
 
 
 if __name__ == "__main__":

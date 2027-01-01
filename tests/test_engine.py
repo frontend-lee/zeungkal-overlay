@@ -467,7 +467,69 @@ class ReasonAndItemSetTests(unittest.TestCase):
         rs = engine.card_reasons(s, aug_id=5, tier="C", risky={"tier": "A", "partners": ["a", "b", "c", "d"]})
         self.assertEqual(rs[0]["text"], "다음 증강에서 'a', 'b', 'c' 같은 짝이 뜨면 최대 A티어예요.")
         rs = engine.card_reasons(s, aug_id=5, tier=None)
-        self.assertEqual(rs, [{"kind": engine.REASON_NO_DATA, "text": "아직 통계 표본이 부족해 판단하기 어려워요."}])
+        # neither global stats nor a description → no reason line at all
+        self.assertEqual(rs, [])
+
+    def test_no_champion_tier_fallback_global_stats_then_text_then_blank(self):
+        """tier is None → ① global average tier ② augment description ③ no reason line."""
+        base = self._FakeStore
+
+        # ① global tier aggregate across all champions wins over the description
+        class _GlobalStore(base):
+            def global_augment_stats(self, aid):
+                return {"id": int(aid), "count": 87, "avg_index": 3.09, "avg_tier": "C"}
+
+            def augment(self, aid):
+                return {"id": int(aid), "name": "X", "text": "<b>설명</b>도 있지만 티어 집계 우선."}
+
+        rs = engine.card_reasons(_GlobalStore(), aug_id=5, tier=None)
+        self.assertEqual(rs, [{"kind": engine.REASON_TIER, "text": "전체 기준 평균 C티어예요."}])
+        for banned in ("이 챔피언 통계는", "표본", "없어요", "어려워"):
+            self.assertNotIn(banned, rs[0]["text"])
+
+        # ② no aggregate, but the augment description exists → clean one-line summary
+        class _TextOnlyStore(base):
+            def global_augment_stats(self, aid):
+                return None
+
+            def augment(self, aid):
+                return {
+                    "id": int(aid), "name": "X",
+                    "text": "<b>추가 체력</b>이 물리 관통력으로 전환됩니다. 물리 관통력을 얻습니다.",
+                }
+
+        rs = engine.card_reasons(_TextOnlyStore(), aug_id=5, tier=None)
+        self.assertEqual(rs, [{"kind": engine.REASON_TIER, "text": "추가 체력이 물리 관통력으로 전환됩니다."}])
+
+        # a long description is clipped to one short line at a word boundary
+        class _LongTextStore(base):
+            def global_augment_stats(self, aid):
+                return None
+
+            def augment(self, aid):
+                return {
+                    "id": int(aid), "name": "X",
+                    "text": "<color=#fff>지정한 스킬로 적 챔피언을 이동 불가 상태로 만들거나 이동 스킬을 사용할 수 없게 하면 "
+                            "혜성을 소환해 큰 피해를 입힙니다.</color>",
+                }
+
+        rs = engine.card_reasons(_LongTextStore(), aug_id=5, tier=None)
+        self.assertEqual(rs[0]["kind"], engine.REASON_TIER)
+        self.assertLessEqual(len(rs[0]["text"]), 45)
+        self.assertTrue(rs[0]["text"].endswith("…"))
+        self.assertNotIn("<", rs[0]["text"])
+        self.assertNotIn("\n", rs[0]["text"])
+
+        # ③ neither tier stats nor description → no reason line at all
+        class _EmptyStore(base):
+            def global_augment_stats(self, aid):
+                return None
+
+            def augment(self, aid):
+                return {"id": int(aid), "name": "X", "unlisted": True, "text": ""}
+
+        rs = engine.card_reasons(_EmptyStore(), aug_id=5, tier=None)
+        self.assertEqual(rs, [])
 
     def test_card_reasons_are_short_without_tier_shift_phrases(self):
         """Every reason line is one concise sentence — no 'tier up/down' arithmetic tails."""
@@ -478,7 +540,6 @@ class ReasonAndItemSetTests(unittest.TestCase):
             "단계 낮게", "기본 티어보다",
         ]
         cases = [
-            dict(aug_id=5, tier=None),
             dict(aug_id=5, tier="S"),
             dict(aug_id=5, tier="B", must=True),
             dict(aug_id=5, tier="A", pick_deltas=[(3, -2), (4, -1)]),
@@ -936,7 +997,7 @@ class RealDataTests(unittest.TestCase):
         self.assertIn(s.item_name(6698), item_lines[0])
         _ = garen
 
-    def test_view_reasons_nodata_when_tier_none(self):
+    def test_view_reasons_global_tier_when_champion_tier_none(self):
         s = self.store
         garen = s.champion("Garen")
         known = s.tier_set(garen)
@@ -949,9 +1010,45 @@ class RealDataTests(unittest.TestCase):
         view = engine.compute_view(s, st)
         card = next(c for c in view["cards"] if c["id"] == unknown)
         self.assertIsNone(card["tier"])
-        self.assertEqual(card["reasons"], [
-            {"kind": engine.REASON_NO_DATA, "text": "아직 통계 표본이 부족해 판단하기 어려워요."}
-        ])
+        stats = s.global_augment_stats(unknown)
+        self.assertIsNotNone(stats)
+        self.assertGreater(stats["count"], 0)
+        self.assertEqual(card["reasons"], [{
+            "kind": engine.REASON_TIER,
+            "text": f"전체 기준 평균 {stats['avg_tier']}티어예요.",
+        }])
+
+    def test_global_stats_and_all_three_no_tier_fallbacks_real_data(self):
+        s = self.store
+        # global tier aggregate covers the listed augments and is bounded by the roster
+        with_stats = [a for a in s.augments if s.global_augment_stats(int(a["id"]))]
+        self.assertGreaterEqual(len(with_stats), 200)
+        for a in with_stats:
+            aid = int(a["id"])
+            st = s.global_augment_stats(aid)
+            self.assertEqual(st["id"], aid)
+            self.assertGreater(st["count"], 0)
+            self.assertLessEqual(st["count"], len(s.champions))
+            self.assertIn(st["avg_tier"], engine.TIER_LETTERS)
+            msg = engine.card_reasons(s, aug_id=aid, tier=None)[0]
+            self.assertEqual(msg["kind"], engine.REASON_TIER)
+            self.assertEqual(msg["text"], f"전체 기준 평균 {st['avg_tier']}티어예요.")
+        # spot-check one count against a direct scan of every champion's tiers
+        sample = int(with_stats[0]["id"])
+        manual = sum(1 for c in s.champions if any(sample in row for row in c["tiers"]))
+        self.assertEqual(s.global_augment_stats(sample)["count"], manual)
+        # ② description-only fallback (simulate a store with no aggregate stats)
+        other = next(a for a in s.augments
+                     if not s.global_augment_stats(int(a["id"])) and (a.get("text") or "").strip())
+        rs = engine.card_reasons(s, aug_id=int(other["id"]), tier=None)
+        self.assertEqual(rs[0]["kind"], engine.REASON_TIER)
+        self.assertLessEqual(len(rs[0]["text"]), 45)
+        self.assertTrue(rs[0]["text"].strip())
+        # ③ neither tier stats nor description
+        blank = next(a for a in s.augments
+                     if not s.global_augment_stats(int(a["id"])) and not (a.get("text") or "").strip())
+        rs = engine.card_reasons(s, aug_id=int(blank["id"]), tier=None)
+        self.assertEqual(rs, [])
 
     def test_recommended_and_item_set_real_data(self):
         s = self.store
@@ -1039,12 +1136,24 @@ class RerollDetectionTests(unittest.TestCase):
         self.assertEqual([int(x["left"]) for x in st["slots"]], [0, 0, 0])
         view = engine.compute_view(s, st)
         self.assertEqual(view["verdict"]["reroll"], [])
-        self.assertEqual([c["action"] for c in view["cards"]], ["pick", "pick", "pick"])
+        top_id = view["verdict"]["ranked"][0]["id"]
+        # only the top recommended card gets the 고르세요 badge; the other two stay silent
+        self.assertEqual(
+            [c["action"] for c in view["cards"]],
+            ["pick" if c["id"] == top_id else None for c in view["cards"]],
+        )
+        top = next(c for c in view["cards"] if c["id"] == top_id)
+        self.assertEqual(top["action"], "pick")
+        self.assertEqual(top["action_label"], "★ 고르세요")
+        others = [c for c in view["cards"] if c["id"] != top_id]
+        self.assertEqual(len(others), 2)
+        for c in others:
+            self.assertIsNone(c["action"])
+            self.assertIsNone(c["action_label"])
         self.assertEqual(sum(1 for c in view["cards"] if c["action"] == "reroll"), 0)
         self.assertEqual(sum(1 for c in view["cards"] if "리롤" in (c["action_label"] or "")), 0)
         labels = [c["action_label"] for c in view["cards"]]
-        self.assertEqual(sum(1 for l in labels if "고르세요" in (l or "")), 3)
-        self.assertTrue(any("추천" in l and "고르세요" in l for l in labels))
+        self.assertEqual(sum(1 for l in labels if "고르세요" in (l or "")), 1)
         self.assertIn("고르세요", view["headline"])
         self.assertIn("더 이상 리롤할 수 없어요", view["subline"] or "")
         # all 3 cards replaced (no overlap) → new round: flags and left reset

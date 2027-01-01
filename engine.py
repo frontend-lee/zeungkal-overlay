@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -333,6 +334,7 @@ class DataStore:
         if sprite_path is None:
             sprite_path = self.find_sprite()
         self.sprite_path: Optional[Path] = sprite_path
+        self._global_stats: Optional[dict[int, dict[str, Any]]] = None
 
     # -- loading ----------------------------------------------------------
     @classmethod
@@ -406,6 +408,56 @@ class DataStore:
         if not champion:
             return set()
         return set(self.tier_flat(champion))
+
+    def _build_global_stats(self) -> dict[int, dict[str, Any]]:
+        """Whole-roster tier aggregate: aug_id -> {count, avg_index, avg_tier}.
+
+        Scans every champion's `tiers` rows (index 0 = S … 4 = D) and counts
+        each champion once per augment. The average tier is rounded to the
+        nearest letter.
+        """
+        acc: dict[int, list[float]] = {}   # aug_id -> [champion count, sum of tier row indexes]
+        for c in self.champions:
+            seen: set[int] = set()
+            for row_idx, row in enumerate(c.get("tiers") or []):
+                for x in row or []:
+                    try:
+                        aid = int(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if aid in seen:
+                        continue
+                    seen.add(aid)
+                    slot = acc.setdefault(aid, [0.0, 0.0])
+                    slot[0] += 1.0
+                    slot[1] += float(row_idx)
+        out: dict[int, dict[str, Any]] = {}
+        for aid, (cnt, total) in acc.items():
+            count = int(cnt)
+            avg_index = total / count
+            idx = max(0, min(len(TIER_LETTERS) - 1, int(avg_index + 0.5)))
+            out[aid] = {
+                "id": aid,
+                "count": count,
+                "avg_index": avg_index,
+                "avg_tier": TIER_LETTERS[idx],
+            }
+        return out
+
+    def global_augment_stats(self, aid: int) -> Optional[dict[str, Any]]:
+        """Global tier aggregate for one augment across all champions.
+
+        Returns `{"id", "count", "avg_index", "avg_tier"}` built from every
+        champion's `tiers` list, or None when no champion lists the augment.
+        """
+        stats = getattr(self, "_global_stats", None)
+        if stats is None:
+            stats = self._build_global_stats()
+            self._global_stats = stats
+        try:
+            return stats.get(int(aid))
+        except (TypeError, ValueError):
+            return None
 
     def search_champions(self, query: str = "") -> list[dict]:
         out = []
@@ -1053,6 +1105,29 @@ def _quoted(names: list[str]) -> str:
     return ", ".join(f"'{n}'" for n in names)
 
 
+def _augment_text_summary(text: Any, limit: int = 44) -> str:
+    """One clean line from an augment description for the no-tier fallback.
+
+    Strips HTML-ish tags, collapses whitespace and keeps the first sentence
+    when it fits, otherwise cuts at a word boundary with an ellipsis.
+    """
+    raw = re.sub(r"<\s*br\s*/?\s*>", " ", str(text or ""), flags=re.IGNORECASE)
+    raw = re.sub(r"</?[^>]+>", "", raw)
+    raw = raw.replace("&nbsp;", " ").replace("\u00a0", " ")
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if not raw:
+        return ""
+    m = re.search(r"^(.+?[.!?。])(?:\s|$)", raw)
+    if m and len(m.group(1)) <= limit:
+        return m.group(1)
+    if len(raw) <= limit:
+        return raw if raw[-1] in ".!?。" else raw + "."
+    cut = raw[: limit - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" .,;:") + "…"
+
+
 def card_reasons(
     store: DataStore,
     *,
@@ -1073,15 +1148,29 @@ def card_reasons(
     * selected build type: `선택한 탱커 빌드에 잘 맞아요.` / `...와 안 맞아요.`
     * fixed items: `이 증강을 고르면 아이템명 아이템을 함께 올려요.`
     * risky high-roll pick: `다음 증강에서 'A', 'B' 같은 짝이 뜨면 최대 S티어예요.`
-    * no tier data: `아직 통계 표본이 부족해 판단하기 어려워요.`
+    * no champion tier: global average tier (`전체 기준 평균 A티어예요.`) → augment description
+      summary → no reason line at all when neither exists.
     * otherwise one short summary line (must / tier based).
     """
     reasons: list[dict[str, str]] = []
     if tier is None:
-        reasons.append({
-            "kind": REASON_NO_DATA,
-            "text": "아직 통계 표본이 부족해 판단하기 어려워요.",
-        })
+        # ① global tier aggregate for this augment across all champions
+        stats_fn = getattr(store, "global_augment_stats", None)
+        stats = stats_fn(aug_id) if callable(stats_fn) else None
+        if stats and int(stats.get("count", 0)) > 0 and stats.get("avg_tier"):
+            reasons.append({
+                "kind": REASON_TIER,
+                "text": f"전체 기준 평균 {stats['avg_tier']}티어예요.",
+            })
+            return reasons
+        # ② no aggregate, but the augment has a description → short clean summary
+        aug_fn = getattr(store, "augment", None)
+        aug = aug_fn(aug_id) if callable(aug_fn) else None
+        summary = _augment_text_summary((aug or {}).get("text", ""))
+        if summary:
+            reasons.append({"kind": REASON_TIER, "text": summary})
+            return reasons
+        # ③ neither tier stats nor a description → leave the card clean (no reason line)
         return reasons
 
     deltas = [(int(p), int(d)) for p, d in pick_deltas]
@@ -1448,8 +1537,8 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
         if not aug or not entry:
             continue
         if no_rerolls_left:
-            # every slot used its reroll (or has none left) → choose instead of reroll
-            action = "pick"
+            # every slot used its reroll (or has none left) → only the top card shows 고르세요
+            action = "pick" if sid == top_id else None
         elif sid == take:
             action = "take"
         elif sid in reroll:
@@ -1462,7 +1551,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
         else:
             action = None
         if action == "pick":
-            action_label = "★ 추천 · 고르세요" if sid == top_id else "고르세요"
+            action_label = "★ 고르세요"
         elif action == "keep" and ((idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0) and sid != top_id:
             action_label = "유지"
         else:
@@ -1488,6 +1577,14 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             fit_view = {"good": True, "text": f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 빌드에 잘 맞음"}
         elif build_type and fit > 0:
             fit_view = {"good": False, "text": f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 빌드에 안 맞음"}
+
+        # no champion-specific tier → carry the whole-roster average tier for the badge
+        global_tier = None
+        if entry["tier"] is None:
+            stats_fn = getattr(store, "global_augment_stats", None)
+            gstats = stats_fn(sid) if callable(stats_fn) else None
+            if gstats and int(gstats.get("count", 0)) > 0:
+                global_tier = gstats.get("avg_tier")
 
         builds = build_for_picks(ch, [sid] + picks, build_type)
         if build_type:
@@ -1523,6 +1620,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
                 "cell": store.sprite_cell.get(sid, -1),
                 "base": entry["base"],
                 "tier": entry["tier"],
+                "global_tier": global_tier,
                 "tier_changed": entry["base"] != entry["tier"],
                 "must": sid in (ch.get("must") or []),
                 "good": [store.augment_name(p) for p in entry["good"]],

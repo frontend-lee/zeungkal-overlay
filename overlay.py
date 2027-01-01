@@ -53,7 +53,7 @@ from PySide6.QtGui import (
     QPainterPath, QPen, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
     QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
@@ -315,6 +315,89 @@ def _take_all(layout) -> None:
             sub = item.layout()
             if sub is not None:
                 _take_all(sub)
+
+
+class FlowLayout(QLayout):
+    """Row layout that wraps its widgets onto the next line when it runs out of width."""
+
+    def __init__(self, parent=None, hspacing: int = 4, vspacing: int = 4):
+        super().__init__(parent)
+        self._items: list = []
+        self._hspacing = int(hspacing)
+        self._vspacing = int(vspacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int):  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):  # noqa: N802
+        return Qt.Orientations(Qt.Orientation(0))
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), test=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, test=False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize()
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, test: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        max_w = max(1, eff.width())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = item.sizeHint()
+            wi = min(hint.width(), max_w)
+            hi = max(1, hint.height())
+            try:
+                if item.hasHeightForWidth():
+                    hi = max(hi, int(item.heightForWidth(wi)))
+            except Exception:
+                pass
+            if x + wi > eff.x() + max_w and line_h > 0:
+                x = eff.x()
+                y += line_h + self._vspacing
+                line_h = 0
+            if not test:
+                item.setGeometry(QRect(QPoint(x, y), QSize(wi, hi)))
+            x += wi + self._hspacing
+            line_h = max(line_h, hi)
+        return y + line_h - rect.y() + m.bottom()
 
 
 _FONT_FAMILIES = [
@@ -1671,17 +1754,16 @@ class ItemChip(QFrame):
 
         name = QLabel()
         name.setTextFormat(Qt.PlainText)
-        fm = QFontMetrics(name.font())
-        max_chars = 11 if compact else 16
         text = item["name"]
-        elided = fm.elidedText(text, Qt.ElideRight, max_chars * 11)
-        name.setText(elided)
+        name.setText(text)
+        name.setWordWrap(True)
+        name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        name.setMinimumWidth(0)
         name.setToolTip(f"{text} (#{item['id']})")
         if item.get("dim"):
             name.setStyleSheet("color: #a8b3c2; font-weight: 600; font-size: 11px;")
         else:
             name.setStyleSheet("color: #e8ecf8; font-weight: 700; font-size: 11px;")
-        name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         lay.addWidget(name, 1)
 
         self._icons = icons
@@ -2101,11 +2183,17 @@ class CardOverlayWindow(QWidget):
             text = f"{base} → {tier}" if (card.get("tier_changed") and base) else str(tier)
             specs.append(("tier", text, TIER_STYLE.get(str(tier), TIER_STYLE["D"])))
         else:
-            specs.append(("tier_none", "표본 부족", TIER_NONE_STYLE))
+            global_tier = str(card.get("global_tier") or "")
+            if global_tier in TIER_STYLE:
+                # no champion-specific tier → show the whole-roster average confidently
+                specs.append(("tier_global", f"전체 평균 {global_tier}", TIER_STYLE[global_tier]))
+            # no aggregate data either → no tier pill (card stays clean)
         action = card.get("action")
         if action and action in ACTION_STYLE:
-            label = card.get("action_label") or ACTION_STYLE[action][0]
-            specs.append((f"action_{action}", str(label), ACTION_STYLE[action][1:]))
+            # an explicit `action_label: None` means "no badge" (e.g. non-top cards once rerolls run out)
+            if not ("action_label" in card and card.get("action_label") is None):
+                label = card.get("action_label") or ACTION_STYLE[action][0]
+                specs.append((f"action_{action}", str(label), ACTION_STYLE[action][1:]))
         if card.get("must"):
             specs.append(("must", "필수", MUST_STYLE))
         return specs
@@ -2121,6 +2209,9 @@ class CardOverlayWindow(QWidget):
         tier = card.get("tier")
         if tier and str(tier) in TIER_STYLE:
             return TIER_STYLE[str(tier)]
+        global_tier = str(card.get("global_tier") or "")
+        if global_tier in TIER_STYLE:
+            return TIER_STYLE[global_tier]
         return TIER_NONE_STYLE
 
     def _measure_panel(self, specs: list[tuple[str, str, Any]], reasons: list[dict[str, Any]],
@@ -2191,6 +2282,13 @@ class CardOverlayWindow(QWidget):
             rect: QRectF = ent["rect"]
             specs = self._panel_specs(card)
             reasons = card.get("reasons") or []
+            if not specs and not reasons:
+                # nothing to say about this card → no panel at all (keeps the card clean)
+                records.append({
+                    "index": idx, "name": card.get("name", ""), "card_rect": rect,
+                    "pills": [], "reasons": [], "panel": None,
+                })
+                continue
             accent = self._panel_accent(card)
             left_bound, right_bound = bounds[idx]
             cell_w = max(40.0, right_bound - left_bound)
@@ -3237,9 +3335,7 @@ class InGameView(QFrame):
         t1.setObjectName("sectionTitle")
         l1.addWidget(t1)
         self.picks_row = QWidget()
-        self.picks_layout = QHBoxLayout(self.picks_row)
-        self.picks_layout.setContentsMargins(0, 0, 0, 0)
-        self.picks_layout.setSpacing(4)
+        self.picks_layout = FlowLayout(self.picks_row, hspacing=4, vspacing=4)
         l1.addWidget(self.picks_row)
         self.picks_label = QLabel("아직 인식된 증강이 없어요")
         self.picks_label.setObjectName("ingameText")
@@ -3265,9 +3361,7 @@ class InGameView(QFrame):
         self.direction_label.setWordWrap(True)
         l2.addWidget(self.direction_label)
         self.build_icons_row = QWidget()
-        self.build_icons_layout = QHBoxLayout(self.build_icons_row)
-        self.build_icons_layout.setContentsMargins(0, 0, 0, 0)
-        self.build_icons_layout.setSpacing(4)
+        self.build_icons_layout = FlowLayout(self.build_icons_row, hspacing=4, vspacing=4)
         l2.addWidget(self.build_icons_row)
         self.owned_label = QLabel("")
         self.owned_label.setObjectName("ingameText")
@@ -3330,6 +3424,8 @@ class InGameView(QFrame):
             ic.setPixmap(self.icons.augment_pixmap(int(p.get("cell", -1)), 24))
             hl.addWidget(ic)
             name = QLabel(str(p.get("name", "")))
+            name.setWordWrap(True)
+            name.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
             name.setStyleSheet(
                 "font-size: 10px; font-weight: 700; color: %s;" % (
                     {1: "#d7dee9", 2: "#f3d08a", 3: "#dcc3ff"}.get(int(p.get("rarity", 0) or 0), "#dfe5f3")
@@ -3337,7 +3433,6 @@ class InGameView(QFrame):
             )
             hl.addWidget(name)
             self.picks_layout.addWidget(holder)
-        self.picks_layout.addStretch(1)
         if picks:
             names = " · ".join(str(p.get("name", "")) for p in picks)
             self.picks_label.setText(f"{len(picks)}개: {names}")
@@ -3376,7 +3471,6 @@ class InGameView(QFrame):
             else:
                 cell.setStyleSheet("border: 1px dashed rgba(255,255,255,0.18); border-radius: 6px;")
             self.build_icons_layout.addWidget(cell)
-        self.build_icons_layout.addStretch(1)
         owned = d.get("owned_names") or []
         next_items = d.get("next_names") or []
         self.owned_label.setText("보유 완료: " + (" · ".join(owned) if owned else "없음"))
@@ -3642,8 +3736,7 @@ class ManualPanel(QFrame):
         q.setObjectName("small")
         dl.addWidget(q)
         self.done_picks_row = QWidget()
-        self.done_picks_layout = QHBoxLayout(self.done_picks_row)
-        self.done_picks_layout.setContentsMargins(0, 0, 0, 0)
+        self.done_picks_layout = FlowLayout(self.done_picks_row, hspacing=4, vspacing=4)
         dl.addWidget(self.done_picks_row)
         ng = QPushButton("새 판 시작 (F10)")
         ng.setObjectName("primary")
@@ -3797,6 +3890,7 @@ class ManualPanel(QFrame):
             name = self.owner.store.augment_name(aid)
             btn = QPushButton(f"{name}  ✕")
             btn.setObjectName("pickChip")
+            btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             btn.setCursor(QCursor(Qt.PointingHandCursor))
             btn.setToolTip(f"{name} — 누르면 이 증강만 지웁니다")
             btn.clicked.connect(lambda checked=False, a=int(aid): self.owner.remove_pick(a))
@@ -3830,6 +3924,7 @@ class ManualPanel(QFrame):
             label = engine.rarity_label(rarity)
             btn = QPushButton(f"{a['name']}   ·  {label}")
             btn.setObjectName("augResult")
+            btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             btn.setProperty("rarity", str(rarity))
             btn.setProperty("augment_id", aid)
             btn.setIcon(self.owner.icons.augment_icon(self.owner.store.sprite_cell.get(aid, -1)))
@@ -3933,8 +4028,10 @@ class ManualPanel(QFrame):
             text = ch["name"] + (f" ↻{left}" if left else "")
             lbl = ClickLabel()
             lbl.setObjectName("slotChip")
-            fm = QFontMetrics(lbl.font())
-            lbl.setText(fm.elidedText(text, Qt.ElideRight, 76))
+            lbl.setText(text)
+            lbl.setWordWrap(True)
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            lbl.setMinimumWidth(0)
             lbl.setToolTip(f"{ch['name']}  (누르면 이 증강을 뺍니다)")
             lbl.setCursor(QCursor(Qt.PointingHandCursor))
             lbl.setAlignment(Qt.AlignCenter)
@@ -3969,6 +4066,8 @@ class ManualPanel(QFrame):
             lbl = QLabel(f"{card['name']}" + (f"  [{card['action_label']}]" if card.get("action_label") else ""))
             lbl.setStyleSheet("font-weight: 700;")
             lbl.setWordWrap(True)
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            lbl.setMinimumWidth(0)
             hl.addWidget(lbl, 1)
             outer.addLayout(hl)
             brow = QHBoxLayout()
@@ -3989,6 +4088,8 @@ class ManualPanel(QFrame):
                 rl = QLabel("\n".join(reasons))
                 rl.setObjectName("reasonText")
                 rl.setWordWrap(True)
+                rl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                rl.setMinimumWidth(0)
                 outer.addWidget(rl)
             self.verdict_list.addWidget(row)
 
@@ -4006,6 +4107,8 @@ class ManualPanel(QFrame):
             box.addWidget(ic)
             lbl = QLabel(p["name"])
             lbl.setWordWrap(True)
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            lbl.setMinimumWidth(0)
             lbl.setAlignment(Qt.AlignCenter)
             lbl.setStyleSheet("font-size: 9px; font-weight: 700;")
             box.addWidget(lbl)
@@ -4390,12 +4493,32 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         set_scroll.setWidget(set_inner)
         self.page_stack.addWidget(set_scroll)
 
+        # every text label in the control panel wraps instead of clipping
+        self._apply_word_wrap()
+
         # measure the real top bar + page hints (platform font widths included) and
         # lock the window to a minimum that can never clip the right-side buttons
         self._min_w, self._min_h = self._measure_min_size()
         self.setMinimumSize(self._min_w, self._min_h)
 
         # (the bottom status bar / footer text was removed — nothing below the pages)
+
+    def _apply_word_wrap(self) -> None:
+        """Enable word wrap on every text QLabel so nothing clips horizontally."""
+        for lbl in self.findChildren(QLabel):
+            try:
+                pm = lbl.pixmap()
+            except Exception:
+                pm = None
+            if pm is not None and not pm.isNull():
+                continue
+            if lbl.objectName() in ("numBadge", "numBadgeOff"):
+                continue
+            lbl.setWordWrap(True)
+            if lbl.minimumWidth() == lbl.maximumWidth() and lbl.minimumWidth() > 0:
+                continue          # fixed-size badge / icon cell
+            lbl.setMinimumWidth(0)
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
     def _measure_min_size(self) -> tuple[int, int]:
         """min width/height from real layout hints: top bar + every page (+ slack)."""
@@ -4887,14 +5010,12 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self.enemies = enemies
             name = self.store.champion_name(key) if key else (champ_raw or "?")
             self._live_chip = f"게임 중: {name} · {lvl}레벨"
-            # first time the game is detected: hide the startup control panel
-            # (F7 reopens it) so only the clean in-game overlays remain
-            if not prev_in_game and self.isVisible() and not self._panel_user_opened:
-                self.manual_open = False
-                self.hide()
             if not prev_in_game:
-                # #7: in-game opens on the read-only 인게임 뷰 page
-                self.show_page(1)
+                # game started: keep the control panel open (never auto-hide it) and
+                # switch it to the read-only 인게임 뷰 page; a settings page the user
+                # opened on purpose is left alone
+                if self.current_page != 2:
+                    self.show_page(1)
             if key and self.state.get("champion") != key:
                 self.choose_champion(key)
             elif new_game_started:

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,6 +74,19 @@ REROLL_BOX_DY = 293.0            # 97 + 196 below the icon centre
 REROLL_BOX_W = 36.0
 REROLL_BOX_H = 18.0
 REROLL_RB_DELTA = 18.0
+
+# --- stat anvil (능력치 모루) screen rejection ------------------------------
+# An anvil choice screen uses the same card row but shows stat options instead
+# of augments and has no reroll buttons under the cards.
+ANVIL_WORDS = ("모루", "파편")
+STAT_WORDS = (
+    "공격력", "주문력", "방어력", "마법 저항력", "공격 속도", "스킬 가속", "이동 속도",
+    "치명타 확률", "치명타 피해", "체력 재생", "마나 재생", "강인함", "관통력",
+    "적응형 능력치", "능력치", "체력", "마나", "흡혈", "생명력", "공격 사거리",
+    "주문 가속", "피해량",
+)
+_STAT_NUMBER_RE = re.compile(r"(?:\+\s*\d|\d+(?:\.\d+)?\s*%)")
+CONFIDENT_ICON_SCORE = 0.85       # below this, with no reroll button + no OCR text → anvil
 
 MATCH_VEC = 24
 CARD_STEPS = (245.3, 236.4)      # card centre spacing at scale 1.0
@@ -901,6 +915,121 @@ def _apply_win_ocr(
     return True
 
 
+def detect_reroll_buttons(img_rgb: np.ndarray, cards: list[CardMatch], unit: float) -> list[bool]:
+    """Per-card check for a visible reroll button under each augment card.
+
+    Augment cards show reroll tokens/buttons below the card; a stat-anvil
+    choice screen has none.  Returns one bool per card (False on any error).
+    """
+    flags: list[bool] = [False] * len(cards)
+    try:
+        rgb = img_rgb.astype(np.float32)
+        h, w = rgb.shape[:2]
+        for i, card in enumerate(cards):
+            C = card.scale * unit
+            cx = card.x * unit
+            cy = card.y * unit + REROLL_BOX_DY * C
+            xa = int(max(0, round(cx - REROLL_BOX_W * C / 2)))
+            xb = int(min(w, round(cx + REROLL_BOX_W * C / 2)))
+            ya = int(max(0, round(cy - REROLL_BOX_H * C / 2)))
+            yb = int(min(h, round(cy + REROLL_BOX_H * C / 2)))
+            if xb > xa and yb > ya:
+                patch = rgb[ya:yb, xa:xb]
+                delta = float((patch[:, :, 0] - patch[:, :, 2]).mean())
+                flags[i] = bool(delta > REROLL_RB_DELTA)
+    except Exception:
+        pass
+    return flags
+
+
+def has_reroll_buttons(cards: list[CardMatch]) -> bool:
+    """True when at least one card shows a reroll button below it."""
+    return any(bool(getattr(c, "has_reroll", False)) for c in cards)
+
+
+def is_anvil_text(text: str) -> bool:
+    """True when card text looks like a stat-anvil option rather than an augment name."""
+    raw = str(text or "")
+    if not raw.strip():
+        return False
+    norm = win_ocr.normalize_name(raw)
+    compact = re.sub(r"\s+", "", raw)
+    if any(w in norm for w in ANVIL_WORDS):
+        return True
+    if _STAT_NUMBER_RE.search(compact):
+        return True
+    return any(w in norm for w in STAT_WORDS)
+
+
+def _candidate_name_norms(candidates: Any) -> list[str]:
+    src = candidates or []
+    pairs = src.items() if isinstance(src, dict) else src
+    out: list[str] = []
+    for item in pairs:
+        try:
+            nm = win_ocr.normalize_name(str(item[1] or ""))
+        except Exception:
+            continue
+        if nm:
+            out.append(nm)
+    return out
+
+
+def _best_name_similarity(text: str, names_norm: list[str]) -> float:
+    norm = win_ocr.normalize_name(text)
+    if not norm or not names_norm:
+        return 0.0
+    best = 0.0
+    for nm in names_norm:
+        if norm == nm:
+            return 1.0
+        s = win_ocr.name_similarity(norm, nm)
+        if s > best:
+            best = s
+    return best
+
+
+def is_anvil_card(card: CardMatch, names_norm: list[str]) -> bool:
+    """True when one OCR-read card is a stat-anvil option, not an augment card."""
+    text = str(getattr(card, "ocr_text", "") or "").strip()
+    if not text or not is_anvil_text(text):
+        return False
+    sim = _best_name_similarity(text, names_norm)
+    if sim >= 0.999:
+        return False          # exact augment name (e.g. '체력 회복 광선', '능력치!')
+    norm = win_ocr.normalize_name(text)
+    compact = re.sub(r"\s+", "", text)
+    if any(w in norm for w in ANVIL_WORDS) or _STAT_NUMBER_RE.search(compact):
+        return True           # '능력치 모루', '공격력 +4', '치명타 확률 20%' …
+    return sim < 0.85         # bare stat wording only counts as anvil when weakly matched
+
+
+def filter_anvil_cards(cards: list[CardMatch], candidates: Any = ()) -> list[CardMatch]:
+    """Reject stat-anvil screens so they never reach the overlay / pick state.
+
+    * any card whose OCR text is a stat/anvil option (and not an augment name)
+      marks the whole frame as an anvil screen → []
+    * no reroll button on any card, no OCR name text at all and weak icon
+      matches → [] (exhausted-reroll augment cards still match their icons
+      strongly, so they pass)
+    """
+    if not cards:
+        return []
+    names_norm = _candidate_name_norms(candidates)
+    if any(is_anvil_card(c, names_norm) for c in cards):
+        return []
+    if all(getattr(c, "has_reroll", None) is False for c in cards):
+        has_text = any(str(getattr(c, "ocr_text", "") or "").strip() for c in cards)
+        if not has_text:
+            confident = any(
+                c.augment_id is not None and float(c.icon_score) >= CONFIDENT_ICON_SCORE
+                for c in cards
+            )
+            if not confident:
+                return []
+    return list(cards)
+
+
 def detect_cards(
     img_rgb: np.ndarray,
     bank: IconBank,
@@ -1016,21 +1145,16 @@ def detect_cards(
 
     if read_reroll_badge:
         try:
-            rgb = img_rgb.astype(np.float32)
-            for card in cards:
-                C = card.scale * unit
-                cx = card.x * unit
-                cy = card.y * unit + REROLL_BOX_DY * C
-                xa = int(max(0, round(cx - REROLL_BOX_W * C / 2)))
-                xb = int(min(w, round(cx + REROLL_BOX_W * C / 2)))
-                ya = int(max(0, round(cy - REROLL_BOX_H * C / 2)))
-                yb = int(min(h, round(cy + REROLL_BOX_H * C / 2)))
-                if xb > xa and yb > ya:
-                    patch = rgb[ya:yb, xa:xb]
-                    delta = float((patch[:, :, 0] - patch[:, :, 2]).mean())
-                    card.has_reroll = delta > REROLL_RB_DELTA
+            flags = detect_reroll_buttons(img_rgb, cards, unit)
+            for card, flag in zip(cards, flags):
+                card.has_reroll = flag
         except Exception:
             pass
+
+    # stat-anvil (능력치 모루) screens are not augment picks → reject the frame
+    cards = filter_anvil_cards(cards, ocr_candidates)
+    if not cards:
+        return None
 
     if ocr_ran:
         method = "win_ocr+icon"

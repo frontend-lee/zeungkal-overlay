@@ -214,6 +214,86 @@ class VisionTests(unittest.TestCase):
             self.assertAlmostEqual(a["center_y"] + 100.0, b["center_y"], delta=3.0)
             self.assertAlmostEqual(a["width"], b["width"], delta=4.0)
 
+    # -- stat anvil (능력치 모루) screen rejection ---------------------------
+    def _fake_card(self, aug_id=0, *, ocr_text="", has_reroll=False, icon_score=0.95, augment_id=None):
+        cell = self.store.sprite_cell.get(int(aug_id), 0)
+        return vision.CardMatch(
+            x=100, y=100, size=107, scale=1.0, cell=cell, icon_score=icon_score, icon_margin=0.1,
+            candidates=[int(aug_id)] if aug_id else [], augment_id=augment_id,
+            ocr_text=ocr_text, has_reroll=has_reroll,
+        )
+
+    def _candidate_names(self):
+        return [(int(a["id"]), str(a.get("name", ""))) for a in self.store.listed_augments]
+
+    def test_anvil_stat_text_cards_are_filtered(self):
+        names = self._candidate_names()
+        for text in ("공격력 +4", "주문력 8%", "방어력", "마법 저항력 +10", "공격 속도 15%",
+                     "스킬 가속 +5", "이동 속도 2%", "치명타 확률 +8%", "체력 +50",
+                     "체력 재생 +2", "마나 재생", "강인함", "관통력 +6",
+                     "능력치 모루", "프리즘 모루", "파편"):
+            cards = [self._fake_card(self.unique[i], ocr_text=text, has_reroll=False) for i in range(3)]
+            self.assertTrue(vision.is_anvil_text(text), text)
+            self.assertEqual(vision.filter_anvil_cards(cards, names), [], text)
+        # even with reroll buttons visible, stat text rejects the frame
+        cards = [self._fake_card(self.unique[0], ocr_text="공격력 +4", has_reroll=True)]
+        self.assertEqual(vision.filter_anvil_cards(cards, names), [])
+
+    def test_real_augment_cards_pass_even_after_rerolls_exhausted(self):
+        names = self._candidate_names()
+        # stat-looking but real augment names are exact matches → kept
+        stat_named = [a for a in self.store.listed_augments
+                      if any(k in str(a["name"]) for k in ("능력치", "체력", "마나", "흡혈"))]
+        self.assertTrue(stat_named)
+        for aug in stat_named[:6]:
+            aid = int(aug["id"])
+            card = self._fake_card(aid, ocr_text=str(aug["name"]), has_reroll=False, augment_id=aid)
+            self.assertTrue(vision.is_anvil_text(str(aug["name"])), "still a stat-word name")
+            kept = vision.filter_anvil_cards([card], names)
+            self.assertEqual([c.augment_id for c in kept], [aid], aug["name"])
+        # normal augment card, already rerolled (no reroll button) → kept
+        ids = self.unique[:3]
+        cards = [self._fake_card(aid, ocr_text=self.store.augment_name(aid), has_reroll=False, augment_id=aid)
+                 for aid in ids]
+        self.assertEqual([c.augment_id for c in vision.filter_anvil_cards(cards, names)], ids)
+        # reroll buttons visible → kept
+        cards = [self._fake_card(aid, ocr_text="", has_reroll=True, augment_id=aid) for aid in ids]
+        self.assertEqual([c.augment_id for c in vision.filter_anvil_cards(cards, names)], ids)
+
+    def test_no_reroll_buttons_and_weak_icons_without_text_is_filtered(self):
+        ids = self.unique[:3]
+        weak = [self._fake_card(aid, ocr_text="", has_reroll=False, icon_score=0.60, augment_id=None)
+                for aid in ids]
+        self.assertEqual(vision.filter_anvil_cards(weak, self._candidate_names()), [])
+        # without reroll buttons but strong icon matches (exhausted rerolls) → kept
+        strong = [self._fake_card(aid, ocr_text="", has_reroll=False, icon_score=0.95, augment_id=aid)
+                  for aid in ids]
+        self.assertEqual(len(vision.filter_anvil_cards(strong, self._candidate_names())), 3)
+
+    def test_detect_cards_rejects_anvil_ocr_frame_and_keeps_real_augments(self):
+        class _FakeOcr:
+            def __init__(self, texts):
+                self.texts = list(texts)
+
+            def is_available(self):
+                return True
+
+            def recognize_name_crops(self, crops):
+                out = [self.texts[i] if i < len(self.texts) else "" for i in range(len(crops))]
+                return out
+
+        ids = self.unique[:3]
+        arr = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        # anvil stat options read by OCR → whole frame rejected
+        det = self.detect(arr, ocr_engine=_FakeOcr(["공격력 +4", "체력 +50", "능력치 모루"]))
+        self.assertIsNone(det)
+        # real augment names read by OCR → frame kept, even with no reroll buttons
+        names = [self.store.augment_name(a) for a in ids]
+        det2 = self.detect(arr, ocr_engine=_FakeOcr(names))
+        self.assertIsNotNone(det2)
+        self.assertEqual(det2.ids(), ids)
+        self.assertFalse(vision.has_reroll_buttons(det2.cards))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
