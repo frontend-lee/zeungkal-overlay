@@ -9,7 +9,8 @@
   * Startup diagnostics: faulthandler appends to overlay_error.log without
     truncating; the duplicate-instance notice goes to a console stderr only.
   * ControlWindow behavior (no system tray any more): always-on-top window,
-    — minimizes (showMinimized), ✕ quits the app completely (_quitting=True),
+    — collapses to the header only (window shade, never showMinimized),
+    ✕ quits the app completely (_quitting=True),
     F7 still toggles show/hide, and ControlWindow.activate_from_second_instance()
     brings a hidden panel to the front.
   * Quit guards (1-second auto-exit regression): quitOnLastWindowClosed and
@@ -41,7 +42,7 @@ DATA_PATH = ROOT / "data" / "mayhem_data.json"
 
 try:
     import overlay  # noqa: E402
-    from PySide6.QtCore import QCoreApplication, Qt, QTimer  # noqa: E402
+    from PySide6.QtCore import QCoreApplication, QPoint, Qt, QTimer  # noqa: E402
     from PySide6.QtWidgets import QApplication  # noqa: E402
 
     _QT_OK = True
@@ -185,7 +186,7 @@ class StartupDiagnosticsTests(unittest.TestCase):
 @unittest.skipUnless(_QT_OK, f"PySide6 not available: {_QT_ERR}")
 @unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
 class ControlWindowBehaviorTests(unittest.TestCase):
-    """No tray any more: always-on-top panel, — minimizes, ✕ quits, F7 hides."""
+    """No tray any more: always-on-top panel, — collapses to the header, ✕ quits, F7 hides."""
 
     @classmethod
     def setUpClass(cls):
@@ -265,20 +266,96 @@ class ControlWindowBehaviorTests(unittest.TestCase):
         # plain top-level window (no Qt.Tool): keeps a taskbar button to restore
         self.assertNotEqual(w.windowType(), Qt.Tool)
 
-    def test_minimize_button_minimizes_instead_of_tray_hide(self):
+    def test_collapse_button_hides_body_to_header_only_and_keeps_always_on_top(self):
         w = self._window()
         self.assertTrue(w.isVisible())
+        h0 = w.height()
+        min_h0 = w.minimumHeight()
+        self.assertGreater(h0, w._header_only_height())
+        self.assertIn("접기", w.btn_min.toolTip())
+        self.assertEqual(w.btn_min.text(), "—")
+
         w.btn_min.click()
         self._pump()
-        self.assertTrue(w.isMinimized())
+        # never minimized to the taskbar; body hidden, header bar only remains
+        self.assertFalse(w.isMinimized())
         self.assertTrue(w.isVisible())
+        self.assertTrue(w.is_collapsed())
+        self.assertFalse(w.page_stack.isVisible())
+        header_h = w._header_only_height()
+        self.assertEqual(w.height(), header_h)
+        self.assertLess(w.height(), h0)
+        self.assertEqual(w.minimumHeight(), header_h)
+        self.assertEqual(w.maximumHeight(), header_h)
+        self.assertTrue(bool(w.windowFlags() & Qt.WindowStaysOnTopHint))
+        self.assertEqual(w.btn_min.text(), "+")
+        self.assertIn("펼치기", w.btn_min.toolTip())
         self.assertFalse(w._quitting)
-        # F7 / show_panel restores it from minimized
+
+        # dragging by the header while collapsed keeps the collapsed height & topmost flag
+        x0, y0 = w.x(), w.y()
+        w._begin_window_drag(QPoint(x0 + 8, y0 + 8))
+        w._drag_to(QPoint(x0 + 68, y0 + 58))
+        w._end_window_drag()
+        self._pump()
+        self.assertEqual(w.height(), header_h)
+        self.assertFalse(w.isMinimized())
+        self.assertTrue(bool(w.windowFlags() & Qt.WindowStaysOnTopHint))
+        self.assertEqual((w.x(), w.y()), (x0 + 60, y0 + 50))
+
+        # F7 hide/show keeps it visible again without un-collapsing/minimizing
         w.toggle_manual(False)
         w.toggle_manual(True)
         self._pump()
+        self.assertTrue(w.isVisible())
+        self.assertFalse(w.isMinimized())
+
+        # pressing — again restores the original expanded height and body
+        w.btn_min.click()
+        self._pump()
+        self.assertFalse(w.is_collapsed())
         self.assertFalse(w.isMinimized())
         self.assertTrue(w.isVisible())
+        self.assertTrue(w.page_stack.isVisible())
+        self.assertEqual(w.height(), h0)
+        self.assertEqual(w.minimumHeight(), min_h0)
+        self.assertEqual(w.maximumHeight(), 16777215)
+        self.assertTrue(bool(w.windowFlags() & Qt.WindowStaysOnTopHint))
+        self.assertEqual(w.btn_min.text(), "—")
+        self.assertIn("접기", w.btn_min.toolTip())
+        self.assertFalse(w._quitting)
+
+    def test_collapsed_state_saves_expanded_height_for_next_launch(self):
+        w = self._window()
+        w.setGeometry(60, 70, 380, 640)
+        self._pump()
+        w.btn_min.click()
+        self._pump()
+        self.assertTrue(w.is_collapsed())
+        w._save_settings()
+        data = overlay.load_settings()
+        # settings.json must record the expanded height, never the 36px header sliver
+        self.assertEqual(data["control_rect"]["h"], 640)
+        self.assertEqual(data["control_rect"]["w"], 380)
+        self.assertEqual((data["control_rect"]["x"], data["control_rect"]["y"]), (60, 70))
+        # next launch comes back fully expanded (not a thin collapsed bar)
+        w2 = overlay.ControlWindow(
+            self.store, monitor=1, roi=None, start_manual=False,
+            start_capture=False, start_live=False, settings=data,
+        )
+        self._wins.append(w2)
+        w2.show_panel()
+        self._pump()
+        self.assertFalse(w2.is_collapsed())
+        self.assertEqual(w2.height(), 640)
+        self.assertTrue(w2.page_stack.isVisible())
+        self.assertIn("접기", w2.btn_min.toolTip())
+        # closing while still collapsed also persists the expanded height
+        self.assertTrue(w.is_collapsed())
+        w._quitting = True
+        w.close()
+        self._pump()
+        self.assertEqual(overlay.load_settings()["control_rect"]["h"], 640)
 
     def test_close_button_quits_the_app_completely(self):
         w = self._window()
@@ -439,23 +516,28 @@ class QuitGuardTests(unittest.TestCase):
         self.assertFalse(w._quitting)
         self.assertFalse(w.isVisible())
 
-    def test_minimize_does_not_end_event_loop(self):
+    def test_collapse_does_not_end_event_loop(self):
         w = self._window()
-        state = {"survived": False, "minimized": False, "quitting": None}
+        state = {"survived": False, "collapsed": None, "minimized": None, "visible": None, "quitting": None}
 
         def _check():
             state["survived"] = True
+            state["collapsed"] = w.is_collapsed()
             state["minimized"] = w.isMinimized()
+            state["visible"] = w.isVisible()
             state["quitting"] = w._quitting
             self.app.quit()
 
         QTimer.singleShot(60, w.btn_min.click)
         QTimer.singleShot(350, _check)
         code = self.app.exec()
-        self.assertTrue(state["survived"], "event loop exited after minimize")
+        self.assertTrue(state["survived"], "event loop exited after collapse")
         self.assertEqual(code, 0)
-        self.assertTrue(state["minimized"])
+        self.assertTrue(state["collapsed"])
+        self.assertFalse(state["minimized"])
         self.assertFalse(state["quitting"])
+        self.assertTrue(state["visible"])
+        self.assertFalse(w.page_stack.isVisible())
 
     def test_close_button_quits_cleanly_inside_event_loop(self):
         w = self._window()

@@ -13,7 +13,7 @@
   B. ItemBarWindow      — 인게임 아이템 창 위에 붙는 6칸 미니 추천 빌드 바.
                           항상 표시되며 구매한 아이템은 127.0.0.1:2999(Live Client Data)로
                           자동 체크됩니다. 드래그로 이동, 테두리로 크기 조절.
-  C. ControlWindow      — F7로 여는 콤팩트 수동 패널(항상 위, 최소화·닫기 버튼).
+  C. ControlWindow      — F7로 여는 콤팩트 수동 패널(항상 위, 헤더만 남기기 접기·닫기 버튼).
                           챔피언 자동 감지, LCU 상점 아이템 세트 자동 반영,
                           수동 조우자/챔피언/증강 선택 폴백(등급 단계 없음).
                           1페이지에는 수동 선택 3개(조우자·챔피언·증강)만, 모니터·
@@ -36,6 +36,7 @@ import argparse
 import faulthandler
 import http.client
 import json
+import math
 import os
 import sys
 import threading
@@ -490,11 +491,12 @@ def _wrap_elide_lines(text: str, fm: QFontMetrics, max_width: float, max_lines: 
 class FlowLayout(QLayout):
     """Row layout that wraps its widgets onto the next line when it runs out of width."""
 
-    def __init__(self, parent=None, hspacing: int = 4, vspacing: int = 4):
+    def __init__(self, parent=None, hspacing: int = 4, vspacing: int = 4, align: str = "left"):
         super().__init__(parent)
         self._items: list = []
         self._hspacing = int(hspacing)
         self._vspacing = int(vspacing)
+        self._align = str(align or "left").lower()
         self.setContentsMargins(0, 0, 0, 0)
 
     def addItem(self, item) -> None:  # noqa: N802
@@ -544,8 +546,10 @@ class FlowLayout(QLayout):
         m = self.contentsMargins()
         eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
         max_w = max(1, eff.width())
-        x = eff.x()
-        y = eff.y()
+        # first pass: measure every item and group them into wrapped rows
+        rows: list[tuple[list[tuple[Any, int, int]], int]] = []
+        cur: list[tuple[Any, int, int]] = []
+        x = 0
         line_h = 0
         for item in self._items:
             w = item.widget()
@@ -559,15 +563,34 @@ class FlowLayout(QLayout):
                     hi = max(hi, int(item.heightForWidth(wi)))
             except Exception:
                 pass
-            if x + wi > eff.x() + max_w and line_h > 0:
-                x = eff.x()
-                y += line_h + self._vspacing
+            if cur and x + wi > max_w:
+                rows.append((cur, line_h))
+                cur = []
+                x = 0
                 line_h = 0
-            if not test:
-                item.setGeometry(QRect(QPoint(x, y), QSize(wi, hi)))
+            cur.append((item, wi, hi))
             x += wi + self._hspacing
             line_h = max(line_h, hi)
-        return y + line_h - rect.y() + m.bottom()
+        if cur:
+            rows.append((cur, line_h))
+        # second pass: place each row left / center / right aligned
+        y = eff.y()
+        for row_items, row_h in rows:
+            row_w = sum(wi for _item, wi, _hi in row_items) + self._hspacing * (len(row_items) - 1)
+            if self._align == "right":
+                row_x = eff.x() + max(0, max_w - row_w)
+            elif self._align == "center":
+                row_x = eff.x() + max(0, (max_w - row_w) // 2)
+            else:
+                row_x = eff.x()
+            for item, wi, hi in row_items:
+                if not test:
+                    item.setGeometry(QRect(QPoint(row_x, y), QSize(wi, hi)))
+                row_x += wi + self._hspacing
+            y += row_h + self._vspacing
+        if rows:
+            y -= self._vspacing
+        return y - rect.y() + m.bottom()
 
 
 _FONT_FAMILIES = [
@@ -2994,6 +3017,9 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         if auto is not None:
             self.auto_direction = str(auto)
         if alternatives is not None:
+            old_n = len(self.alternatives)
+            old_scale = float(self._metrics()["us"])
+            old_geo = QRect(self.geometry())
             self.alternatives = []
             for a in list(alternatives)[:2]:
                 if not isinstance(a, dict) or a.get("id") is None:
@@ -3006,6 +3032,10 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                     "short": str(a.get("short") or ""),
                     "axis": str(a.get("axis") or ""),
                 })
+        else:
+            old_n = len(self.alternatives)
+            old_scale = float(self._metrics()["us"])
+            old_geo = QRect(self.geometry())
         if self.icons is not None:
             for it in self.items:
                 if it.get("id") is not None:
@@ -3013,7 +3043,39 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             for a in self.alternatives:
                 self.icons.request(int(a["id"]))
         self._apply_min_size()
-        self._resize_keep_anchor()
+        if len(self.alternatives) != old_n:
+            self._resize_for_alt_change(old_n, old_scale, old_geo)
+        else:
+            self._resize_keep_anchor()
+
+    def _resize_for_alt_change(self, old_n: int, scale: float, old_geo: QRect) -> None:
+        """Alternatives appeared/disappeared: keep the main 6-slot size fixed and
+        grow/shrink the window itself around them.
+
+        * alt added   → width grows to the right (shifts left only if the screen
+          edge would be crossed) and height grows upward for a 2nd alt row;
+        * alt removed → window shrinks back to the tight 6-slot size.
+        """
+        new = self._calc_size()
+        grow = len(self.alternatives) > old_n
+        s = float(max(0.1, min(self.MAX_SCALE, scale or 1.0)))
+        desired_w = max(1, int(math.ceil(new.width() * s - 1e-9)))
+        desired_h = max(1, int(math.ceil(new.height() * s - 1e-9)))
+        if grow:
+            nw = max(int(old_geo.width()), desired_w)
+            nh = max(int(old_geo.height()), desired_h)
+        else:
+            nw, nh = desired_w, desired_h
+        mw, mh = self._min_size()
+        nw, nh = max(nw, int(mw)), max(nh, int(mh))
+        x = int(old_geo.x())
+        # keep the bottom edge anchored (bar sits above the item HUD)
+        y = int(old_geo.y()) + int(old_geo.height()) - nh
+        screens = [self._screen_geo] if self._screen_geo is not None else self._window_screens()
+        if screens:
+            x, y, nw, nh = _clamp_rect_to_screens(x, y, nw, nh, screens, mw, mh)
+        self.setGeometry(int(x), int(y), int(nw), int(nh))
+        self.update()
 
     def _resize_keep_anchor(self) -> None:
         if self._user_resized:
@@ -3169,8 +3231,16 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             # re-fit tightly instead of pinning the old margins forever.
             content_w = self._main_content_w() + self._divider_w() + self._alt_col_w()
             band = self._band_h()
+            main_w = self._main_content_w()
+            alt_full_w = (self._divider_w() if self.alternatives else
+                          (self.DIV_GAP * 2 + 1 + self.SLOT + self.ALT_ICON_GAP + self.ALT_TEXT_W))
+            alt1_h = self.SLOT
+            alt2_h = 2 * self.SLOT + self.ALT_ROW_GAP
             auto_sizes = {
                 (design.width(), design.height()),
+                (main_w, self.SLOT),
+                (main_w + alt_full_w, alt1_h),
+                (main_w + alt_full_w, alt2_h),
                 (self.PAD * 2 + content_w, max(self.MIN_H, self.PAD * 2 + band)),       # old padded band
                 (self.PAD * 2 + content_w,
                  max(self.MIN_H, self.PAD * 2 + self.BTN_H + self.BTN_GAP + band)),
@@ -3821,10 +3891,10 @@ def _pick_chip_button(owner: Any, aug_id: int, name: str, cell: Optional[int], o
     return btn
 
 
-def _flow_row(hspacing: int = 4, vspacing: int = 4, parent=None) -> tuple[QWidget, FlowLayout]:
+def _flow_row(hspacing: int = 4, vspacing: int = 4, parent=None, align: str = "left") -> tuple[QWidget, FlowLayout]:
     """QWidget + FlowLayout whose height follows wrapped rows inside a QVBoxLayout."""
     host = QWidget(parent)
-    flow = FlowLayout(host, hspacing=hspacing, vspacing=vspacing)
+    flow = FlowLayout(host, hspacing=hspacing, vspacing=vspacing, align=align)
     sp = host.sizePolicy()
     sp.setHeightForWidth(True)
     host.setSizePolicy(sp)
@@ -3881,6 +3951,8 @@ class InGameView(QFrame):
         # grouped enemy-composition topics (see _render_enemies)
         self.damage_split_bar: Optional[SplitBar] = None
         self.damage_share_label: Optional[QLabel] = None
+        self.damage_ap_label: Optional[QLabel] = None
+        self.damage_ad_label: Optional[QLabel] = None
         self.damage_label_chip: Optional[QLabel] = None
         self.crit_pct_label: Optional[QLabel] = None
         self.crit_tag_labels: list[QLabel] = []
@@ -3889,6 +3961,7 @@ class InGameView(QFrame):
         self.bulk_rows: list[dict[str, Any]] = []
         self.utility_rows: list[dict[str, Any]] = []
         self.utility_section: Optional[QWidget] = None
+        self.utility_split_bar: Optional[SplitBar] = None
         self.topic_titles: dict[str, QLabel] = {}
         self.topic_hints: list[QLabel] = []
 
@@ -4339,8 +4412,8 @@ class InGameView(QFrame):
         self.topic_titles[key] = t
         return box, bl, t
 
-    def _topic_tags(self, names: list[str], color: str, tip: str) -> QWidget:
-        host, fl = _flow_row(hspacing=4, vspacing=2)
+    def _topic_tags(self, names: list[str], color: str, tip: str, align: str = "left") -> QWidget:
+        host, fl = _flow_row(hspacing=4, vspacing=2, align=align)
         for cname in names:
             cname = str(cname)
             t = _wrap_tag_label(cname, "champTag", f"{tip} 기여 챔피언: {cname}")
@@ -4385,8 +4458,15 @@ class InGameView(QFrame):
             bl.addWidget(self._topic_tags(champs, color, str(row.get("label") or key)))
         return block, bar, pct
 
-    def _topic_stat_row(self, row: dict[str, Any], base: str = "그룹 합계 대비") -> tuple[QWidget, QLabel]:
-        """Compact stat row: colored label + `N%` + contributor champion tags."""
+    def _topic_stat_row(self, row: dict[str, Any], base: str = "그룹 합계 대비",
+                        halign: Any = None, align: str = "left") -> tuple[QWidget, QLabel]:
+        """Compact stat column: colored label + `N%` + contributor champion tags.
+
+        `halign` / `align` (`left`/`center`/`right`) place the column contents so
+        they line up with the matching segment of the ratio bar above.
+        """
+        if halign is None:
+            halign = Qt.AlignLeft
         key = str(row.get("key") or "")
         color = str(row.get("color") or "#7c9cff")
         val = max(0, min(100, int(row.get("pct") or 0)))
@@ -4394,29 +4474,27 @@ class InGameView(QFrame):
         block = QWidget()
         bl = QVBoxLayout(block)
         bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(2)
-        line = QWidget()
-        rl = QHBoxLayout(line)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(5)
+        bl.setSpacing(1)
         lbl = QLabel(label_txt)
         lbl.setObjectName("barLabel")
-        lbl.setFixedWidth(54)
-        lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        lbl.setWordWrap(True)
+        lbl.setMinimumWidth(0)
+        lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lbl.setAlignment(halign | Qt.AlignVCenter)
         lbl.setStyleSheet("QLabel { color: %s; }" % color)
-        rl.addWidget(lbl)
-        rl.addStretch(1)
+        lbl.setToolTip(f"{label_txt} — {base} {val}%")
+        bl.addWidget(lbl)
         pct = QLabel(f"{val}%")
         pct.setObjectName("barValue")
-        pct.setFixedWidth(34)
-        pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        pct.setWordWrap(True)
+        pct.setMinimumWidth(0)
+        pct.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        pct.setAlignment(halign | Qt.AlignVCenter)
         pct.setToolTip(f"{label_txt} — {base} {val}%")
-        rl.addWidget(pct)
-        bl.addWidget(line)
-        lbl.setToolTip(f"{label_txt} — {base} {val}%")
+        bl.addWidget(pct)
         champs = [str(c) for c in (row.get("champs") or []) if str(c).strip()]
         if champs:
-            bl.addWidget(self._topic_tags(champs, color, label_txt))
+            bl.addWidget(self._topic_tags(champs, color, label_txt, align=align))
         return block, pct
 
     def _render_enemies(self, d: dict[str, Any]) -> None:
@@ -4427,6 +4505,8 @@ class InGameView(QFrame):
         self.threat_tag_labels = []
         self.damage_split_bar = None
         self.damage_share_label = None
+        self.damage_ap_label = None
+        self.damage_ad_label = None
         self.damage_label_chip = None
         self.crit_pct_label = None
         self.crit_tag_labels = []
@@ -4435,6 +4515,7 @@ class InGameView(QFrame):
         self.bulk_rows = []
         self.utility_rows = []
         self.utility_section = None
+        self.utility_split_bar = None
         self.topic_titles = {}
         self.topic_hints = []
         self.enemy_empty_label.setVisible(False)   # never show an empty-state label
@@ -4444,64 +4525,94 @@ class InGameView(QFrame):
             return
         hints = topics.get("hints") or {}
 
-        # ---------- ① 피해 구성: AP+AD stacked 100% + 치명타 비중 ----------
+        # ---------- ① 피해 구성: AP(왼쪽) | AD(오른쪽) 100% + 치명타 비중 ----------
         dmg = topics.get("damage") or {}
         box, bl, _t = self._topic_box(
             "damage", "① 피해 구성", str(hints.get("damage") or "AP+AD 합계 100%"),
             "AP·AD 위협을 합쳐 100%로 나눈 비율과 치명타 비중(AP+AD+치명타 위협 대비) — 마저템과 방어템 중 무엇이 급한지 판단",
         )
         ap_pct, ad_pct = int(dmg.get("ap_pct") or 0), int(dmg.get("ad_pct") or 0)
-        line = QWidget()
-        ll = QHBoxLayout(line)
-        ll.setContentsMargins(0, 0, 0, 0)
-        ll.setSpacing(5)
-        share = QLabel(f"AP {ap_pct}% / AD {ad_pct}%")
+        ap_names = [str(c) for c in (dmg.get("ap_champs") or []) if str(c).strip()]
+        ad_names = [str(c) for c in (dmg.get("ad_champs") or []) if str(c).strip()]
+        crit_names = [str(c) for c in (dmg.get("crit_champs") or []) if str(c).strip()]
+        label_txt = str(dmg.get("label") or "")
+        crit_pct = int(dmg.get("crit_pct") or 0)
+
+        # left column = AP share + AP champion tags, right column = AD share + AD tags
+        share = QLabel(f"AP {ap_pct}%")
         share.setObjectName("barLabel")
         share.setWordWrap(True)
         share.setMinimumWidth(0)
-        share.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        share.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        share.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         share.setToolTip(f"AP {ap_pct}% + AD {ad_pct}% = 100%")
-        ll.addWidget(share, 0, Qt.AlignVCenter)
-        label_txt = str(dmg.get("label") or "")
-        chip = None
-        if label_txt:
-            chip = _wrap_tag_label(label_txt, "buildChip", "적 피해 성향")
-            ll.addWidget(chip, 0, Qt.AlignVCenter)
-        crit_pct = int(dmg.get("crit_pct") or 0)
-        crit_pct_lbl = None
-        if crit_pct > 0:
-            crit_pct_lbl = QLabel(f"치명타 {crit_pct}%")
-            crit_pct_lbl.setObjectName("barLabel")
-            crit_pct_lbl.setWordWrap(True)
-            crit_pct_lbl.setMinimumWidth(0)
-            crit_pct_lbl.setStyleSheet("QLabel { color: #f2d13a; }")
-            crit_pct_lbl.setToolTip(f"치명타 {crit_pct}% — AP+AD+치명타 위협 대비 비중")
-            ll.addWidget(crit_pct_lbl, 0, Qt.AlignVCenter)
-        ll.addStretch(1)
-        bl.addWidget(line)
+        ad_lbl = QLabel(f"AD {ad_pct}%")
+        ad_lbl.setObjectName("barLabel")
+        ad_lbl.setWordWrap(True)
+        ad_lbl.setMinimumWidth(0)
+        ad_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        ad_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        ad_lbl.setToolTip(f"AP {ap_pct}% + AD {ad_pct}% = 100%")
+        left_col = QWidget()
+        lv = QVBoxLayout(left_col)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(2)
+        lv.addWidget(share)
+        if ap_names:
+            lv.addWidget(self._topic_tags(ap_names, "#a78bfa", "AP", align="left"))
+        right_col = QWidget()
+        rv = QVBoxLayout(right_col)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(2)
+        rv.addWidget(ad_lbl)
+        if ad_names:
+            rv.addWidget(self._topic_tags(ad_names, "#fb923c", "AD", align="right"))
+        cols = QWidget()
+        cl = QHBoxLayout(cols)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(6)
+        cl.addWidget(left_col, 1)
+        cl.addWidget(right_col, 1)
+        bl.addWidget(cols)
         self.damage_share_label = share
-        self.damage_label_chip = chip
-        self.crit_pct_label = crit_pct_lbl
+        self.damage_ap_label = share
+        self.damage_ad_label = ad_lbl
         split = SplitBar("#a78bfa", "#fb923c")
         split.set_values(ap_pct, ad_pct)
         split.setToolTip(f"AP {ap_pct}% · AD {ad_pct}% (합계 100%)")
         bl.addWidget(split)
         self.damage_split_bar = split
-        ap_names = [str(c) for c in (dmg.get("ap_champs") or []) if str(c).strip()]
-        ad_names = [str(c) for c in (dmg.get("ad_champs") or []) if str(c).strip()]
-        crit_names = [str(c) for c in (dmg.get("crit_champs") or []) if str(c).strip()]
-        if ap_names or ad_names or crit_names:
-            tag_host, tag_l = _flow_row(hspacing=4, vspacing=2)
-            if ap_names:
-                tag_l.addWidget(self._topic_tags(ap_names, "#a78bfa", "AP"))
-            if ad_names:
-                tag_l.addWidget(self._topic_tags(ad_names, "#fb923c", "AD"))
+        chip = None
+        crit_pct_lbl = None
+        if crit_pct > 0 or crit_names or label_txt:
+            crit_row = QWidget()
+            crl = QHBoxLayout(crit_row)
+            crl.setContentsMargins(0, 0, 0, 0)
+            crl.setSpacing(5)
+            if crit_pct > 0:
+                crit_pct_lbl = QLabel(f"치명타 {crit_pct}%")
+                crit_pct_lbl.setObjectName("barLabel")
+                crit_pct_lbl.setWordWrap(True)
+                crit_pct_lbl.setMinimumWidth(0)
+                crit_pct_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                crit_pct_lbl.setStyleSheet("QLabel { color: #f2d13a; }")
+                crit_pct_lbl.setToolTip(f"치명타 {crit_pct}% — AP+AD+치명타 위협 대비 비중")
+                crl.addWidget(crit_pct_lbl, 0, Qt.AlignVCenter)
             if crit_names:
-                ct = self._topic_tags(crit_names, "#f2d13a", "치명타")
-                tag_l.addWidget(ct)
+                ct = self._topic_tags(crit_names, "#f2d13a", "치명타", align="left")
                 for t in ct.findChildren(QLabel):
                     self.crit_tag_labels.append(t)
-            bl.addWidget(tag_host)
+                crl.addWidget(ct, 1)
+            elif label_txt:
+                crl.addStretch(1)
+            if label_txt:
+                chip = _wrap_tag_label(label_txt, "buildChip", "적 피해 성향")
+                crl.addWidget(chip, 0, Qt.AlignVCenter)
+            elif not crit_names:
+                crl.addStretch(1)
+            bl.addWidget(crit_row)
+        self.damage_label_chip = chip
+        self.crit_pct_label = crit_pct_lbl
         self.threat_layout.addWidget(box)
 
         # ---------- ② 맷집: 체력/방어/마저 3분할 비율 바 (합계 100%) ----------
@@ -4522,17 +4633,33 @@ class InGameView(QFrame):
             bl.addWidget(seg)
             self.bulk_ratio_bar = seg
             self.bulk_section = box
-            for row in bulk:
-                wd, pct_lbl = self._topic_stat_row(row, "체력+방어+마저 합계 대비")
-                bl.addWidget(wd)
+            # columns aligned with the segment order: left / center / right
+            cols_host = QWidget()
+            cols_l = QHBoxLayout(cols_host)
+            cols_l.setContentsMargins(0, 0, 0, 0)
+            cols_l.setSpacing(6)
+            n_bulk = len(bulk)
+            for i, row in enumerate(bulk):
+                if n_bulk <= 1:
+                    h_align, a_str = Qt.AlignHCenter, "center"
+                elif i == 0:
+                    h_align, a_str = Qt.AlignLeft, "left"
+                elif i == n_bulk - 1:
+                    h_align, a_str = Qt.AlignRight, "right"
+                else:
+                    h_align, a_str = Qt.AlignHCenter, "center"
+                wd, pct_lbl = self._topic_stat_row(row, "체력+방어+마저 합계 대비",
+                                                   halign=h_align, align=a_str)
+                cols_l.addWidget(wd, 1)
                 self.bulk_rows.append({
                     "key": str(row.get("key") or ""), "label": str(row.get("label") or ""),
                     "pct": int(row.get("pct") or 0), "champs": list(row.get("champs") or []),
-                    "pct_label": pct_lbl, "widget": wd,
+                    "pct_label": pct_lbl, "widget": wd, "align": a_str,
                 })
+            bl.addWidget(cols_host)
             self.threat_layout.addWidget(box)
 
-        # ---------- ③ 변수: 치유 · 보호막 (있을 때만) ----------
+        # ---------- ③ 변수: 치유(왼쪽) | 보호막(오른쪽) (있을 때만) ----------
         util = [r for r in (topics.get("utility") or []) if isinstance(r, dict)]
         if util:
             box, bl, _t = self._topic_box(
@@ -4540,13 +4667,92 @@ class InGameView(QFrame):
                 "적 성장 가중치 기준 치유·보호막 비중(합계 100%) — 치감·보호막 파괴 아이템 판단",
             )
             self.utility_section = box
+            by_key = {str(r.get("key") or ""): r for r in util}
+            heal_row = by_key.get("heal_threat")
+            shield_row = by_key.get("shield_threat")
+            color_heal, color_shield = "#10b981", "#38bdf8"
+            heal_pct = int(heal_row.get("pct") or 0) if heal_row else 0
+            shield_pct = int(shield_row.get("pct") or 0) if shield_row else 0
+
+            def _util_col(row: Optional[dict[str, Any]], color: str, qalign: Any, a_str: str):
+                col = QWidget()
+                cv = QVBoxLayout(col)
+                cv.setContentsMargins(0, 0, 0, 0)
+                cv.setSpacing(2)
+                head = QWidget()
+                hl = QHBoxLayout(head)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setSpacing(4)
+                name_l = QLabel(str(row.get("label") or row.get("key") or ""))
+                name_l.setObjectName("barLabel")
+                name_l.setWordWrap(True)
+                name_l.setMinimumWidth(0)
+                name_l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                name_l.setAlignment(qalign | Qt.AlignVCenter)
+                name_l.setStyleSheet("QLabel { color: %s; }" % color)
+                val = int(row.get("pct") or 0)
+                pct_l = QLabel(f"{val}%")
+                pct_l.setObjectName("barValue")
+                pct_l.setWordWrap(True)
+                pct_l.setMinimumWidth(0)
+                pct_l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                pct_l.setAlignment(qalign | Qt.AlignVCenter)
+                label_txt_u = str(row.get("label") or row.get("key") or "")
+                base_tip = "치유+보호막 합계 대비"
+                name_l.setToolTip(f"{label_txt_u} — {base_tip} {val}%")
+                pct_l.setToolTip(f"{label_txt_u} — {base_tip} {val}%")
+                if qalign == Qt.AlignRight:
+                    hl.addStretch(1)
+                    hl.addWidget(name_l)
+                    hl.addWidget(pct_l)
+                else:
+                    hl.addWidget(name_l)
+                    hl.addWidget(pct_l)
+                    hl.addStretch(1)
+                cv.addWidget(head)
+                champs = [str(c) for c in (row.get("champs") or []) if str(c).strip()]
+                if champs:
+                    cv.addWidget(self._topic_tags(champs, color, label_txt_u, align=a_str))
+                return col, pct_l
+
+            util_cols = QWidget()
+            ucl = QHBoxLayout(util_cols)
+            ucl.setContentsMargins(0, 0, 0, 0)
+            ucl.setSpacing(6)
+            util_widgets: dict[str, tuple[QWidget, QLabel]] = {}
+            if heal_row is not None:
+                col, pct_l = _util_col(heal_row, color_heal, Qt.AlignLeft, "left")
+                util_widgets["heal_threat"] = (col, pct_l)
+                ucl.addWidget(col, 1)
+            else:
+                ucl.addStretch(1)
+            if shield_row is not None:
+                col, pct_l = _util_col(shield_row, color_shield, Qt.AlignRight, "right")
+                util_widgets["shield_threat"] = (col, pct_l)
+                ucl.addWidget(col, 1)
+            else:
+                ucl.addStretch(1)
+            # fall back to generic columns if an unexpected utility key appears
             for row in util:
-                wd, bar, pct_lbl = self._topic_bar_row(row)
-                bl.addWidget(wd)
+                rk = str(row.get("key") or "")
+                if rk in util_widgets:
+                    continue
+                col, pct_l = _util_col(row, str(row.get("color") or "#94a3b8"), Qt.AlignLeft, "left")
+                util_widgets[rk] = (col, pct_l)
+                ucl.addWidget(col, 1)
+            bl.addWidget(util_cols)
+            split_u = SplitBar(color_heal, color_shield)
+            split_u.set_values(heal_pct, shield_pct)
+            split_u.setToolTip(f"치유 {heal_pct}% · 보호막 {shield_pct}% (합계 100%)")
+            bl.addWidget(split_u)
+            self.utility_split_bar = split_u
+            for row in util:
+                rk = str(row.get("key") or "")
+                col, pct_l = util_widgets.get(rk, (None, None))
                 self.utility_rows.append({
-                    "key": str(row.get("key") or ""), "label": str(row.get("label") or ""),
+                    "key": rk, "label": str(row.get("label") or ""),
                     "pct": int(row.get("pct") or 0), "champs": list(row.get("champs") or []),
-                    "bar": bar, "pct_label": pct_lbl, "widget": wd,
+                    "bar": split_u, "pct_label": pct_l, "widget": col,
                 })
             self.threat_layout.addWidget(box)
 
@@ -5030,6 +5236,10 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._dpr: float = 1.0
         self._monitor_rect: Optional[dict[str, int]] = None
         self._quitting = False
+        # header-only collapse (window shade) state — never minimizes to taskbar
+        self._collapsed = False
+        self._expanded_height: Optional[int] = None
+        self._collapsed_header_h = 0
         # Never let Qt end the event loop because some window was closed or
         # hidden (child overlays hide all the time). Only ControlWindow's own
         # closeEvent / quit_app() / Ctrl+Q ends the app, via explicit quit().
@@ -5087,6 +5297,8 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
     # -- frameless geometry: restore / drag / resize ---------------------------
     def _min_size(self) -> tuple[int, int]:
+        if getattr(self, "_collapsed", False):
+            return (self._min_w, max(1, int(getattr(self, "_collapsed_header_h", 0) or self._min_h)))
         return (self._min_w, self._min_h)
 
     def _on_geometry_committed(self) -> None:
@@ -5176,8 +5388,8 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.btn_min = QPushButton("—")
         self.btn_min.setObjectName("headerBtn")
         self.btn_min.setFixedWidth(26)
-        self.btn_min.setToolTip("최소화")
-        self.btn_min.clicked.connect(self.minimize_window)
+        self.btn_min.setToolTip("접기 (헤더만 남기기)")
+        self.btn_min.clicked.connect(lambda checked=False: self.toggle_collapse())
         head_l.addWidget(self.btn_min)
         self.btn_quit = QPushButton("✕")
         self.btn_quit.setObjectName("headerBtn")
@@ -5424,10 +5636,63 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         bind("F10", lambda: self.new_game())
         bind("Ctrl+Q", lambda: self.quit_app())
 
+    # -- header-only collapse (window shade) ---------------------------------
+    def is_collapsed(self) -> bool:
+        return bool(self._collapsed)
+
+    def _header_only_height(self) -> int:
+        """Window height that shows just the top header bar (+ window margins)."""
+        m = self.layout().contentsMargins() if self.layout() is not None else None
+        my = (m.top() + m.bottom()) if m is not None else 0
+        bar = getattr(self, "top_bar", None)
+        bh = 0
+        if bar is not None:
+            bh = max(int(bar.sizeHint().height()), int(bar.minimumSizeHint().height()))
+        return max(1, int(my + bh))
+
+    def toggle_collapse(self, force: Optional[bool] = None) -> None:
+        """— button: collapse to / expand from the header-only (window-shade) view.
+
+        Never minimizes to the taskbar: the window stays always-on-top (same
+        window flags) and only the top header bar remains on screen.  The body
+        (`page_stack`) is hidden and the window is locked to the header height.
+        Pressing again restores the previous expanded height exactly.
+        """
+        target = (not self._collapsed) if force is None else bool(force)
+        if target == self._collapsed:
+            return
+        if target:
+            _startup_log("toggle_collapse collapsed=True")
+            self._expanded_height = int(self.height())
+            h = self._header_only_height()
+            self._collapsed_header_h = h
+            self._collapsed = True
+            self.page_stack.setVisible(False)
+            # lock the height to the header while collapsed so the layout
+            # cannot stretch the window open again
+            self.setMaximumHeight(h)
+            self.setMinimumHeight(h)
+            self.resize(int(self.width()), h)
+            self.btn_min.setText("+")
+            self.btn_min.setToolTip("펼치기")
+        else:
+            _startup_log("toggle_collapse collapsed=False")
+            h = int(self._expanded_height or 0)
+            self._collapsed = False
+            self._expanded_height = None
+            self.page_stack.setVisible(True)
+            # restore the size limits before resizing back to the saved height
+            self.setMaximumSize(16777215, 16777215)
+            self.setMinimumSize(self._min_w, self._min_h)
+            if h > 0:
+                self.resize(int(self.width()), max(h, self._min_h))
+            self.btn_min.setText("—")
+            self.btn_min.setToolTip("접기 (헤더만 남기기)")
+        self._schedule_geometry_save()
+
     def minimize_window(self) -> None:
-        """— button: ordinary minimize (taskbar button stays to restore it)."""
-        _startup_log("minimize_window")
-        self.showMinimized()
+        """Backwards-compatible name for the — button: header-only collapse toggle."""
+        self.toggle_collapse()
 
     def quit_app(self) -> None:
         """Really exit the app (✕ button / Ctrl+Q / Alt+F4) — no tray, no hide."""
@@ -6535,12 +6800,17 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         out = dict(self.settings)
         g = self.geometry()
         ib = self.item_bar.geometry()
+        # While collapsed, always persist the expanded height so a restart
+        # never comes back as a thin header-only sliver.
+        saved_h = int(g.height())
+        if self._collapsed and self._expanded_height:
+            saved_h = int(self._expanded_height)
         out.update({
             "monitor": self.monitor,
             "roi": list(self.roi) if self.roi else None,
             "item_bar": bool(self.item_bar_visible),
             # positions + sizes of both overlays survive a restart
-            "control_rect": {"x": int(g.x()), "y": int(g.y()), "w": int(g.width()), "h": int(g.height())},
+            "control_rect": {"x": int(g.x()), "y": int(g.y()), "w": int(g.width()), "h": saved_h},
             "item_bar_rect": {"x": int(ib.x()), "y": int(ib.y()), "w": int(ib.width()), "h": int(ib.height())},
             # layout generation of the item bar: 2 = compact left-aligned slots
             # (24px) + right-side alternatives; older saved rects migrate once

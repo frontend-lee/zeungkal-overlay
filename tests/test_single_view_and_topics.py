@@ -295,7 +295,8 @@ class SingleViewAndTopicTests(unittest.TestCase):
         bar = ing.damage_split_bar
         self.assertIsNotNone(bar)
         self.assertEqual(bar.ap_pct() + bar.ad_pct(), 100)
-        self.assertEqual(ing.damage_share_label.text(), f"AP {bar.ap_pct()}% / AD {bar.ad_pct()}%")
+        self.assertEqual(ing.damage_ap_label.text(), f"AP {bar.ap_pct()}%")
+        self.assertEqual(ing.damage_ad_label.text(), f"AD {bar.ad_pct()}%")
         self.assertIn("징크스", [t.text() for t in ing.crit_tag_labels])
         # ② 맷집: 체력/방어/마저 3분할 비율 바 (합계 100%) + champion tags
         self.assertEqual([r["key"] for r in ing.bulk_rows], ["hp_tank", "armor_tank", "mr_stack"])
@@ -335,6 +336,121 @@ class SingleViewAndTopicTests(unittest.TestCase):
                     continue
                 g = lbl.mapTo(inner, QPoint(0, 0))
                 self.assertLessEqual(g.x() + lbl.width(), inner.width() + 2, (width, lbl.text()[:30]))
+
+    # ------------------------------------------------- enemy topic alignment
+    def test_enemy_topic_bars_align_labels_and_tags_with_color_positions(self):
+        w = self._window()
+        enemies = [
+            self._enemy("Fiora", 15, [3072], 10, 1, 5),
+            self._enemy("Lux", 15, [3089, 6655, 3135], 9, 2, 4),
+            self._enemy("Jinx", 14, [3031, 3046, 3036, 3085], 8, 2, 4),
+            self._enemy("Malphite", 13, [3110, 3075, 3143, 3742], 3, 2, 7),
+        ]
+        self._start_game(w, champion="Jinx", level=13, owned_item_ids=[3031],
+                         enemies=enemies, game_time=520.0)
+        self._pump()
+        ing = w.ingame_view
+
+        # ① 피해 구성: AP label+tags on the left, AD label+tags on the right
+        ap_lbl, ad_lbl = ing.damage_ap_label, ing.damage_ad_label
+        self.assertTrue(ap_lbl.text().startswith("AP "), ap_lbl.text())
+        self.assertTrue(ad_lbl.text().startswith("AD "), ad_lbl.text())
+        self.assertEqual(ap_lbl.alignment() & Qt.AlignLeft, Qt.AlignLeft)
+        self.assertEqual(ad_lbl.alignment() & Qt.AlignRight, Qt.AlignRight)
+        bar = ing.damage_split_bar
+        bar_pos = bar.mapTo(ing, QPoint(0, 0))
+        ap_pos = ap_lbl.mapTo(ing, QPoint(0, 0))
+        ad_pos = ad_lbl.mapTo(ing, QPoint(0, 0))
+        mid = bar_pos.x() + bar.width() // 2
+        self.assertGreaterEqual(ap_pos.x(), bar_pos.x() - 2)
+        self.assertLess(ap_pos.x(), mid)
+        self.assertGreater(ad_pos.x(), mid)
+        self.assertLessEqual(ad_pos.x() + ad_lbl.width(), bar_pos.x() + bar.width() + 4)
+        ap_tags = [t for t in ing.threat_tag_labels if "AP 기여" in t.toolTip()]
+        ad_tags = [t for t in ing.threat_tag_labels if "AD 기여" in t.toolTip()]
+        self.assertTrue(ap_tags)
+        self.assertTrue(ad_tags)
+        for t in ap_tags:
+            self.assertLess(t.mapTo(ing, QPoint(0, 0)).x(), mid)
+        for t in ad_tags:
+            px = t.mapTo(ing, QPoint(0, 0)).x() + t.width()
+            self.assertGreater(px, mid)
+
+        # ② 맷집: 3 segments → left / center / right aligned columns
+        self.assertEqual([r["align"] for r in ing.bulk_rows], ["left", "center", "right"])
+        expected_flags = [Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight]
+        for row, flag in zip(ing.bulk_rows, expected_flags):
+            self.assertEqual(row["pct_label"].alignment() & flag, flag, row["key"])
+        xs = [r["widget"].mapTo(ing, QPoint(0, 0)).x() for r in ing.bulk_rows]
+        self.assertEqual(xs, sorted(xs))
+
+        # ② 맷집 with 2 segments → aligned left / right
+        # ③ 변수 with both → heal left / shield right; with one → its own color side
+        fake_topics = {
+            "has_data": True,
+            "hints": {"damage": "AP+AD 합계 100%", "bulk": "체력+방어+마저 합계 100%",
+                      "utility": "치유+보호막 합계 100%"},
+            "damage": {"ap_pct": 50, "ad_pct": 50, "label": "", "ap_champs": ["Lux"],
+                       "ad_champs": ["Jinx"], "crit_pct": 0, "crit_champs": []},
+            "bulk": [
+                {"key": "hp_tank", "label": "체력 높음", "color": "#34d399", "pct": 60, "champs": ["Malphite"]},
+                {"key": "armor_tank", "label": "방어 높음", "color": "#93c5fd", "pct": 40, "champs": ["Fiora"]},
+            ],
+            "has_bulk": True,
+            "utility": [
+                {"key": "heal_threat", "label": "치유 많음", "color": "#10b981", "pct": 60, "champs": ["Fiora"]},
+                {"key": "shield_threat", "label": "보호막 많음", "color": "#38bdf8", "pct": 40, "champs": ["Lux"]},
+            ],
+            "has_utility": True,
+        }
+        ing._render_enemies({"enemy_topics": fake_topics})
+        self._pump()
+        self.assertEqual([r["align"] for r in ing.bulk_rows], ["left", "right"])
+        self.assertEqual(ing.bulk_rows[0]["pct_label"].alignment() & Qt.AlignLeft, Qt.AlignLeft)
+        self.assertEqual(ing.bulk_rows[1]["pct_label"].alignment() & Qt.AlignRight, Qt.AlignRight)
+        self.assertIsInstance(ing.utility_split_bar, overlay.SplitBar)
+        self.assertEqual((ing.utility_split_bar.ap_pct(), ing.utility_split_bar.ad_pct()), (60, 40))
+        heal_row, shield_row = ing.utility_rows
+        self.assertEqual((heal_row["key"], shield_row["key"]), ("heal_threat", "shield_threat"))
+        self.assertEqual(heal_row["pct_label"].alignment() & Qt.AlignLeft, Qt.AlignLeft)
+        self.assertEqual(shield_row["pct_label"].alignment() & Qt.AlignRight, Qt.AlignRight)
+        ubar = ing.utility_split_bar
+        ubar_pos = ubar.mapTo(ing, QPoint(0, 0))
+        umid = ubar_pos.x() + ubar.width() // 2
+        heal_pos = heal_row["widget"].mapTo(ing, QPoint(0, 0))
+        shield_pos = shield_row["widget"].mapTo(ing, QPoint(0, 0))
+        self.assertLess(heal_pos.x(), umid)
+        self.assertGreater(shield_pos.x() + shield_row["widget"].width(), umid)
+
+        # only shield → right side (its own color position), bar all shield
+        fake_topics["utility"] = [
+            {"key": "shield_threat", "label": "보호막 많음", "color": "#38bdf8", "pct": 100, "champs": ["Lux"]}
+        ]
+        ing._render_enemies({"enemy_topics": fake_topics})
+        self._pump()
+        self.assertEqual(len(ing.utility_rows), 1)
+        only = ing.utility_rows[0]
+        self.assertEqual(only["key"], "shield_threat")
+        self.assertEqual(only["pct_label"].alignment() & Qt.AlignRight, Qt.AlignRight)
+        self.assertEqual((ing.utility_split_bar.ap_pct(), ing.utility_split_bar.ad_pct()), (0, 100))
+        obar = ing.utility_split_bar
+        obar_pos = obar.mapTo(ing, QPoint(0, 0))
+        opos = only["widget"].mapTo(ing, QPoint(0, 0))
+        self.assertGreater(opos.x() + only["widget"].width(), obar_pos.x() + obar.width() // 2)
+
+        # only heal → left side
+        fake_topics["utility"] = [
+            {"key": "heal_threat", "label": "치유 많음", "color": "#10b981", "pct": 100, "champs": ["Fiora"]}
+        ]
+        ing._render_enemies({"enemy_topics": fake_topics})
+        self._pump()
+        only = ing.utility_rows[0]
+        self.assertEqual(only["key"], "heal_threat")
+        self.assertEqual(only["pct_label"].alignment() & Qt.AlignLeft, Qt.AlignLeft)
+        self.assertEqual((ing.utility_split_bar.ap_pct(), ing.utility_split_bar.ad_pct()), (100, 0))
+        obar_pos = ing.utility_split_bar.mapTo(ing, QPoint(0, 0))
+        opos = only["widget"].mapTo(ing, QPoint(0, 0))
+        self.assertLess(opos.x(), obar_pos.x() + obar.width() // 2)
 
     # ------------------------------------------------------------- search
     def test_augment_and_champion_search_accepts_beolsik_and_double_jamo(self):

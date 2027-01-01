@@ -11,7 +11,7 @@ Covers (이준성님 6가지 요청 + '화면 밖으로 못 나가게' 추가 �
      검색어를 입력했을 때만 작은 결과 목록, 비면 초상화 그리드
   4. `등급` 메뉴 제거 → `증강` 통합 (등급 무관 통합 검색 + 등급 색 배지)
   5. 하단 상태바/푸터 문구 전부 삭제 (LoL 게임 대기중, Windows OCR, F6 단축키 줄 …)
-  6. 상단 제목/연결 배너 삭제 (ARAM MAYHEM, LoL 클라이언트 연결됨 …) — 탭 + 최소화/닫기만
+  6. 상단 제목/연결 배너 삭제 (ARAM MAYHEM, LoL 클라이언트 연결됨 …) — 탭 + 접기/닫기만
 
 Skipped automatically when PySide6 (or its system libraries) is not available.
 Run with:  QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
@@ -35,7 +35,7 @@ DATA_PATH = ROOT / "data" / "mayhem_data.json"
 
 try:
     import overlay  # noqa: E402
-    from PySide6.QtCore import QPoint, QRect, Qt  # noqa: E402
+    from PySide6.QtCore import QPoint, QRect, QRectF, Qt  # noqa: E402
     from PySide6.QtGui import QPixmap  # noqa: E402
     from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolButton  # noqa: E402
 
@@ -598,15 +598,26 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual(bar.findChildren(QLabel), [])
         texts = [b.text() for b in bar.findChildren(QPushButton)]
         self.assertEqual(texts, ["⚙", "—", "✕"])
-        # — minimizes the window (no tray); F7 / toggle_manual restores it
+        # — collapses to the header only (no taskbar minimize); clicking again restores
+        h0 = w.height()
+        self.assertIn("접기", w.btn_min.toolTip())
         w.btn_min.click()
-        self._pump()
-        self.assertTrue(w.isMinimized())
-        self.assertFalse(w._quitting)
-        w.toggle_manual(True)
         self._pump()
         self.assertFalse(w.isMinimized())
         self.assertTrue(w.isVisible())
+        self.assertTrue(w.is_collapsed())
+        self.assertFalse(w.page_stack.isVisible())
+        self.assertEqual(w.height(), w._header_only_height())
+        self.assertLess(w.height(), h0)
+        self.assertTrue(bool(w.windowFlags() & Qt.WindowStaysOnTopHint))
+        self.assertIn("펼치기", w.btn_min.toolTip())
+        self.assertFalse(w._quitting)
+        w.btn_min.click()
+        self._pump()
+        self.assertFalse(w.is_collapsed())
+        self.assertTrue(w.page_stack.isVisible())
+        self.assertEqual(w.height(), h0)
+        self.assertIn("접기", w.btn_min.toolTip())
         # the item bar paints only buttons + 6 slots (no footer/hint row either)
         bar_w = w.item_bar
         for gone in ("hint_text", "hint_state", "pick_count", "set_hint"):
@@ -759,6 +770,70 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual(bar._calc_size().height(), bar.SLOT)
         self.assertEqual(bar._calc_size().width(), 6 * bar.SLOT + 5 * bar.GAP)
         bar.close()
+
+    def test_item_bar_main_slots_stay_fixed_while_window_grows_and_shrinks_with_alts(self):
+        bar = overlay.ItemBarWindow(None)
+        self._wins.append(bar)
+        items = [
+            {"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)
+        ]
+        alts = [
+            {"id": 3156, "name": "맬모셔스의 아귀", "short": "럭스",
+             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
+            {"id": 3139, "name": "헤르메스의 시미터", "short": "제라스",
+             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
+        ]
+        # no alternatives → exactly the tight 6-slot size
+        bar.set_build(items, 6, owned_ids=set(), alternatives=[])
+        tight = (bar.width(), bar.height())
+        self.assertEqual(tight, (6 * bar.SLOT + 5 * bar.GAP, bar.SLOT))
+        base_slots = [QRectF(bar._slot_rect(i)) for i in range(6)]
+
+        # 1 alt → window grows to the right, height unchanged, 6 slots untouched
+        bar.set_build(items, 6, owned_ids=set(), alternatives=alts[:1])
+        self.assertGreater(bar.width(), tight[0])
+        self.assertEqual(bar.height(), tight[1])
+        self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
+        one_alt_w = bar.width()
+
+        # 2 alts → same width, height grows for the second alt row, 6 slots untouched
+        bar.set_build(items, 6, owned_ids=set(), alternatives=alts)
+        self.assertEqual(bar.width(), one_alt_w)
+        self.assertGreater(bar.height(), tight[1])
+        self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
+        two_alt_size = (bar.width(), bar.height())
+
+        # alts disappear → back to the exact 6-slot tight size, slots still identical
+        bar.set_build(items, 6, owned_ids=set(), alternatives=[])
+        self.assertEqual((bar.width(), bar.height()), tight)
+        self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
+
+        # near the right screen edge: window shifts left so 6 slots + alts stay on-screen
+        bar._screen_geo = QRect(0, 0, 400, 300)
+        bar.setGeometry(300, 250, tight[0], tight[1])
+        bar.set_build(items, 6, owned_ids=set(), alternatives=alts)
+        self.assertEqual((bar.width(), bar.height()), two_alt_size)
+        self.assertLessEqual(bar.x() + bar.width(), 400)
+        self.assertGreaterEqual(bar.x(), 0)
+        self.assertLessEqual(bar.y() + bar.height(), 300)
+        self.assertGreaterEqual(bar.y(), 0)
+        self.assertEqual(bar._slot_rect(0).width(), base_slots[0].width())
+
+        # a user-resized (scaled) bar also keeps the 6-slot icon size fixed:
+        # alts grow the window instead of squeezing the main slots
+        bar2 = overlay.ItemBarWindow(None)
+        self._wins.append(bar2)
+        bar2.set_build(items, 6, owned_ids=set(), alternatives=[])
+        bar2.setGeometry(50, 400, 318, 48)
+        bar2._user_resized = True
+        slot_before = bar2._metrics()["slot"]
+        self.assertGreater(slot_before, bar2.SLOT * 1.5)
+        bar2.set_build(items, 6, owned_ids=set(), alternatives=alts)
+        self.assertAlmostEqual(bar2._metrics()["slot"], slot_before, delta=0.01)
+        self.assertGreater(bar2.width(), 318)
+        bar2.set_build(items, 6, owned_ids=set(), alternatives=[])
+        self.assertAlmostEqual(bar2._metrics()["slot"], slot_before, delta=0.01)
+        self.assertLess(bar2.width(), 318)
 
     def test_control_window_content_reflows_when_resized(self):
         w = self._new_window(show=True)

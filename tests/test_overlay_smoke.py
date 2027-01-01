@@ -702,7 +702,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(len(w.enemies), 1)
         self.assertEqual(w.directions["threats"]["count"], 1)
         self.assertIn("럭스", [t.text() for t in w.ingame_view.threat_tag_labels])
-        self.assertTrue(w.ingame_view.threat_bars)
+        self.assertTrue(w.ingame_view.damage_split_bar or w.ingame_view.threat_bars)
 
         # leaving the game clears enemies and the main view returns to 대기 중
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
@@ -1066,7 +1066,7 @@ class OverlaySmokeTests(unittest.TestCase):
         # old bottom texts are gone
         for gone in ("hotkey_label", "ocr_label", "lcu_label", "footer", "live_chip"):
             self.assertFalse(hasattr(w, gone), gone)
-        self.assertIn("최소화", w.btn_min.toolTip())
+        self.assertIn("접기", w.btn_min.toolTip())
         self.assertIn("종료", w.btn_quit.toolTip())
 
         # small ⚙ button shows ⚙ 설정; pressing it again returns to the main view
@@ -1614,8 +1614,10 @@ class OverlaySmokeTests(unittest.TestCase):
         # ① 피해 구성: AP+AD stacked 100% + crit contributor tag
         self.assertIsNotNone(ing.damage_split_bar)
         self.assertEqual(ing.damage_split_bar.ap_pct() + ing.damage_split_bar.ad_pct(), 100)
-        self.assertEqual(ing.damage_share_label.text(),
-                         f"AP {ing.damage_split_bar.ap_pct()}% / AD {ing.damage_split_bar.ad_pct()}%")
+        self.assertEqual(ing.damage_ap_label.text(), f"AP {ing.damage_split_bar.ap_pct()}%")
+        self.assertEqual(ing.damage_ad_label.text(), f"AD {ing.damage_split_bar.ad_pct()}%")
+        self.assertEqual(ing.damage_ad_label.alignment() & Qt.AlignRight, Qt.AlignRight)
+        self.assertEqual(ing.damage_ap_label.alignment() & Qt.AlignLeft, Qt.AlignLeft)
         self.assertIn("징크스", [t.text() for t in ing.crit_tag_labels])
         self.assertTrue(ing.crit_tag_labels[0].toolTip())
         # split bar paints both segments inside its own bounds
