@@ -325,24 +325,27 @@ class SlimUiRoundTests(unittest.TestCase):
                 out.append(x.toolTip() or "")
         return out
 
-    # -- page 1: only the 3 manual menus --------------------------------------
-    def test_page1_only_three_manual_menus_and_no_removed_controls(self):
+    # -- single main view: no tabs, only ⚙ 설정 for encounter/monitor/data -----
+    def test_single_main_view_and_settings_contents(self):
         w = self._window()
-        panel = w.panel
-        self.assertEqual(list(panel.step_chips.keys()), ["encounter", "champion", "offers"])
-        self.assertEqual([c.text() for c in panel.step_chips.values()], ["조우자", "챔피언", "증강"])
+        # the old manual panel and its step chips are gone
+        self.assertFalse(hasattr(w, "panel"))
+        self.assertFalse(hasattr(w, "btn_tab_setup"))
+        self.assertFalse(hasattr(w, "btn_tab_ingame"))
+        self.assertEqual(w.page_stack.count(), 2)
+        main_inner = w.page_stack.widget(0).widget()
+        self.assertIsNotNone(main_inner.findChild(overlay.WaitingView))
+        self.assertIsNotNone(main_inner.findChild(overlay.InGameView))
+        self.assertTrue(w.champ_picker.isHidden())        # hidden until champion area click
         # every removed control is really gone from the widget tree & attributes
-        for gone in ("setup_quickpick", "monitor_combo", "btn_item_bar", "btn_capture",
-                     "btn_click", "btn_push", "setup_status"):
-            if gone == "monitor_combo":
-                continue   # moved to the hidden 설정 page (checked below)
+        for gone in ("setup_quickpick", "btn_item_bar", "btn_capture",
+                     "btn_click", "btn_push", "setup_status", "main_build"):
             self.assertFalse(hasattr(w, gone), gone)
-        for gone in ("random_btn", "quick_have", "page_have", "have_btn_offers"):
-            self.assertFalse(hasattr(panel, gone), gone)
         texts = self._texts(w)
         joined = "\n".join(texts)
         for banned in ("아이템 바 F6", "캡처 F8", "통과 F9", "상점 세트 반영",
-                       "상점 세트 지금 반영", "랜덤 뽑기", "설정 · 도구", "이미 고른 증강"):
+                       "상점 세트 지금 반영", "랜덤 뽑기", "설정 · 도구", "이미 고른 증강",
+                       "시너지 없음", "대안 없음", "특이사항 없음", "팁 없음"):
             self.assertNotIn(banned, joined, banned)
         # the plain `동기화` label is gone too (renamed and moved to 설정)
         self.assertNotIn("동기화", [t.strip() for t in texts])
@@ -353,101 +356,99 @@ class SlimUiRoundTests(unittest.TestCase):
         self.assertNotIn("F6", hot)
         self.assertNotIn("F8", hot)
         self.assertNotIn("F9", hot)
-        # page 1 (초기 세팅) only has the manual panel + recommendation strip
-        from PySide6.QtWidgets import QComboBox
-        setup_page = w.page_stack.widget(0)
-        inner = setup_page.widget()
-        self.assertIsNotNone(inner.findChild(overlay.ManualPanel))
-        self.assertEqual(inner.findChildren(QComboBox), [])   # monitor combo moved to 설정
+        # the main page has no combo box; 설정 holds 조우자 + 모니터 + onnj.gg sync
+        from PySide6.QtWidgets import QComboBox, QPushButton
+        self.assertEqual(main_inner.findChildren(QComboBox), [])
+        settings = w.page_stack.widget(1).widget()
+        self.assertIn(w.monitor_combo, settings.findChildren(QComboBox))
+        self.assertIn(w.btn_sync, settings.findChildren(QPushButton))
+        self.assertEqual(len(w.enc_buttons), len(overlay.engine.encounter_list()))
+        for b in w.enc_buttons.values():
+            self.assertIn(b, settings.findChildren(QPushButton))
+        self.assertEqual(w.enc_grid.columnCount(), 2)
+        labels = [l.text() for l in settings.findChildren(QLabel)]
+        self.assertIn("조우자", labels)
+        self.assertIn("모니터 설정", labels)
 
-    # -- 증강 menu: chips + clear + ONE search --------------------------------
-    def test_augment_menu_has_pick_chips_clear_and_single_search(self):
+    # -- 증강 editing lives in the main view: chips + clear + ONE search -------
+    def test_augment_editing_has_pick_chips_clear_and_single_search(self):
         w = self._window()
         w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
-        panel = w.panel
-        self.assertEqual(panel.stack.currentIndex(), panel.page_index["offers"])
-        page = panel.page_offers
-        self.assertEqual(len(page.findChildren(QLineEdit)), 1)   # exactly ONE search box
-        from PySide6.QtWidgets import QWidget
-        self.assertIs(page.findChild(QLineEdit), panel.aug_search)
-        self.assertIsNotNone(panel.btn_clear_picks)
-        self.assertEqual(panel.btn_clear_picks.text(), "전체 초기화")
-        self.assertIsNotNone(panel.pick_chips_host)
-        self.assertTrue(any(c is panel.pick_chips_host for c in page.findChildren(QWidget)))
+        ing = w.ingame_view
+        self.assertEqual(len(ing.findChildren(QLineEdit)), 1)   # exactly ONE search box
+        self.assertIs(ing.findChild(QLineEdit), ing.aug_search)
+        self.assertIsNotNone(ing.btn_clear_picks)
+        self.assertEqual(ing.btn_clear_picks.text(), "전체 초기화")
         # add an augment directly to picks → chip appears with ✕ and can be removed
         pool = w.store.pool_for_rarity(2)
         a1, a2 = int(pool[0]), int(pool[1])
         w.add_pick(a1, notify=False)
         self._pump()
-        self.assertEqual(len(panel.pick_chip_buttons), 1)
-        self.assertIn("✕", panel.pick_chip_buttons[0].text())
-        self.assertIn(w.store.augment_name(a1), panel.pick_chip_buttons[0].text())
-        panel.pick_chip_buttons[0].click()
+        self.assertEqual(len(ing.pick_chip_buttons), 1)
+        self.assertIn("✕", ing.pick_chip_buttons[0].text())
+        self.assertIn(w.store.augment_name(a1), ing.pick_chip_buttons[0].text())
+        ing.pick_chip_buttons[0].click()
         self._pump()
         self.assertEqual(w.state["picks"], [])
         w.add_pick(a1, notify=False)
         w.add_pick(a2, notify=False)
         self._pump()
-        self.assertEqual(len(panel.pick_chip_buttons), 2)
-        panel.btn_clear_picks.click()
+        self.assertEqual(len(ing.pick_chip_buttons), 2)
+        ing.btn_clear_picks.click()
         self._pump()
         self.assertEqual(w.state["picks"], [])
-        # unified search: crosses rarities, max 10 results
-        panel.aug_search.setText("의")
+        # unified search: crosses rarities, max 8 results
+        ing.aug_search.setText("의")
         self._pump()
-        self.assertTrue(1 <= len(panel.aug_results) <= 10)
-        self.assertLessEqual(len(panel.aug_result_buttons), 10)
-        self.assertGreaterEqual(len({int(r["rarity"]) for r in panel.aug_results}), 2)
+        self.assertTrue(1 <= len(ing.aug_results) <= ing.AUG_MAX_RESULTS)
+        self.assertLessEqual(len(ing.aug_result_buttons), ing.AUG_MAX_RESULTS)
+        self.assertGreaterEqual(len({int(r["rarity"]) for r in ing.aug_results}), 2)
         w.toast.finish_now()
 
     # -- hidden 설정 page + ⚙ toggle ------------------------------------------
     def test_settings_page_hidden_by_default_and_toggled_by_small_button(self):
         w = self._window()
-        self.assertEqual(w.page_stack.count(), 3)
+        self.assertEqual(w.page_stack.count(), 2)
         self.assertEqual(w.current_page, 0)
         self.assertFalse(w.btn_settings.isChecked())
         self.assertEqual(w.btn_settings.toolTip(), "설정")
         self.assertEqual(w.btn_settings.text(), "⚙")
-        # settings widgets live on page 2, which is NOT the current page
-        self.assertIsNot(w.page_stack.currentWidget(), w.page_stack.widget(2))
+        # settings widgets live on page 1, which is NOT the current page
+        self.assertIsNot(w.page_stack.currentWidget(), w.page_stack.widget(1))
         self.assertFalse(w.btn_sync.isVisible())
         self.assertFalse(w.monitor_combo.isVisible())
-        # the settings page holds exactly: monitor setting + onnj.gg latest data
+        # the settings page holds: 조우자 + monitor setting + onnj.gg latest data
         self.assertEqual(w.btn_sync.text(), "onnj.gg 최신 데이터 가져오기")
-        settings_page = w.page_stack.widget(2).widget()
+        settings_page = w.page_stack.widget(1).widget()
         self.assertIsNotNone(settings_page.findChild(type(w.monitor_combo)))
         self.assertIn(w.monitor_combo, settings_page.findChildren(type(w.monitor_combo)))
         self.assertIn(w.btn_sync, settings_page.findChildren(QPushButton))
+        for b in w.enc_buttons.values():
+            self.assertIn(b, settings_page.findChildren(QPushButton))
         labels = [l.text() for l in settings_page.findChildren(QLabel)]
         self.assertIn("모니터 설정", labels)
-        # click ⚙ → 설정 page visible; click again → back to 초기 세팅
+        self.assertIn("조우자", labels)
+        # click ⚙ → 설정 page visible; click again → back to the single main view
         w.btn_settings.click()
         self._pump()
-        self.assertEqual(w.current_page, 2)
-        self.assertEqual(w.page_stack.currentIndex(), 2)
+        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.page_stack.currentIndex(), 1)
         self.assertTrue(w.btn_settings.isChecked())
         self.assertTrue(w.btn_sync.isVisible())
         self.assertTrue(w.monitor_combo.isVisible())
+        self.assertTrue(w.enc_buttons["none"].isVisible())
         w.btn_settings.click()
         self._pump()
         self.assertEqual(w.current_page, 0)
         self.assertEqual(w.page_stack.currentIndex(), 0)
         self.assertFalse(w.btn_settings.isChecked())
         self.assertFalse(w.btn_sync.isVisible())
-        # from the 인게임 뷰 tab it returns there as well
-        w.show_page(1)
-        self._pump()
-        w.btn_settings.click()
-        self._pump()
-        self.assertEqual(w.current_page, 2)
-        w.btn_settings.click()
+        # from the main view ⚙ still toggles back to 0, and ← 뒤로 closes it too
+        w.toggle_settings(True)
         self._pump()
         self.assertEqual(w.current_page, 1)
-        # back button on the settings page also closes it
-        w.show_page(0)
-        w.toggle_settings(True)
         w.btn_settings_back.click()
         self._pump()
         self.assertEqual(w.current_page, 0)
@@ -460,9 +461,9 @@ class SlimUiRoundTests(unittest.TestCase):
             self.assertFalse(hasattr(w, gone), gone)
         self.assertFalse(hasattr(overlay, "TRAY_HIDE_TITLE"))
         self.assertFalse(hasattr(overlay, "TRAY_HIDE_MESSAGE"))
-        # top bar has no shop-set push button, only tabs + ⚙ + — + ✕
+        # top bar has no shop-set push button and no tabs: only ⚙ + — + ✕
         texts = [b.text() for b in w.top_bar.findChildren(QPushButton)]
-        self.assertEqual(texts, ["초기 세팅", "인게임 뷰", "⚙", "—", "✕"])
+        self.assertEqual(texts, ["⚙", "—", "✕"])
         joined = "\n".join(texts)
         self.assertNotIn("상점 세트", joined)
         self.assertNotIn("아이템 바", joined)
@@ -553,7 +554,7 @@ class SlimUiRoundTests(unittest.TestCase):
         w = self._window()
         bar = w.top_bar
         buttons = bar.findChildren(QPushButton)
-        self.assertEqual([b.text() for b in buttons], ["초기 세팅", "인게임 뷰", "⚙", "—", "✕"])
+        self.assertEqual([b.text() for b in buttons], ["⚙", "—", "✕"])
         # default width leaves room: >= header hint + margins, >= minimumSizeHint
         self.assertGreaterEqual(w.width(), w.minimumWidth())
         self.assertGreaterEqual(w.width(), bar.sizeHint().width() + (w.width() - bar.width()))

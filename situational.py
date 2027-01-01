@@ -17,7 +17,7 @@ Overview
   heal / shield.
 * `recommend_situational(...)` — role-specific situational items (max 2–3)
   with one-line reasons and a compact hint line for the mini item bar:
-  `적 위협: AP 우세 · 치유↑  →  케이닉 루컨 · 가시갑옷`.
+  `적 위협: AP 우세 · 치유 많음  →  케이닉 루컨 · 가시갑옷`.
 
 Only item IDs that actually exist in `store.item_names` are ever recommended,
 items already owned are excluded, and any item sharing an EXCLUSIVE_GROUPS
@@ -344,18 +344,18 @@ def analyze_enemies(store: Optional[Any], enemies: Iterable[dict[str, Any]]) -> 
     if dmg_label:
         labels.append(dmg_label)
     if norm["heal_threat"] >= 0.20:
-        labels.append("치유↑")
+        labels.append("치유 많음")
     if norm["shield_threat"] >= 0.20:
-        labels.append("보호막↑")
+        labels.append("보호막 많음")
     if norm["crit_threat"] >= 0.35:
-        labels.append("치명타↑")
+        labels.append("치명타 높음")
     tank_parts: list[tuple[float, str]] = []
     if norm["hp_tank"] >= 0.35:
-        tank_parts.append((norm["hp_tank"], "고체력"))
+        tank_parts.append((norm["hp_tank"], "체력 높음"))
     if norm["armor_tank"] >= 0.35:
-        tank_parts.append((norm["armor_tank"], "고방어"))
+        tank_parts.append((norm["armor_tank"], "방어 높음"))
     if norm["mr_stack"] >= 0.35:
-        tank_parts.append((norm["mr_stack"], "고마저"))
+        tank_parts.append((norm["mr_stack"], "마저 높음"))
     for _, t in sorted(tank_parts, reverse=True):
         if t not in labels:
             labels.append(t)
@@ -678,12 +678,12 @@ def build_direction_options(
 AXIS_BAR_META: dict[str, dict[str, str]] = {
     "ap_threat": {"label": "AP", "color": "#a78bfa"},        # 보라/파랑
     "ad_threat": {"label": "AD", "color": "#fb923c"},        # 주황/빨강
-    "crit_threat": {"label": "치명타", "color": "#f2d13a"},   # 금색
-    "hp_tank": {"label": "고체력", "color": "#34d399"},      # 초록
-    "armor_tank": {"label": "방어", "color": "#93c5fd"},     # 청회
-    "mr_stack": {"label": "마저", "color": "#7dd3fc"},      # 청회
-    "heal_threat": {"label": "치유", "color": "#10b981"},   # 에메랄드
-    "shield_threat": {"label": "보호막", "color": "#38bdf8"}, # 하늘
+    "crit_threat": {"label": "치명타 높음", "color": "#f2d13a"},   # 금색
+    "hp_tank": {"label": "체력 높음", "color": "#34d399"},      # 초록
+    "armor_tank": {"label": "방어 높음", "color": "#93c5fd"},     # 청회
+    "mr_stack": {"label": "마저 높음", "color": "#7dd3fc"},      # 청회
+    "heal_threat": {"label": "치유 많음", "color": "#10b981"},   # 에메랄드
+    "shield_threat": {"label": "보호막 많음", "color": "#38bdf8"}, # 하늘
 }
 
 
@@ -752,22 +752,126 @@ def ingame_tip_chips(
     if any("보호막" in t for t in traits):
         add("threat", "보호막 파괴", "적 보호막이 있어요 — 대안 추천의 보호막 파괴 아이템을 고려하세요")
     if any("치명타" in t for t in traits):
-        add("threat", "방어↑", "적 치명타가 커요 — 방어력 위주로 버티세요")
+        add("threat", "방어 필요", "적 치명타가 커요 — 방어력 위주로 버티세요")
     elif float(es.get("ap_share") or 0.0) >= 0.62 and es.get("count"):
-        add("threat", "마저↑", "적 AP 비중이 높아요 — 마저템으로 버티세요")
+        add("threat", "마저 필요", "적 AP 비중이 높아요 — 마저템으로 버티세요")
     elif float(es.get("ad_share") or 0.0) >= 0.62 and es.get("count"):
-        add("threat", "방어↑", "적 AD 비중이 높아요 — 방어력 위주로 버티세요")
+        add("threat", "방어 필요", "적 AD 비중이 높아요 — 방어력 위주로 버티세요")
     if not chips and es.get("count"):
         add("info", str(es.get("damage") or "혼합"), "적 조합에 맞춘 대안 추천을 확인하세요")
-    if not es.get("count"):
-        add("info", "상대 대기", "게임이 시작되면 적 조합에 맞춘 대안 추천이 표시돼요")
-    # The next item is already the numbered icon in the core-build slots, so
-    # no `다음 추천` text chip is added here (visual only, tooltip has the name).
+    # No empty-state chips: when there is nothing notable the tip row stays
+    # hidden (nothing is added for `no enemies` or `no augment picked`).
     if owned_items and not (d.get("remaining") or []):
         add("info", "코어 완성", "추천 아이템을 모두 갖췄어요 — 아키타입 버튼으로 나머지 칸을 채우세요")
-    if not picks:
-        add("info", "증강 미선택", "증강을 고르면 시너지에 맞춰 템트리가 자동으로 바뀝니다")
     return chips[:4]
+
+
+def enemy_topic_groups(an: Optional[dict[str, Any]], limit: int = 3) -> dict[str, Any]:
+    """Enemy composition grouped into the 4 purpose topics of the in-game view.
+
+    * `damage`  — 피해 구성: AP+AD stacked split (always sums to 100%) + crit
+      contributors (마저 vs 방어 판단).
+    * `bulk`    — 맷집: 고체력 · 방어 · 마저 bars, % of the enemy's total
+      growth-weighted threat across every axis (퍼뎀/방관/마관 판단).
+    * `utility` — 변수: 치유 · 보호막 rows, only for axes that are present
+      (치감/독사 판단).
+    * `priority`— 우선 제압: the enemy TOP 3 by growth `threat`, each with its
+      K/D/A and a bar relative to #1 (=100%) (who to focus first).
+    """
+    an = an or {}
+    hints = {
+        "damage": "AP+AD 합계 100%",
+        "bulk": "적 전체 위협 대비 %",
+        "utility": "적 전체 위협 대비 %",
+        "priority": "1위 = 100%",
+    }
+    count = int(an.get("count") or 0)
+    if count <= 0:
+        return {
+            "has_data": False, "count": 0, "damage": None,
+            "bulk": [], "utility": [], "priority": [], "hints": hints,
+        }
+    axes = an.get("axes") or {}
+    top = an.get("top_champs") or {}
+    dom = an.get("dominant") or {}
+
+    def score(k: str) -> float:
+        return float(axes.get(k) or 0.0)
+
+    def champs(k: str) -> list[str]:
+        return [str(n).strip() for n in (top.get(k) or []) if str(n).strip()][:2]
+
+    # ① 피해 구성 — AP+AD split normalised to exactly 100%
+    ap, ad = score("ap_threat"), score("ad_threat")
+    dmg_total = ap + ad
+    if dmg_total > 0:
+        ap_pct = int(max(0, min(100, round(100.0 * ap / dmg_total))))
+        ad_pct = 100 - ap_pct
+    else:
+        ap_pct = ad_pct = 0
+    damage = {
+        "ap_pct": ap_pct,
+        "ad_pct": ad_pct,
+        "label": str(dom.get("damage") or ""),
+        "ap_champs": champs("ap_threat") if ap > 0 else [],
+        "ad_champs": champs("ad_threat") if ad > 0 else [],
+        "crit_champs": champs("crit_threat") if score("crit_threat") > 0 else [],
+        "crit_strong": bool(dom.get("crit")),
+    }
+
+    # 맷집 / 변수 — share of the enemy's total growth-weighted threat
+    axis_total = sum(max(0.0, score(k)) for k in AXIS_KEYS)
+
+    def share_pct(k: str) -> int:
+        sc = score(k)
+        if sc <= 0 or axis_total <= 0:
+            return 0
+        return int(max(1, min(100, round(100.0 * sc / axis_total))))
+
+    def topic_row(k: str) -> dict[str, Any]:
+        meta = AXIS_BAR_META.get(k) or {"label": k, "color": "#94a3b8"}
+        return {
+            "key": k,
+            "label": meta["label"],
+            "color": meta["color"],
+            "pct": share_pct(k),
+            "score": round(score(k), 2),
+            "champs": champs(k) if score(k) > 0 else [],
+        }
+
+    bulk = [topic_row(k) for k in ("hp_tank", "armor_tank", "mr_stack")]
+    utility = [topic_row(k) for k in ("heal_threat", "shield_threat") if score(k) > 0]
+
+    # ④ 우선 제압 — TOP N enemies by growth threat, bar relative to #1
+    infos = sorted(
+        [e for e in (an.get("enemies") or []) if isinstance(e, dict)],
+        key=lambda e: -float(e.get("threat") or 0.0),
+    )
+    top_threat = float(infos[0].get("threat") or 0.0) if infos else 0.0
+    priority: list[dict[str, Any]] = []
+    for i, e in enumerate(infos[:max(1, int(limit))]):
+        th = float(e.get("threat") or 0.0)
+        k, d, a = int(e.get("kills") or 0), int(e.get("deaths") or 0), int(e.get("assists") or 0)
+        priority.append({
+            "rank": i + 1,
+            "id": str(e.get("champion_id") or e.get("key") or ""),
+            "name": str(e.get("name") or "?"),
+            "level": int(e.get("level") or 0),
+            "kills": k, "deaths": d, "assists": a,
+            "kda": f"{k}/{d}/{a}",
+            "threat": round(th, 2),
+            "value": int(max(1, min(100, round(100.0 * th / top_threat)))) if top_threat > 0 else 0,
+            "role_label": str(e.get("role_label") or ""),
+        })
+    return {
+        "has_data": True,
+        "count": count,
+        "damage": damage,
+        "bulk": bulk,
+        "utility": utility,
+        "priority": priority,
+        "hints": hints,
+    }
 
 
 def enemy_summary(an: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -874,14 +978,14 @@ def ingame_tips(
 
 # Concise threat reason shown before ` - 챔피언명` in the right-side 대안 area.
 _SHORT_REASONS: dict[str, str] = {
-    "heal_threat": "치감",
-    "armor_tank": "방어↑",
-    "hp_tank": "고체력",
-    "ap_threat": "AP↑",
-    "ad_threat": "AD↑",
-    "crit_threat": "치명타",
-    "shield_threat": "보호막",
-    "mr_stack": "마저↑",
+    "heal_threat": "치감 필요",
+    "armor_tank": "방어 높음",
+    "hp_tank": "체력 높음",
+    "ap_threat": "AP 높음",
+    "ad_threat": "AD 높음",
+    "crit_threat": "치명타 높음",
+    "shield_threat": "보호막 많음",
+    "mr_stack": "마저 높음",
     "mixed": "혼합",
     "base": "기본 방어·유틸",
 }
@@ -948,65 +1052,65 @@ def _rules_for_role(role: str, an: dict[str, Any]) -> list[dict[str, Any]]:
 
     if role == "marksman":
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치감"))
+            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치감 필요"))
         if norm["armor_tank"] >= 0.35:
-            rules.append(_rule("armor_tank", armor, [3036], "적 방어력이 높아요 — 방어구 관통", short="방어↑"))
+            rules.append(_rule("armor_tank", armor, [3036], "적 방어력이 높아요 — 방어구 관통", short="방어 높음"))
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [3153], "적 체력이 높아요 — 현재 체력 비례 피해", short="고체력"))
+            rules.append(_rule("hp_tank", hp, [3153], "적 체력이 높아요 — 현재 체력 비례 피해", short="체력 높음"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3156, 3139], "적 AP 위협이 커요 — 마법 방어", take=2, short="AP↑"))
+            rules.append(_rule("ap_threat", ap, [3156, 3139], "적 AP 위협이 커요 — 마법 방어", take=2, short="AP 높음"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
             crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
             rules.append(_rule("ad_threat", max(ad, crit), [6673, 3072], "적 AD·암살 위협이 커요 — 생존", take=2,
-                               short=("치명타" if crit_led else "AD↑"),
+                               short=("치명타 높음" if crit_led else "AD 높음"),
                                contrib_axis=("crit_threat" if crit_led else "ad_threat")))
     elif role == "ad_fighter":
         if norm["armor_tank"] >= 0.35:
-            rules.append(_rule("armor_tank", armor, [3071, 6694], "적 방어력이 높아요 — 방어력 감소/관통", take=2, short="방어↑"))
+            rules.append(_rule("armor_tank", armor, [3071, 6694], "적 방어력이 높아요 — 방어력 감소/관통", take=2, short="방어 높음"))
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [3153, 6692], "적 체력이 높아요 — 현재 체력 비례 피해", take=2, short="고체력"))
+            rules.append(_rule("hp_tank", hp, [3153, 6692], "적 체력이 높아요 — 현재 체력 비례 피해", take=2, short="체력 높음"))
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치감"))
+            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치감 필요"))
         if norm["shield_threat"] >= 0.20:
-            rules.append(_rule("shield_threat", shield, [6695], "적 보호막이 강해요 — 보호막 파괴", short="보호막"))
+            rules.append(_rule("shield_threat", shield, [6695], "적 보호막이 강해요 — 보호막 파괴", short="보호막 많음"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3156, 3053], "적 AP 위협이 커요 — 마법 방어/생명선", take=2, short="AP↑"))
+            rules.append(_rule("ap_threat", ap, [3156, 3053], "적 AP 위협이 커요 — 마법 방어/생명선", take=2, short="AP 높음"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
             crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
             rules.append(_rule("ad_threat", max(ad, crit), [6333], "적 AD 위협이 커요 — 피해 분산",
-                               short=("치명타" if crit_led else "AD↑"),
+                               short=("치명타 높음" if crit_led else "AD 높음"),
                                contrib_axis=("crit_threat" if crit_led else "ad_threat")))
     elif role == "ap_mage":
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [6653], "적 체력이 높아요 — 최대 체력 비례 피해", short="고체력"))
+            rules.append(_rule("hp_tank", hp, [6653], "적 체력이 높아요 — 최대 체력 비례 피해", short="체력 높음"))
         if norm["mr_stack"] >= 0.35:
-            rules.append(_rule("mr_stack", mr, [3135, 3137], "적 마법 저항력이 높아요 — 마법 관통", take=2, short="마저↑"))
+            rules.append(_rule("mr_stack", mr, [3135, 3137], "적 마법 저항력이 높아요 — 마법 관통", take=2, short="마저 높음"))
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치감"))
+            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치감 필요"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3102], "적 AP·누커가 많아요 — 주문 방어막", short="AP↑"))
+            rules.append(_rule("ap_threat", ap, [3102], "적 AP·누커가 많아요 — 주문 방어막", short="AP 높음"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
             crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
             rules.append(_rule("ad_threat", max(ad, crit), [3157], "적 AD·암살 위협이 커요 — 존야",
-                               short=("치명타" if crit_led else "AD↑"),
+                               short=("치명타 높음" if crit_led else "AD 높음"),
                                contrib_axis=("crit_threat" if crit_led else "ad_threat")))
     elif role == "tank":
         if norm["ap_threat"] >= 0.30:
-            rules.append(_rule("ap_threat", ap, [2504, 4401, 3065], "적 AP가 잘 컸어요 — 마법 저항", take=3, short="AP↑"))
+            rules.append(_rule("ap_threat", ap, [2504, 4401, 3065], "적 AP가 잘 컸어요 — 마법 저항", take=3, short="AP 높음"))
         if norm["ad_threat"] >= 0.30 or norm["crit_threat"] >= 0.35:
             crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
             rules.append(_rule("ad_threat", max(ad, crit), [3143, 3110], "적 AD·치명타가 잘 컸어요 — 방어력", take=2,
-                               short=("치명타" if crit_led else "AD↑"),
+                               short=("치명타 높음" if crit_led else "AD 높음"),
                                contrib_axis=("crit_threat" if crit_led else "ad_threat")))
         if norm["heal_threat"] >= 0.20 and (norm["ad_threat"] >= 0.20 or norm["crit_threat"] >= 0.20):
-            rules.append(_rule("heal_threat", heal, [3075], "적 치유·AD가 강해요 — 가시 갑옷", short="치감"))
+            rules.append(_rule("heal_threat", heal, [3075], "적 치유·AD가 강해요 — 가시 갑옷", short="치감 필요"))
         if norm["ap_threat"] >= 0.25 and norm["ad_threat"] >= 0.25:
             rules.append(_rule("mixed", min(ap, ad), [6665], "적 AP·AD가 섞여 있어요 — 혼합 방어", short="혼합"))
     elif role == "enchanter":
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치감"))
+            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치감 필요"))
         if norm["ap_threat"] >= 0.35:
-            rules.append(_rule("ap_threat", ap, [3222, 3190], "적 AP·군중제어 위협 — 아군 보호", take=2, short="AP↑"))
+            rules.append(_rule("ap_threat", ap, [3222, 3190], "적 AP·군중제어 위협 — 아군 보호", take=2, short="AP 높음"))
         rules.append(_rule("base", 0.0, [3107], "기본 방어·유틸", short="기본 방어·유틸"))
     rules.sort(key=lambda r: -r["score"])
     return rules
@@ -1015,16 +1119,16 @@ def _rules_for_role(role: str, an: dict[str, Any]) -> list[dict[str, Any]]:
 def _rule_token(axis: str, an: dict[str, Any]) -> str:
     dmg = str((an.get("dominant") or {}).get("damage") or "")
     if axis == "ap_threat":
-        return "AP 우세" if dmg in ("AP 우세", "혼합") else "AP 위협↑"
+        return "AP 우세" if dmg in ("AP 우세", "혼합") else "AP 높음"
     if axis == "ad_threat":
-        return "AD 우세" if dmg in ("AD 우세", "혼합") else "AD 위협↑"
+        return "AD 우세" if dmg in ("AD 우세", "혼합") else "AD 높음"
     return {
-        "crit_threat": "치명타↑",
-        "hp_tank": "고체력",
-        "armor_tank": "고방어",
-        "mr_stack": "고마저",
-        "heal_threat": "치유↑",
-        "shield_threat": "보호막↑",
+        "crit_threat": "치명타 높음",
+        "hp_tank": "체력 높음",
+        "armor_tank": "방어 높음",
+        "mr_stack": "마저 높음",
+        "heal_threat": "치유 많음",
+        "shield_threat": "보호막 많음",
         "mixed": "혼합",
     }.get(axis, "")
 
@@ -1113,13 +1217,13 @@ def recommend_situational(
                 tokens.append(tok)
             if len(tokens) >= 3:
                 break
-        # a crit-heavy AD threat also deserves the 치명타↑ token next to AD 우세
-        if "치명타↑" not in tokens and an["dominant"].get("crit") and any(p["axis"] in _DMG_AXES for p in picked):
-            tokens.append("치명타↑")
+        # a crit-heavy AD threat also deserves the 치명타 높음 token next to AD 우세
+        if "치명타 높음" not in tokens and an["dominant"].get("crit") and any(p["axis"] in _DMG_AXES for p in picked):
+            tokens.append("치명타 높음")
         for lab in an["labels"]:
             if len(tokens) >= 3:
                 break
-            if lab not in tokens and (lab in ("치명타↑", "치유↑", "보호막↑") or len(tokens) < 2):
+            if lab not in tokens and (lab in ("치명타 높음", "치유 많음", "보호막 많음") or len(tokens) < 2):
                 tokens.append(lab)
         if not tokens:
             tokens = an["labels"][:3] or ["적 조합"]

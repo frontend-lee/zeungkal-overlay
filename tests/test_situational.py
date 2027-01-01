@@ -94,7 +94,7 @@ class SituationalTests(unittest.TestCase):
         an = situational.analyze_enemies(s, enemies)
         self.assertEqual(an["count"], 5)
         self.assertEqual(an["labels"][0], "AP 우세")
-        self.assertIn("치유↑", an["labels"])                       # DrMundo healer champion
+        self.assertIn("치유 많음", an["labels"])                       # DrMundo healer champion
         self.assertGreater(an["axes"]["ap_threat"], an["axes"]["ad_threat"] * 2)
         self.assertGreater(an["axes"]["heal_threat"], 0)
         infos = {i["champion_id"]: i for i in an["enemies"]}
@@ -154,7 +154,7 @@ class SituationalTests(unittest.TestCase):
         rec = self._rec("Jinx", heal)
         ids = [i["id"] for i in rec["items"]]
         self.assertIn(3033, ids)
-        self.assertIn("치유↑", rec["hint_text"])
+        self.assertIn("치유 많음", rec["hint_text"])
 
     def test_tank_fed_ap_vs_fed_crit_ad(self):
         s = self.store
@@ -179,7 +179,7 @@ class SituationalTests(unittest.TestCase):
         names_ad = [i["name"] for i in rec_ad["items"]]
         self.assertIn("란두인의 예언", names_ad)
         self.assertIn("얼어붙은 심장", names_ad)
-        self.assertIn("치명타↑", rec_ad["hint_text"])
+        self.assertIn("치명타 높음", rec_ad["hint_text"])
         self.assertIn("AD 우세", rec_ad["hint_text"])
         # feeding enemy vs fed enemy: same champions, different growth → different weight
         base = [_enemy(s, "Jinx", 10, [3046], 1, 6, 2), _enemy(s, "Lux", 10, [3089], 1, 6, 2)]
@@ -187,7 +187,7 @@ class SituationalTests(unittest.TestCase):
         an_base = situational.analyze_enemies(s, base)
         an_fed = situational.analyze_enemies(s, fed)
         self.assertGreater(an_fed["norm"]["crit_threat"], 0.35)
-        self.assertIn("치명타↑", an_fed["labels"])
+        self.assertIn("치명타 높음", an_fed["labels"])
         self.assertEqual(an_fed["labels"][0], "AD 우세")
         self.assertNotIn("AD 우세", an_base["labels"])
 
@@ -202,7 +202,7 @@ class SituationalTests(unittest.TestCase):
         ids = [i["id"] for i in rec["items"]]
         self.assertIn(3135, ids)                       # Void Staff
         self.assertIn("공허의 지팡이", rec["hint_text"])
-        self.assertIn("고마저", rec["hint_text"])
+        self.assertIn("마저 높음", rec["hint_text"])
         self.assertFalse(3135 in ids and 3137 in ids)  # Blight group → only one
 
         ad_assassin = [
@@ -595,46 +595,54 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         # heal threat -> 치감 - 피오라
         heal = [_enemy(s, "Fiora", 15, [3072], 10, 1, 5), _enemy(s, "Lulu", 10, [3102], 1, 6, 3)]
         r = rec("Jinx", heal)
-        self.assertEqual(r["items"][0]["short"], "치감 - 피오라")
+        self.assertEqual(r["items"][0]["short"], "치감 필요 - 피오라")
         self.assertIn("고통스러운 상처", r["items"][0]["reason"])
         self.assertTrue(r["items"][0]["reason"].endswith("- 피오라"))
         # two heal contributors -> both names after the dash
         heal2 = [_enemy(s, "Soraka", 14, [3074, 6617], 0, 3, 12),
                  _enemy(s, "Aatrox", 14, [3074, 6333], 6, 2, 3)]
         r2 = rec("Jinx", heal2)
-        self.assertEqual(r2["items"][0]["short"], "치감 - 아트록스, 소라카")
+        self.assertEqual(r2["items"][0]["short"], "치감 필요 - 아트록스, 소라카")
         # crit threat -> 치명타 - 징크스
         crit = [_enemy(s, "Jinx", 16, [3031, 3046, 3036, 3085, 3094], 11, 1, 5),
                 _enemy(s, "Lux", 10, [3089], 1, 6, 3)]
         r3 = rec("Jinx", crit)
-        self.assertEqual(r3["items"][0]["short"], "치명타 - 징크스")
-        self.assertIn("치명타 - 징크스", [it["short"] for it in r3["items"]])
+        self.assertEqual(r3["items"][0]["short"], "치명타 높음 - 징크스")
+        self.assertIn("치명타 높음 - 징크스", [it["short"] for it in r3["items"]])
         # AP threat -> AP↑ - 럭스, 제라스
         aps = [_enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),
                _enemy(s, "Xerath", 14, [4645, 6655], 6, 3, 5)]
         r4 = rec("Jinx", aps)
-        self.assertEqual(r4["items"][0]["short"], "AP↑ - 럭스, 제라스")
+        self.assertEqual(r4["items"][0]["short"], "AP 높음 - 럭스, 제라스")
         # high-HP tanks -> 고체력 - 초가스, 문도 박사
         hp = [_enemy(s, "Chogath", 15, [3083, 3084, 6664, 3075], 7, 1, 5),
               _enemy(s, "DrMundo", 14, [3084, 3083, 3065], 3, 2, 5)]
         r5 = rec("Jinx", hp)
-        self.assertEqual(r5["items"][0]["short"], "고체력 - 초가스, 문도 박사")
+        self.assertEqual(r5["items"][0]["short"], "체력 높음 - 초가스, 문도 박사")
         # armor stack -> 방어↑ - 말파이트, 람머스
         armor = [_enemy(s, "Malphite", 15, [3110, 3075, 3143, 3742], 5, 1, 5),
                  _enemy(s, "Rammus", 13, [3110, 3075], 2, 4, 6)]
         r6 = rec("Jinx", armor)
-        self.assertEqual(r6["items"][0]["short"], "방어↑ - 말파이트, 람머스")
+        self.assertEqual(r6["items"][0]["short"], "방어 높음 - 말파이트, 람머스")
         # MR stack -> 마저↑ - 갈리오, 레오나
         mr = [_enemy(s, "Galio", 15, [3065, 2504, 6664, 4401], 5, 1, 5),
               _enemy(s, "Leona", 13, [3065, 2504], 1, 5, 6)]
         r7 = rec("Lux", mr)
-        self.assertEqual(r7["items"][0]["short"], "마저↑ - 갈리오, 레오나")
+        self.assertEqual(r7["items"][0]["short"], "마저 높음 - 갈리오, 레오나")
         # shield threat (ad_fighter rule) -> 보호막 - 룰루, 잔나
         shield = [_enemy(s, "Lulu", 15, [3102, 3190, 3053], 2, 1, 12),
                   _enemy(s, "Janna", 14, [3102, 3156], 1, 2, 13)]
         r8 = rec("Jinx", shield, role="ad_fighter")
-        self.assertIn("보호막 - 룰루, 잔나", [it["short"] for it in r8["items"]])
+        self.assertIn("보호막 많음 - 룰루, 잔나", [it["short"] for it in r8["items"]])
 
+        # no arrow glyphs (↑/↓) anywhere in short tags / reasons / labels / hint
+        for rr in (r, r2, r3, r4, r5, r6, r7, r8):
+            for txt in [it["short"] for it in rr["items"]] + [it["reason"] for it in rr["items"]] + \
+                       [x for x in (rr.get("labels") or [])] + [rr.get("hint_text") or ""]:
+                self.assertNotIn("↑", txt)
+                self.assertNotIn("↓", txt)
+        self.assertIn("치감 필요 - 피오라", [it["short"] for it in r["items"]])
+        self.assertTrue(any("높음" in it["short"] or "필요" in it["short"] for it in r6["items"]))
         # analyze_enemies records contributors + top_champs per axis
         an = situational.analyze_enemies(s, heal)
         self.assertEqual(an["top_champs"]["heal_threat"], ["피오라"])
@@ -650,9 +658,9 @@ class DirectionDynamicBuildTests(unittest.TestCase):
             self.assertEqual(it["reason"], "기본 방어·유틸")
             self.assertEqual(it["contributors"], [])
         self.assertFalse(any(it["short"].rstrip().endswith("-") for it in base["items"]))
-        self.assertEqual(situational._with_champs("치감", []), "치감")
-        self.assertEqual(situational._with_champs("치감", ["", " "]), "치감")
-        self.assertEqual(situational._with_champs("치감", ["피오라"]), "치감 - 피오라")
+        self.assertEqual(situational._with_champs("치감 필요", []), "치감 필요")
+        self.assertEqual(situational._with_champs("치감 필요", ["", " "]), "치감 필요")
+        self.assertEqual(situational._with_champs("치감 필요", ["피오라"]), "치감 필요 - 피오라")
 
     def test_enemy_summary_and_ingame_tips(self):
         s = self.store
@@ -704,12 +712,12 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         self.assertEqual([b["value"] for b in bars], sorted([b["value"] for b in bars], reverse=True))
         keys = {b["key"]: b for b in bars}
         self.assertIn("heal_threat", keys)
-        self.assertEqual(keys["heal_threat"]["label"], "치유")
+        self.assertEqual(keys["heal_threat"]["label"], "치유 많음")
         self.assertTrue(keys["heal_threat"]["color"].startswith("#"))
         self.assertIn("피오라", keys["heal_threat"]["champs"])
         self.assertEqual(keys["ap_threat"]["label"], "AP")
         self.assertIn("럭스", keys["ap_threat"]["champs"])
-        self.assertEqual(keys["crit_threat"]["label"], "치명타")
+        self.assertEqual(keys["crit_threat"]["label"], "치명타 높음")
         self.assertIn("징크스", keys["crit_threat"]["champs"])
         self.assertEqual(situational.enemy_threat_bars(None), [])
         self.assertEqual(situational.enemy_threat_bars(situational.analyze_enemies(s, [])), [])
@@ -727,6 +735,83 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         self.assertTrue(any("치감" in x for x in labels), labels)
         # next-item text is intentionally NOT repeated as a chip (numbered icon covers it)
         self.assertFalse(any("다음" in x for x in labels), labels)
+
+    def test_enemy_topic_groups_four_purposes(self):
+        s = self.store
+        enemies = [
+            _enemy(s, "Fiora", 15, [3072], 10, 1, 5),          # heal
+            _enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),  # AP
+            _enemy(s, "Jinx", 14, [3031, 3046, 3036, 3085], 8, 2, 4),  # crit
+            _enemy(s, "Malphite", 13, [3110, 3075, 3143, 3742], 3, 2, 7),  # armor
+        ]
+        an = situational.analyze_enemies(s, enemies)
+        g = situational.enemy_topic_groups(an)
+        self.assertTrue(g["has_data"])
+        # ① 피해 구성 — AP+AD split always sums to exactly 100%
+        dmg = g["damage"]
+        self.assertEqual(dmg["ap_pct"] + dmg["ad_pct"], 100)
+        self.assertGreater(dmg["ap_pct"], 0)
+        self.assertGreater(dmg["ad_pct"], 0)
+        self.assertIn("럭스", dmg["ap_champs"])
+        self.assertTrue(any(n in dmg["ad_champs"] for n in ("징크스", "피오라")))
+        self.assertEqual(dmg["crit_champs"], ["징크스"])
+        self.assertTrue(g["hints"]["damage"].endswith("100%"))
+        # ② 맷집 — hp / armor / mr share of the enemy total threat
+        bulk = {r["key"]: r for r in g["bulk"]}
+        self.assertEqual(set(bulk), {"hp_tank", "armor_tank", "mr_stack"})
+        self.assertEqual(bulk["armor_tank"]["label"], "방어 높음")
+        self.assertEqual(bulk["hp_tank"]["label"], "체력 높음")
+        self.assertEqual(bulk["mr_stack"]["label"], "마저 높음")
+        self.assertGreater(bulk["armor_tank"]["pct"], 0)
+        self.assertIn("말파이트", bulk["armor_tank"]["champs"])
+        self.assertEqual(bulk["mr_stack"]["pct"], 0)
+        self.assertEqual(bulk["mr_stack"]["champs"], [])
+        self.assertIn("%", g["hints"]["bulk"])
+        # ③ 변수 — heal / shield only for axes that exist
+        util = {r["key"]: r for r in g["utility"]}
+        self.assertEqual(set(util), {"heal_threat", "shield_threat"})
+        self.assertEqual(util["heal_threat"]["label"], "치유 많음")
+        self.assertEqual(util["shield_threat"]["label"], "보호막 많음")
+        self.assertIn("피오라", util["heal_threat"]["champs"])
+        self.assertIn("럭스", util["shield_threat"]["champs"])
+        self.assertGreater(util["heal_threat"]["pct"], 0)
+        # ④ 우선 제압 — TOP 3 by growth threat, #1 = 100%, K/D/A included
+        pri = g["priority"]
+        self.assertEqual(len(pri), 3)
+        self.assertEqual([p["value"] for p in pri], sorted([p["value"] for p in pri], reverse=True))
+        self.assertEqual(pri[0]["value"], 100)
+        threats = [float(e["threat"]) for e in an["enemies"]]
+        top_threat = max(threats)
+        self.assertEqual(pri[0]["threat"], round(top_threat, 2))
+        for p in pri:
+            self.assertIn("/", p["kda"])
+            self.assertEqual(p["kda"], f"{p['kills']}/{p['deaths']}/{p['assists']}")
+            self.assertTrue(p["name"])
+            self.assertTrue(0 < p["value"] <= 100)
+        self.assertIn("1위", g["hints"]["priority"])
+        self.assertEqual([p["rank"] for p in pri], [1, 2, 3])
+
+    def test_enemy_topic_groups_empty_and_no_utility(self):
+        s = self.store
+        empty = situational.enemy_topic_groups(None)
+        self.assertFalse(empty["has_data"])
+        self.assertEqual(empty["bulk"], [])
+        self.assertEqual(empty["priority"], [])
+        # plain tank enemy (no heal/shield source) → utility section hidden ([])
+        tank = _enemy(s, "Malphite", 12, [3110, 3075], 1, 4, 6)
+        an = situational.analyze_enemies(s, [tank])
+        g = situational.enemy_topic_groups(an)
+        self.assertTrue(g["has_data"])
+        self.assertFalse(any(r["key"] == "heal_threat" for r in g["utility"]))
+        self.assertFalse(any(r["key"] == "shield_threat" for r in g["utility"]))
+        # a single enemy is still #1 at 100%
+        self.assertEqual(len(g["priority"]), 1)
+        self.assertEqual(g["priority"][0]["value"], 100)
+        # AP-only single enemy: AP 100% / AD 0%
+        lux = _enemy(s, "Lux", 14, [3089, 6655], 5, 2, 3)
+        g2 = situational.enemy_topic_groups(situational.analyze_enemies(s, [lux]))
+        self.assertEqual(g2["damage"]["ap_pct"] + g2["damage"]["ad_pct"], 100)
+        self.assertGreater(g2["damage"]["ap_pct"], 50)
 
 
 if __name__ == "__main__":

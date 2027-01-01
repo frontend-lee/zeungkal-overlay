@@ -365,20 +365,25 @@ class UiDietTests(unittest.TestCase):
         w = self._new_window(show=True)
         w.reset_all()
         self._pump()
-        panel = w.panel
-        self.assertEqual(panel.stack.currentIndex(), panel.page_index["encounter"])
+        # 조우자 lives inside the ⚙ 설정 page now (2-column grid)
+        self.assertEqual(len(w.enc_buttons), len(overlay.engine.encounter_list()))
+        self.assertEqual(w.enc_grid.columnCount(), 2)
         encs = overlay.engine.encounter_list()
-        self.assertEqual(len(panel.enc_buttons), len(encs))
-        self.assertEqual(panel.enc_grid.columnCount(), 2)
-        self.assertEqual(panel.enc_grid.rowCount(), (len(encs) + 1) // 2)
+        self.assertEqual(w.enc_grid.rowCount(), (len(encs) + 1) // 2)
         for i, enc in enumerate(encs[:6]):
-            btn = panel.enc_buttons[enc["id"]]
-            idx = panel.enc_grid.indexOf(btn)
+            btn = w.enc_buttons[enc["id"]]
+            idx = w.enc_grid.indexOf(btn)
             self.assertGreaterEqual(idx, 0)
-            row, col, _rs, _cs = panel.enc_grid.getItemPosition(idx)
+            row, col, _rs, _cs = w.enc_grid.getItemPosition(idx)
             self.assertEqual((row, col), (i // 2, i % 2), enc["name"])
         # single row per pair used to be 14 rows; now it is 7
-        self.assertLess(panel.enc_grid.rowCount(), len(encs))
+        self.assertLess(w.enc_grid.rowCount(), len(encs))
+        # choosing an encounter updates the state + active highlight
+        w.enc_buttons["maestro"].click()
+        self._pump()
+        self.assertEqual(w.state["encounter"], "maestro")
+        self.assertEqual(w.enc_buttons["maestro"].property("active"), "true")
+        self.assertEqual(w.enc_buttons["none"].property("active"), "false")
 
     # ======================================================================== 3
     def test_champion_grid_is_portrait_only_with_korean_tooltip(self):
@@ -386,12 +391,12 @@ class UiDietTests(unittest.TestCase):
         w.reset_all()
         w.jump_step("champion")
         self._pump()
-        panel = w.panel
-        self.assertEqual(panel.stack.currentIndex(), panel.page_index["champion"])
-        self.assertEqual(len(panel.champ_cells), len(self.store.champions))
+        picker = w.champ_picker
+        self.assertTrue(picker.isVisible())
+        self.assertEqual(len(picker.cells), len(self.store.champions))
         # no text labels at all inside the portrait grid host
-        self.assertEqual(panel.champ_grid_host.findChildren(QLabel), [])
-        for cid, cell in panel.champ_cells.items():
+        self.assertEqual(picker.grid_host.findChildren(QLabel), [])
+        for cid, cell in picker.cells.items():
             self.assertIsInstance(cell, QToolButton)
             self.assertEqual(cell.text(), "", cid)          # portrait only — no name text
             korean = self.store.champion(cid)["name"]
@@ -399,112 +404,110 @@ class UiDietTests(unittest.TestCase):
             self.assertNotIn("·", cell.toolTip())
             self.assertNotIn(cid, cell.toolTip())
             self.assertFalse(cell.icon().isNull())
-        self.assertEqual(panel.champ_cells["Garen"].toolTip(), "가렌")
+        self.assertEqual(picker.cells["Garen"].toolTip(), "가렌")
         # the grid is laid out in several columns (not a single vertical list)
-        self.assertGreaterEqual(panel._champ_cols, 2)
-        self.assertEqual(panel.champ_grid.count(), len(panel.champ_cells))
+        self.assertGreaterEqual(picker._cols, 2)
+        self.assertEqual(picker.grid.count(), len(picker.cells))
+        # clicking the champion area opens the picker (hidden by default)
+        picker.close_picker()
+        self._pump()
+        self.assertTrue(picker.isHidden())
+        w.ingame_view.champ_portrait.clicked.emit()
+        self._pump()
+        self.assertTrue(picker.isVisible())
 
     def test_champion_search_small_list_only_while_typing(self):
         w = self._new_window(show=True)
         w.reset_all()
         w.jump_step("champion")
         self._pump()
-        panel = w.panel
+        picker = w.champ_picker
         # empty search → portrait grid visible, small list hidden
-        self.assertEqual(panel.champ_search.text(), "")
-        self.assertTrue(panel.champ_scroll.isVisible())
-        self.assertFalse(panel.champ_results.isVisible())
+        self.assertEqual(picker.search.text(), "")
+        self.assertTrue(picker.scroll.isVisible())
+        self.assertFalse(picker.results.isVisible())
         # typing → small result list appears, the portrait grid hides
-        panel.champ_search.setText("ㄱㄹ")
+        picker.search.setText("ㄱㄹ")
         self._pump()
-        self.assertTrue(panel.champ_results.isVisible())
-        self.assertFalse(panel.champ_scroll.isVisible())
-        self.assertGreater(panel.champ_results.count(), 0)
-        first = panel.champ_results.item(0)
+        self.assertTrue(picker.results.isVisible())
+        self.assertFalse(picker.scroll.isVisible())
+        self.assertGreater(picker.results.count(), 0)
+        first = picker.results.item(0)
         self.assertEqual(first.text(), "가렌")               # Korean name only
         self.assertEqual(first.data(Qt.UserRole), "Garen")
-        self.assertLessEqual(panel.champ_results.maximumHeight(), 200)   # "작게"
-        # a query with no match shows a single placeholder row, click does nothing
-        panel.champ_search.setText("ㅋㅋㅋㅋㅋ")
+        self.assertLessEqual(picker.results.maximumHeight(), 200)   # "작게"
+        # a query with no match leaves the list empty (no `검색 결과 없음` row);
+        # clicking nothing does not choose a champion
+        picker.search.setText("ㅋㅋㅋㅋㅋ")
         self._pump()
-        self.assertEqual(panel.champ_results.count(), 1)
-        none_item = panel.champ_results.item(0)
-        panel._champion_clicked(none_item)
+        self.assertEqual(picker.results.count(), 0)
+        self._pump()
         self.assertIsNone(w.state["champion"])
         # clearing the search hides the list and brings the portrait grid back
-        panel.champ_search.setText("")
+        picker.search.setText("")
         self._pump()
-        self.assertFalse(panel.champ_results.isVisible())
-        self.assertTrue(panel.champ_scroll.isVisible())
-        self.assertEqual(panel.champ_grid.count(), len(panel.champ_cells))
-        # picking a search result chooses the champion and clears the box
-        panel.champ_search.setText("ㄱㄹ")
+        self.assertFalse(picker.results.isVisible())
+        self.assertTrue(picker.scroll.isVisible())
+        self.assertEqual(picker.grid.count(), len(picker.cells))
+        # picking a search result chooses the champion, clears the box and closes the popup
+        picker.search.setText("ㄱㄹ")
         self._pump()
-        panel._champion_clicked(panel.champ_results.item(0))
+        picker._item_clicked(picker.results.item(0))
         self._pump()
         self.assertEqual(w.state["champion"], "Garen")
-        self.assertEqual(panel.champ_search.text(), "")
-        self.assertFalse(panel.champ_results.isVisible())
+        self.assertEqual(picker.search.text(), "")
+        self.assertFalse(picker.isVisible())
 
     def test_champion_portrait_click_selects(self):
         w = self._new_window(show=True)
         w.reset_all()
         w.jump_step("champion")
         self._pump()
-        panel = w.panel
-        panel.champ_cells["Jinx"].click()
+        picker = w.champ_picker
+        picker.cells["Jinx"].click()
         self._pump()
         self.assertEqual(w.state["champion"], "Jinx")
         self.assertEqual(w.view["step"], "offers")
-        self.assertEqual(panel.stack.currentIndex(), panel.page_index["offers"])
+        self.assertFalse(picker.isVisible())   # picker closes right after choosing
 
     # ======================================================================== 4
     def test_rarity_menu_removed_and_merged_into_augments(self):
         w = self._new_window(show=True)
         w.reset_all()
         self._pump()
-        panel = w.panel
-        # no `등급` step anywhere: chips / pages / buttons
-        self.assertEqual(list(panel.step_chips.keys()), ["encounter", "champion", "offers"])
-        self.assertEqual([c.text() for c in panel.step_chips.values()], ["조우자", "챔피언", "증강"])
-        self.assertNotIn("rarity", panel.page_index)
-        for gone in ("page_rarity", "rarity_buttons", "have_btn_rarity"):
-            self.assertFalse(hasattr(panel, gone), gone)
-        self.assertEqual(panel.stack.count(), len(panel.page_index))
-        # champion → straight to the 증강 offers page (no grade question in between)
+        # no `등급` step and no manual step-panel anywhere in the single main view
+        self.assertFalse(hasattr(w, "panel"))
+        for gone in ("page_rarity", "rarity_buttons", "have_btn_rarity", "step_chips"):
+            self.assertFalse(hasattr(w, gone), gone)
+        # champion → straight to the 증강 offers step (no grade question in between)
         w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
         self.assertEqual(w.view["step"], "offers")
-        self.assertEqual(panel.stack.currentIndex(), panel.page_index["offers"])
-        # the offers search spans every rarity at once, with a colour badge per row
-        panel.aug_search.setText("의")
+        # the main view search spans every rarity at once, with a colour badge per row
+        ing = w.ingame_view
+        ing.aug_search.setText("의")
         self._pump()
-        rows = panel.aug_results
-        self.assertTrue(1 <= len(rows) <= panel.AUG_MAX_RESULTS)
-        self.assertEqual(len(panel.aug_result_buttons), len(rows))
+        rows = ing.aug_results
+        self.assertTrue(1 <= len(rows) <= ing.AUG_MAX_RESULTS)
+        self.assertEqual(len(ing.aug_result_buttons), len(rows))
         self.assertGreaterEqual(len({int(r["rarity"]) for r in rows}), 2)
-        for btn, row in zip(panel.aug_result_buttons, rows):
+        for btn, row in zip(ing.aug_result_buttons, rows):
             self.assertEqual(btn.property("rarity"), str(int(row["rarity"])))
             self.assertIn(overlay.engine.rarity_label(int(row["rarity"])), btn.text())
             self.assertIn(row["name"], btn.text())
-        # clicking the first result fills a slot; the first augment sets the round rarity
+        # clicking the first result adds it straight to picks and clears the search
         top = rows[0]
-        panel.aug_result_buttons[0].click()
+        ing.aug_result_buttons[0].click()
         self._pump()
-        self.assertEqual(len(w.state["slots"]), 1)
-        self.assertEqual(int(w.state["slots"][0]["id"]), int(top["id"]))
-        self.assertEqual(w.state["rarity"], int(top["rarity"]))
-        self.assertEqual(panel.aug_search.text(), "")
-        # Enter adds the top result as well → 3 slots → verdict, still no grade step
-        for _ in range(2):
-            panel.aug_search.setText("의")
-            self._pump()
-            panel.aug_search.returnPressed.emit()
-            self._pump()
-        self.assertEqual(len(w.state["slots"]), 3)
-        self.assertEqual(w.view["step"], "verdict")
-        self.assertEqual(len(w.view["cards"]), 3)
+        self.assertEqual(w.state["picks"], [int(top["id"])])
+        self.assertEqual(ing.aug_search.text(), "")
+        # Enter adds the top result as well → no grade question was ever asked
+        ing.aug_search.setText("의")
+        self._pump()
+        ing.aug_search.returnPressed.emit()
+        self._pump()
+        self.assertEqual(len(w.state["picks"]), 2)
 
     def test_random_draw_and_offers_work_without_choosing_a_rarity(self):
         w = self._new_window(show=True)
@@ -594,7 +597,7 @@ class UiDietTests(unittest.TestCase):
         # no title/status QLabel inside the top bar
         self.assertEqual(bar.findChildren(QLabel), [])
         texts = [b.text() for b in bar.findChildren(QPushButton)]
-        self.assertEqual(texts, ["초기 세팅", "인게임 뷰", "⚙", "—", "✕"])
+        self.assertEqual(texts, ["⚙", "—", "✕"])
         # — minimizes the window (no tray); F7 / toggle_manual restores it
         w.btn_min.click()
         self._pump()
@@ -703,9 +706,9 @@ class UiDietTests(unittest.TestCase):
             {"id": "lethality", "label": "방관", "auto": False},
         ]
         alts = [
-            {"id": 3156, "name": "맬모셔스의 아귀", "short": "AP↑ · 마저",
+            {"id": 3156, "name": "맬모셔스의 아귀", "short": "AP 높음 · 마저",
              "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
-            {"id": 3139, "name": "헤르메스의 시미터", "short": "AP↑ · 마저",
+            {"id": 3139, "name": "헤르메스의 시미터", "short": "AP 높음 · 마저",
              "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
         ]
         # compact slot ratio: 34px before → 24px now (smaller, but legible)
@@ -744,7 +747,8 @@ class UiDietTests(unittest.TestCase):
         for a in alts_state:
             self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right() + bar.DIV_GAP)
             self.assertLessEqual(a["icon_rect"].right(), bar.width() + 0.01)
-            self.assertEqual(a["short"], "AP↑ · 마저")
+            self.assertEqual(a["short"], "AP 높음 · 마저")
+            self.assertNotIn("↑", a["short"])
             self.assertIn("적 AP 위협", a["reason"])
         # reason labels are drawn beside the alt icons and the tooltip shows name + reason
         self.assertEqual(bar.tooltip_for_alt(0), "맬모셔스의 아귀 — 적 AP 위협이 커요 — 마법 방어")
@@ -772,30 +776,33 @@ class UiDietTests(unittest.TestCase):
         w.reset_all()
         w.jump_step("champion")
         self._pump()
-        panel = w.panel
-        cols_narrow = panel._champ_cols
+        picker = w.champ_picker
+        cols_narrow = picker._cols
         self.assertGreaterEqual(cols_narrow, 2)
         # widen the window → more portrait columns fit (fluid reflow, no clipping)
         w.resize(620, 760)
         self._pump()
-        panel._relayout_champ_grid(force=True)
+        picker._relayout_grid(force=True)
         self._pump()
-        cols_wide = panel._champ_cols
+        cols_wide = picker._cols
         self.assertGreater(cols_wide, cols_narrow)
-        r_last = panel.champ_grid_host.geometry()
+        r_last = picker.grid_host.geometry()
         # every grid cell stays inside the scroll content width
-        self.assertLessEqual(r_last.width(), panel.champ_scroll.viewport().width() + 2 * panel.CHAMP_CELL)
-        # in-game view page follows the width too and never exceeds the window
-        w.show_page(1)
+        self.assertLessEqual(r_last.width(), picker.scroll.viewport().width() + 2 * picker.CHAMP_CELL)
+        # in-game view follows the width too and never exceeds the window
+        picker.close_picker()
+        w.in_game = True
+        w._render_main_view()
         self._pump()
+        self.assertTrue(w.ingame_view.isVisible())
         self.assertLessEqual(w.ingame_view.width(), w.width())
         self.assertGreater(w.ingame_view.width(), w.width() - 40)
         # back to the minimum size: still lays out without crashing or losing widgets
         w.resize(w.minimumWidth(), w.minimumHeight())
         self._pump()
         self.assertEqual(w.width(), w.minimumWidth())
-        self.assertEqual(w.page_stack.count(), 3)
-        self.assertTrue(w.panel.champ_cells)
+        self.assertEqual(w.page_stack.count(), 2)        # single main view + ⚙ 설정
+        self.assertTrue(picker.cells)
         pm = QPixmap(w.width(), w.height())
         pm.fill(Qt.transparent)
         w.render(pm)

@@ -90,7 +90,7 @@ ENCOUNTERS: list[dict[str, Any]] = [
         "id": "commandline",
         "name": "커맨드 라인",
         "effect": "프로젝트 · 첫 리롤은 한 등급 위로",
-        "rule": "첫 리롤 등급↑",
+        "rule": "첫 리롤 등급 상승",
         "hacked": True,
         "color": "240 90 50",
     },
@@ -977,6 +977,20 @@ def encounter_rules(encounter: dict[str, Any]) -> tuple[int, int, bool]:
     return int(encounter.get("offers", 3)), int(encounter.get("rounds", 4)), bool(encounter.get("hacked"))
 
 
+def is_auto_encounter(state: dict[str, Any]) -> bool:
+    """Default encounter (`none` / unset) → auto mode.
+
+    In auto mode the overlay never asks the player to pick an encounter: the
+    screen itself is the source of truth.  Whichever row shows up (3 cards, 4
+    cards) becomes the offer, the actual card rarities drive the next-reroll
+    rarity (so PROJECT's first-reroll upgrade needs no manual choice), and the
+    round count follows the picks already taken instead of locking out at Z.
+    Explicitly chosen encounters keep their strict `encounter_rules`.
+    """
+    eid = state.get("encounter")
+    return (not eid) or str(eid) == NO_ENCOUNTER["id"]
+
+
 def state_rarity(store: DataStore, state: dict[str, Any]) -> int:
     """Rarity of the current offer round (0 = unknown).
 
@@ -1027,6 +1041,12 @@ def current_step(store: DataStore, state: dict[str, Any]) -> str:
         return "champion"
     if state.get("having"):
         return "have"
+    if is_auto_encounter(state):
+        # auto: any non-empty detected row (3 or 4 cards) is judged as-is and
+        # picks never lock the round counter — keep recommending past round Z
+        if state.get("replacing") is not None or not (state.get("slots") or []):
+            return "offers"
+        return "verdict"
     if len(state.get("picks", [])) >= Z:
         return "done"
     # no rarity gate: a missing grade goes straight to the unified 증강 offers
@@ -1150,7 +1170,9 @@ def card_reasons(
     * risky high-roll pick: `다음 증강에서 'A', 'B' 같은 짝이 뜨면 최대 S티어예요.`
     * no champion tier: global average tier (`전체 기준 평균 A티어예요.`) → augment description
       summary → no reason line at all when neither exists.
-    * otherwise one short summary line (must / tier based).
+    * plain mid-tier A/B/C augments with no special reason get **no** line at all —
+      the badge already says what to do.  Only `must`, extreme S / D tiers keep a
+      short line.
     """
     reasons: list[dict[str, str]] = []
     if tier is None:
@@ -1222,14 +1244,16 @@ def card_reasons(
             })
 
     if not reasons:
+        # Only genuinely notable cases explain themselves — plain A/B/C augments
+        # stay clean (no "무난해요" / "남기기 좋아요" filler lines).
         if must:
             text = "현재 챔피언 핵심 증강이에요."
-        elif tier in ("S", "A"):
-            text = "지금 가장 좋은 선택이에요."
-        elif tier in ("B", "C"):
-            text = "무난하게 고르기 좋은 증강이에요."
+        elif tier == "S":
+            text = "S티어 — 최우선 추천이에요."
+        elif tier in ("D", "E"):
+            text = "D티어 — 우선순위가 낮은 증강이에요."
         else:
-            text = "우선순위가 낮은 증강이에요."
+            return reasons
         reasons.append({"kind": REASON_TIER, "text": text})
     return reasons
 
@@ -1365,6 +1389,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
     """Everything the overlay needs to draw the current screen."""
     enc = encounter_by_id(state.get("encounter"))
     X, Z, hacked = encounter_rules(enc)
+    auto = is_auto_encounter(state)
     step = current_step(store, state)
     ch = store.champion(state.get("champion"))
     picks = [int(p) for p in state.get("picks", [])]
@@ -1527,7 +1552,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
     else:
         view["subline"] = None
 
-    rounds_left = Z - len(picks) - 1
+    rounds_left = max(0, Z - len(picks) - 1)
     bonus_labels = enc.get("bonus") or []
     cards = []
     for idx, s in enumerate(slot_objs):
@@ -1710,7 +1735,7 @@ def take_card(store: DataStore, state: dict[str, Any], aug_id: int) -> dict[str,
     X, Z, _ = encounter_rules(enc)
     if aug_id not in [int(s["id"]) for s in state.get("slots", [])]:
         return state
-    if len(state.get("picks", [])) >= Z:
+    if not is_auto_encounter(state) and len(state.get("picks", [])) >= Z:
         return state
     return {
         **empty_state(),
@@ -1732,6 +1757,9 @@ def start_reroll(state: dict[str, Any], slot_index: int) -> dict[str, Any]:
 def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]) -> Optional[dict[str, Any]]:
     """Apply a screen-read set of 3-4 augment ids (ONNJ live-read behaviour).
 
+    Default (`none`/unset) encounters are auto: whatever row is on screen is
+    accepted whole — 3 cards or 4 cards, and any round count (picks past Z).
+
     Also detects per-slot rerolls from the screen diff:
     * same set re-read/reordered → keep every slot's state (idempotent)
     * some slots changed, at least one card kept → those changed slots were
@@ -1743,12 +1771,15 @@ def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]
     """
     enc = encounter_by_id(state.get("encounter"))
     X, Z, _ = encounter_rules(enc)
+    auto = is_auto_encounter(state)
     ch = store.champion(state.get("champion"))
     if not ch:
         return None
     ids = [int(i) for i in ids]
     picks = [int(p) for p in state.get("picks", [])]
-    if len(picks) >= Z:
+    # auto mode keeps recommending after Z picks (5th, 6th … offer) — an
+    # explicit encounter keeps its strict round limit
+    if not auto and len(picks) >= Z:
         return None
     if any(i in picks for i in ids):
         return None

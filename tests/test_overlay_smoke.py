@@ -114,6 +114,11 @@ class OverlaySmokeTests(unittest.TestCase):
 
     def setUp(self):
         w = self.win
+        # isolate lifecycle state between tests (single-view waiting/HUD toggle)
+        w.in_game = False
+        w.live_info = {}
+        w._last_live_key = None
+        w._reset_round_state(champion=None, enemies=[], owned=[], refresh=False)
         w.reset_all()
         w.owned_item_ids = set()
         w.last_detection = None
@@ -122,6 +127,8 @@ class OverlaySmokeTests(unittest.TestCase):
             w.toast.finish_now()
         except Exception:
             pass
+        w.close_champion_picker()
+        w.toggle_settings(False)
         w.show_page(0)
         w.manual_open = True
         w._panel_user_opened = True
@@ -151,9 +158,9 @@ class OverlaySmokeTests(unittest.TestCase):
         w.choose_encounter("none")
         self.assertEqual(w.view["step"], "champion")
         w.choose_champion("Garen")
-        # 등급 step removed → the champion goes straight to the 증강 (offers) page
+        # 등급 step removed → the champion goes straight to the 증강 (offers) step
         self.assertEqual(w.view["step"], "offers")
-        self.assertEqual(w.panel.stack.currentIndex(), w.panel.page_index["offers"])
+        self.assertFalse(hasattr(w, "panel"))     # old multi-step ManualPanel is gone
         w.choose_rarity(2)
         self.assertEqual(w.view["step"], "offers")
         w.random_draw()
@@ -168,11 +175,9 @@ class OverlaySmokeTests(unittest.TestCase):
             self.assertTrue(card["build"])
             self.assertLessEqual(len(card["build"][0]["items"]), 6)
             self.assertTrue(all(it["name"] for it in card["build"][0]["items"]))
-        # manual verdict list has one row per card
-        self.assertEqual(w.panel.verdict_list.count(), 3)
-        # recommended build strip + mini item bar show the build
-        self.assertTrue(w.main_build.isVisible())
+        # recommended build + mini item bar show the build
         self.assertGreaterEqual(len(w.view["recommended"]["builds"][0]["items"]), 1)
+        self.assertTrue(any(c["id"] is not None for c in w.ingame_view.build_cells))
         # take the recommended card -> picks += 1 and offers reset
         v = w.view["verdict"]
         target = v["take"] if v["take"] is not None else v["reroll"][0]
@@ -199,8 +204,8 @@ class OverlaySmokeTests(unittest.TestCase):
         idx = next(c["index"] for c in cards if c["left"] > 0)
         w.reroll(idx)
         self.assertEqual(w.view["step"], "offers")
-        self.assertEqual(w.panel.stack.currentIndex(), w.panel.page_index["offers"])
-        self.assertEqual(w.panel.slots_layout.count() >= 3, True)
+        self.assertEqual(w.state["replacing"], idx)
+        self.assertEqual(len(w.state["slots"]), 3)
         rarity = int(w.view["offers_rarity"])
         new_aug = w.store.search_augments(rarity=rarity)[5]["id"]
         w.pick_offer(int(new_aug))
@@ -220,7 +225,7 @@ class OverlaySmokeTests(unittest.TestCase):
         idx = next(c["index"] for c in w.view["cards"] if c["left"] > 0 and c["action"] == "reroll")
         w.reroll(idx)
         self.assertEqual(w.view["offers_rarity"], 3)   # first reroll goes up a rarity
-        self.assertFalse(w.panel.golden_btn.isVisible())  # upgrade is automatic
+        self.assertTrue(w.view["upgrade"])              # automatic, no manual toggle
         w.cancel_replace()
         w.choose_rarity(2)
         w.random_draw()
@@ -655,11 +660,16 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIn("도미닉 경의 인사", [c["name"] for c in ing.build_cells])
         owned_cell = next(c for c in ing.build_cells if c["owned"])
         self.assertEqual(owned_cell["name"], "도미닉 경의 인사")
-        # enemy threat bars + contributor champion tags (no long sentence labels)
+        # enemy topic bars + contributor champion tags (no long sentence labels)
         self.assertGreaterEqual(len(ing.threat_bars), 1)
-        self.assertTrue(all(0 < b.value() <= 100 for b in ing.threat_bars))
+        self.assertTrue(all(0 <= b.value() <= 100 for b in ing.threat_bars))
         bar_keys = [b.axis_key for b in ing.threat_bars]
-        self.assertIn("ap_threat", bar_keys)
+        self.assertIn("armor_tank", bar_keys)
+        self.assertIn("priority_1", bar_keys)
+        self.assertIsNotNone(ing.damage_split_bar)
+        self.assertEqual(ing.damage_split_bar.ap_pct() + ing.damage_split_bar.ad_pct(), 100)
+        self.assertGreater(ing.damage_split_bar.ap_pct(), 50)
+        self.assertEqual(ing.priority_rows[0]["value"], 100)
         self.assertIn("럭스", [t.text() for t in ing.threat_tag_labels])
         # alternative cards: icon + `이유 - 챔피언` tag, full reason only in tooltip
         self.assertTrue(ing.alt_cards)
@@ -682,21 +692,25 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIn("럭스", [t.text() for t in w.ingame_view.threat_tag_labels])
         self.assertTrue(w.ingame_view.threat_bars)
 
-        # leaving the game clears enemies and page 2 returns to the waiting state
+        # leaving the game clears enemies and the main view returns to 대기 중
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
         self._pump()
         self.assertEqual(w.enemies, [])
         self.assertEqual(w.owned_item_ids, set())
-        self.assertFalse(w.ingame_view.enemy_empty_label.isHidden())
-        self.assertIn("대기", w.ingame_view.enemy_empty_label.text())
+        self.assertFalse(w.in_game)
+        self.assertTrue(w.waiting_view.isVisible())
+        self.assertFalse(w.ingame_view.isVisible())
+        self.assertEqual(w.waiting_view.status_label.text(), "LoL 게임·픽창 대기 중")
         self.assertEqual(w.ingame_view.threat_bars, [])
 
         # in-game again without enemy data: only onnj.gg archetypes remain and
         # the right-side 대안 area disappears (no enemies → nothing situational)
         w.apply_live_update({**live, "owned_item_ids": [], "enemies": [], "game_time": 30.0})
         self._pump()
+        self.assertTrue(w.in_game)
+        self.assertTrue(w.ingame_view.isVisible())
         self.assertEqual(w.directions["auto"], "default")
-        self.assertEqual(w.directions["selected"], "lethality")  # manual choice persisted
+        self.assertEqual(w.directions["selected"], w.directions["auto"])  # game start reset
         self.assertEqual([o["label"] for o in w.directions["options"]], ["기본", "치명타", "방관"])
         self.assertTrue(all("대응" not in o["label"] for o in w.directions["options"]))
         self.assertEqual(w.item_bar.alt_state(), [])
@@ -874,7 +888,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.state["champion"], "Garen")
 
         # game start never auto-hides the control panel: it stays visible as-is
-        # and switches to the read-only 인게임 뷰 page (1)
+        # and the single main view switches to the in-game HUD (0)
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
         w.show_panel()
         w.show_page(0)
@@ -888,22 +902,25 @@ class OverlaySmokeTests(unittest.TestCase):
         self._pump()
         self.assertTrue(w.manual_open)
         self.assertTrue(w.isVisible())
-        self.assertEqual(w.current_page, 1)
-        self.assertEqual(w.page_stack.currentIndex(), 1)
-        self.assertTrue(w.btn_tab_ingame.isChecked())
-        # a settings page the user opened on purpose is respected on game start
+        self.assertEqual(w.current_page, 0)
+        self.assertEqual(w.page_stack.currentIndex(), 0)
+        self.assertTrue(w.in_game)
+        self.assertTrue(w.ingame_view.isVisible())
+        self.assertFalse(w.waiting_view.isVisible())
+        # game start auto-returns from ⚙ 설정 to the HUD as well
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
         w.toggle_settings(True)
-        self.assertEqual(w.current_page, 2)
+        self.assertEqual(w.current_page, 1)
         w.apply_live_update({
             "in_game": True, "champion_name": "Garen", "raw_champion_name": "",
             "level": 4, "game_time": 25.0, "game_mode": "ARAM", "owned_item_ids": [],
         })
         self._pump()
-        self.assertEqual(w.current_page, 2)
+        self.assertEqual(w.current_page, 0)
+        self.assertTrue(w.ingame_view.isVisible())
         self.assertTrue(w.isVisible())
         w.toggle_settings(False)
-        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.current_page, 0)
         w.toggle_manual(True)          # panel stays reachable with F7 too
         self.assertTrue(w.manual_open)
         self.assertTrue(w.isVisible())
@@ -995,7 +1012,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIn("챔피언", w._note or "")
         self.assertFalse(w.toast.isVisible())
     # ------------------------------------------------------------------ 11
-    def test_11_control_window_three_pages_and_hidden_settings(self):
+    def test_11_single_main_view_and_hidden_settings(self):
+        from PySide6.QtWidgets import QComboBox, QGridLayout, QLineEdit, QPushButton
         w = self.win
         w.reset_all()
         self._pump()
@@ -1003,66 +1021,65 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertGreater(w.maximumWidth(), 1000)
         self.assertGreaterEqual(w.width(), w.minimumWidth())
         self.assertGreaterEqual(w.width(), w.top_bar.sizeHint().width())
-        self.assertGreater(w.width(), w.minimumSizeHint().width())
-        self.assertLess(w.width(), 424)
-        # three pages: 초기 세팅 (0), 인게임 뷰 (1), 설정 (2)
-        self.assertEqual(w.page_stack.count(), 3)
-        self.assertEqual(w.btn_tab_setup.text(), "초기 세팅")
-        self.assertEqual(w.btn_tab_ingame.text(), "인게임 뷰")
+        # two pages only: 0 = single main view, 1 = ⚙ 설정 (hidden by default)
+        self.assertEqual(w.page_stack.count(), 2)
+        self.assertFalse(hasattr(w, "btn_tab_setup"))
+        self.assertFalse(hasattr(w, "btn_tab_ingame"))
+        self.assertFalse(hasattr(w, "panel"))
         self.assertEqual(w.btn_settings.toolTip(), "설정")
         w.show_page(0)
         self._pump()
         self.assertEqual(w.current_page, 0)
         self.assertEqual(w.page_stack.currentIndex(), 0)
-        self.assertTrue(w.btn_tab_setup.isChecked())
-        self.assertFalse(w.btn_tab_ingame.isChecked())
         self.assertFalse(w.btn_settings.isChecked())
-        # page 1 holds ONLY the manual selection menus (no settings / old buttons)
-        self.assertIsNotNone(w.panel)
-        for gone in ("setup_quickpick", "setup_status", "monitor_combo", "btn_item_bar",
-                     "btn_capture", "btn_click", "btn_push"):
-            if gone == "monitor_combo":
-                # the monitor combo now lives on the hidden 설정 page
-                self.assertIsNotNone(w.monitor_combo)
-                continue
+        # main page = single main view: waiting + in-game HUD + hidden picker
+        main_page = w.page_stack.widget(0)
+        main_inner = main_page.widget()
+        self.assertIsNotNone(main_inner.findChild(overlay.WaitingView))
+        self.assertIsNotNone(main_inner.findChild(overlay.InGameView))
+        self.assertTrue(w.champ_picker.isHidden())
+        self.assertTrue(w.waiting_view.isVisible())
+        self.assertFalse(w.ingame_view.isVisible())
+        self.assertEqual(main_inner.findChildren(QComboBox), [])
+        for gone in ("setup_quickpick", "setup_status", "btn_item_bar",
+                     "btn_capture", "btn_click", "btn_push", "main_build"):
             self.assertFalse(hasattr(w, gone), gone)
-        # settings widgets exist but the 설정 page is hidden by default
-        self.assertIsNotNone(w.btn_sync)
+        self.assertIsNotNone(w.monitor_combo)   # lives on the hidden 설정 page
+        # ⚙ 설정 page holds 조우자 + 모니터 설정 + onnj.gg 최신 데이터 가져오기
         self.assertEqual(w.btn_sync.text(), "onnj.gg 최신 데이터 가져오기")
         self.assertGreaterEqual(w.monitor_combo.count(), 1)
-        # the old bottom texts (hotkey hint / OCR / LCU status, footer) are gone
+        settings_page = w.page_stack.widget(1).widget()
+        settings_buttons = settings_page.findChildren(QPushButton)
+        self.assertIn(w.btn_sync, settings_buttons)
+        for eid, b in w.enc_buttons.items():
+            self.assertIn(b, settings_buttons, eid)
+        self.assertEqual(len(w.enc_buttons), len(overlay.engine.encounter_list()))
+        self.assertIsInstance(w.enc_grid, QGridLayout)
+        self.assertEqual(w.enc_grid.columnCount(), 2)
+        labels = [l.text() for l in settings_page.findChildren(QLabel)]
+        self.assertIn("조우자", labels)
+        self.assertIn("모니터 설정", labels)
+        # old bottom texts are gone
         for gone in ("hotkey_label", "ocr_label", "lcu_label", "footer", "live_chip"):
             self.assertFalse(hasattr(w, gone), gone)
         self.assertIn("최소화", w.btn_min.toolTip())
         self.assertIn("종료", w.btn_quit.toolTip())
 
-        # small ⚙ button shows the 설정 page; pressing it again returns to the previous page
+        # small ⚙ button shows ⚙ 설정; pressing it again returns to the main view
         w.btn_settings.click()
         self._pump()
-        self.assertEqual(w.current_page, 2)
-        self.assertEqual(w.page_stack.currentIndex(), 2)
+        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.page_stack.currentIndex(), 1)
         self.assertTrue(w.btn_settings.isChecked())
+        self.assertTrue(w.btn_sync.isVisible())
+        self.assertTrue(w.enc_buttons["none"].isVisible())
         w.btn_settings.click()
         self._pump()
         self.assertEqual(w.current_page, 0)
         self.assertEqual(w.page_stack.currentIndex(), 0)
+        self.assertFalse(w.btn_settings.isChecked())
 
-        # switch to page 2 with the tab button
-        w.btn_tab_ingame.click()
-        self._pump()
-        self.assertEqual(w.current_page, 1)
-        self.assertEqual(w.page_stack.currentIndex(), 1)
-        self.assertTrue(w.btn_tab_ingame.isChecked())
-        # ⚙ opened from 인게임 뷰 returns to 인게임 뷰 when toggled off
-        w.btn_settings.click()
-        self._pump()
-        self.assertEqual(w.current_page, 2)
-        w.btn_settings.click()
-        self._pump()
-        self.assertEqual(w.current_page, 1)
-
-        # fill page 2: champion + picked augments + owned items + enemies
-        w.show_page(0)
+        # fill the single main view: champion + picked augments
         w.choose_champion("Jinx")
         pool = w.store.pool_for_rarity(2)
         a1, a2 = int(pool[0]), int(pool[1])
@@ -1079,11 +1096,23 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(any(b.property("active") == "true" for b in ing.arch_buttons))
         self.assertEqual(len(ing.build_cells), 6)
         self.assertTrue(any(c["order"] == 1 for c in ing.build_cells if not c["owned"]))
-        self.assertTrue(ing.tip_chips)
-        self.assertIn("대기", ing.enemy_empty_label.text())
+        # no enemy data → enemy/alt/tip sections hidden (no empty-state text)
+        self.assertEqual(ing.tip_chips, [])
+        self.assertTrue(ing.tip_row.isHidden())
+        self.assertTrue(ing.enemy_card.isHidden())
+        self.assertTrue(ing.enemy_empty_label.isHidden())
+        self.assertTrue(ing.alt_empty_label.isHidden())
 
-        store = w.store
-        c = store.champion("Lux")
+        # waiting screen with LCU-detected pick champion → portrait + name + 대기 문구
+        w.apply_live_update({"in_game": False, "lcu": True, "champ_select_champion": 86})
+        self._pump()
+        self.assertEqual(w.state["champion"], "Garen")
+        self.assertTrue(w.waiting_view.isVisible())
+        self.assertFalse(w.ingame_view.isVisible())
+        self.assertEqual(w.waiting_view.status_label.text(), "게임 시작 대기 중")
+        self.assertEqual(w.waiting_view.champ_name.text(), w.store.champion("Garen")["name"])
+
+        # in-game: HUD visible, enemy topics rendered (single AP lux enemy)
         lux = {"champion_key": "Lux", "champion_name": "Lux", "raw_champion_name": "", "level": 15,
                "items": [3089, 6655, 3135], "kills": 10, "deaths": 1, "assists": 5,
                "creep_score": 0.0, "team": "CHAOS"}
@@ -1092,17 +1121,21 @@ class OverlaySmokeTests(unittest.TestCase):
             "game_time": 500.0, "owned_item_ids": [3031], "enemies": [lux],
         })
         self._pump()
-        self.assertIn("럭스", [t.text() for t in ing.threat_tag_labels])
-        self.assertTrue(ing.threat_bars)
-        self.assertEqual(ing.threat_bars[0].axis_key, "ap_threat")
-        self.assertEqual(ing.threat_bars[0].value(), 100)
-        self.assertTrue(any(c["owned"] and c["name"] == "무한의 대검" for c in ing.build_cells))
-        self.assertTrue(ing.tip_chips)
-        # page 2 is now editable: ONE unified augment search + buttons for editing
-        from PySide6.QtWidgets import QLineEdit, QPushButton
-        line_edits = ing.findChildren(QLineEdit)
-        self.assertEqual(line_edits, [ing.aug_search])
-        self.assertTrue(ing.findChildren(QPushButton))
+        self.assertTrue(w.in_game)
+        self.assertTrue(w.ingame_view.isVisible())
+        self.assertFalse(w.waiting_view.isVisible())
+        self.assertIn("럭스", [t.text() for t in w.ingame_view.threat_tag_labels])
+        self.assertIsNotNone(w.ingame_view.damage_split_bar)
+        self.assertEqual(w.ingame_view.damage_split_bar.ap_pct(), 100)
+        self.assertEqual(w.ingame_view.damage_split_bar.ad_pct(), 0)
+        self.assertEqual(w.ingame_view.priority_rows[0]["name"], "럭스")
+        self.assertEqual(w.ingame_view.priority_rows[0]["value"], 100)
+        self.assertTrue(any(c["owned"] and c["name"] == "무한의 대검" for c in w.ingame_view.build_cells))
+        self.assertTrue(w.ingame_view.tip_chips)
+        # the single main view has exactly ONE visible augment search box
+        self.assertEqual(w.ingame_view.findChildren(QLineEdit), [w.ingame_view.aug_search])
+        self.assertEqual([le for le in main_inner.findChildren(QLineEdit) if le.isVisible()],
+                         [w.ingame_view.aug_search])
         w.show_page(0)
         self._pump()
 
@@ -1191,8 +1224,7 @@ class OverlaySmokeTests(unittest.TestCase):
         w._on_tooltip_picked(a2)
         self.assertEqual(w.state["picks"], [a1, a2])
         self.assertEqual(w.toast.toast_text(), before)
-        # page 1 chips + page 2 pick chips reflect the additions immediately
-        self.assertEqual(len(w.panel.pick_chip_buttons), 2)
+        # the single main view chips reflect the additions immediately
         ing_chips = [b.text() for b in w.ingame_view.pick_chip_buttons]
         self.assertEqual(len(ing_chips), 2)
         self.assertTrue(any(w.store.augment_name(a1) in t for t in ing_chips))
@@ -1202,69 +1234,60 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertFalse(w.toast.isVisible())
 
     # ------------------------------------------------------------------ 14
-    def test_14_augment_menu_merged_pick_chips_and_unified_search(self):
+    def test_14_main_view_augment_edit_unified_search(self):
         from PySide6.QtWidgets import QLineEdit
         w = self.win
         w.reset_all()
         w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
-        panel = w.panel
-        # the separate "이미 고른 증강" section is gone — chips live inside the 증강 menu
+        # the old multi-step ManualPanel is gone; augment editing lives in the main view
+        self.assertFalse(hasattr(w, "panel"))
         self.assertFalse(hasattr(w, "setup_quickpick"))
-        self.assertFalse(hasattr(panel, "quick_have"))
-        self.assertFalse(hasattr(panel, "page_have"))
-        self.assertNotIn("have", panel.page_index)
-        self.assertEqual(panel.stack.currentIndex(), panel.page_index["offers"])
-        self.assertEqual(panel.pick_chip_buttons, [])
-        self.assertTrue(panel.no_picks_label.isVisible())
-        self.assertFalse(panel.btn_clear_picks.isEnabled())
-        # typing filters instantly, across rarities, capped at 10 rows (ONE search box)
-        self.assertEqual(len(panel.page_offers.findChildren(QLineEdit)), 1)
-        panel.aug_search.setText("무한")
+        ing = w.ingame_view
+        # exactly ONE augment search box in the in-game view (unified across rarities)
+        self.assertEqual(ing.findChildren(QLineEdit), [ing.aug_search])
+        self.assertEqual(ing.pick_chip_buttons, [])
+        self.assertFalse(ing.btn_clear_picks.isEnabled())
+        # no `아직 인식된 증강이 없어요` empty-state label is shown
+        self.assertFalse(ing.picks_label.isVisible())
+        # typing filters instantly, across rarities, capped at 8 rows
+        ing.aug_search.setText("무한")
         self._pump()
-        rows = panel.aug_results
-        self.assertTrue(1 <= len(rows) <= panel.AUG_MAX_RESULTS)
-        self.assertEqual(len(panel.aug_result_buttons), len(rows))
+        rows = ing.aug_results
+        self.assertTrue(1 <= len(rows) <= ing.AUG_MAX_RESULTS)
+        self.assertEqual(len(ing.aug_result_buttons), len(rows))
         self.assertGreaterEqual(len({int(r.get("rarity", 0)) for r in rows}), 2)
-        # every result row carries its rarity badge text + painter property
-        for btn, row in zip(panel.aug_result_buttons, rows):
+        for btn, row in zip(ing.aug_result_buttons, rows):
             label = overlay.engine.rarity_label(int(row["rarity"]))
             self.assertIn(label, btn.text())
             self.assertIn(row["name"], btn.text())
             self.assertEqual(btn.property("rarity"), str(int(row["rarity"])))
-        # Enter adds the top result into the offers (slot) and clears the search box
+        # Enter adds the top result straight into picks and clears the search box
         top_id = int(rows[0]["id"])
-        panel.aug_search.returnPressed.emit()
+        ing.aug_search.returnPressed.emit()
         self._pump()
-        self.assertEqual(len(w.state["slots"]), 1)
-        self.assertEqual(int(w.state["slots"][0]["id"]), top_id)
-        self.assertEqual(panel.aug_search.text(), "")
-        # already selected augments show as chips in the same 증강 page
-        w.add_pick(int(w.store.pool_for_rarity(2)[0]), notify=False)
-        self._pump()
-        self.assertEqual(len(panel.pick_chip_buttons), 1)
-        self.assertIn("✕", panel.pick_chip_buttons[0].text())
-        self.assertTrue(panel.btn_clear_picks.isEnabled())
-        self.assertFalse(panel.no_picks_label.isVisible())
+        self.assertEqual(w.state["picks"], [top_id])
+        self.assertEqual(ing.aug_search.text(), "")
+        self.assertEqual(len(ing.pick_chip_buttons), 1)
+        self.assertIn("✕", ing.pick_chip_buttons[0].text())
+        self.assertTrue(ing.btn_clear_picks.isEnabled())
         # clicking a chip removes ONLY that augment
         picked_id = int(w.state["picks"][0])
-        panel.pick_chip_buttons[0].click()
+        ing.pick_chip_buttons[0].click()
         self._pump()
         self.assertEqual(w.state["picks"], [])
-        self.assertEqual(panel.pick_chip_buttons, [])
-        self.assertNotIn(picked_id, [int(s["id"]) for s in w.state["slots"]])
+        self.assertEqual(ing.pick_chip_buttons, [])
         # add two picks, then 전체 초기화 clears all at once
         pool = w.store.pool_for_rarity(2)
         w.add_pick(int(pool[0]), notify=False)
         w.add_pick(int(pool[1]), notify=False)
         self._pump()
-        self.assertEqual(len(panel.pick_chip_buttons), 2)
-        panel.btn_clear_picks.click()
+        self.assertEqual(len(ing.pick_chip_buttons), 2)
+        ing.btn_clear_picks.click()
         self._pump()
         self.assertEqual(w.state["picks"], [])
-        self.assertEqual(panel.pick_chip_buttons, [])
-        self.assertTrue(panel.no_picks_label.isVisible())
+        self.assertEqual(ing.pick_chip_buttons, [])
         w.toast.finish_now()
 
     # ------------------------------------------------------------------ 15
@@ -1452,7 +1475,7 @@ class OverlaySmokeTests(unittest.TestCase):
         # in-game view labels wrap for long content too (all 5 visual sections)
         ing = w.ingame_view
         long_name = "아주아주 긴 이름의 증강 테스트 케이스입니다 정말로 깁니다"
-        w.show_page(1)
+        w.show_page(0)
         self._pump()
         ing.set_content({
             "champion": {"id": "Garen", "name": long_name},
@@ -1470,12 +1493,28 @@ class OverlaySmokeTests(unittest.TestCase):
             "synergy": [{"text": long_name + " + " + long_name, "kind": "synergy"}],
             "slots": [{"id": 1, "name": long_name, "owned": True, "order": None},
                       {"id": 2, "name": long_name, "owned": False, "order": 1}] * 3,
-            "bars": [
-                {"key": "ap_threat", "label": "AP", "color": "#a78bfa", "value": 100, "champs": [long_name]},
-                {"key": "heal_threat", "label": "치유", "color": "#10b981", "value": 60, "champs": [long_name, long_name]},
-            ],
+            "enemy_topics": {
+                "has_data": True, "count": 2,
+                "damage": {"ap_pct": 60, "ad_pct": 40, "label": "혼합",
+                           "ap_champs": [long_name], "ad_champs": [long_name],
+                           "crit_champs": [long_name], "crit_strong": False},
+                "bulk": [
+                    {"key": "hp_tank", "label": "체력 높음", "color": "#34d399", "pct": 50, "champs": [long_name]},
+                    {"key": "armor_tank", "label": "방어 높음", "color": "#93c5fd", "pct": 40, "champs": []},
+                    {"key": "mr_stack", "label": "마저 높음", "color": "#7dd3fc", "pct": 0, "champs": []},
+                ],
+                "utility": [
+                    {"key": "heal_threat", "label": "치유 많음", "color": "#10b981", "pct": 20, "champs": [long_name, long_name]},
+                ],
+                "priority": [
+                    {"rank": 1, "name": long_name, "kda": "10/2/5", "value": 100},
+                    {"rank": 2, "name": long_name, "kda": "4/3/8", "value": 62},
+                ],
+                "hints": {"damage": "AP+AD 합계 100%", "bulk": "적 전체 위협 대비 %",
+                          "utility": "적 전체 위협 대비 %", "priority": "1위 = 100%"},
+            },
             "alternatives": [
-                {"id": 3156, "name": long_name, "short": "치감 - " + long_name, "reason": long_name, "axis": "heal_threat"},
+                {"id": 3156, "name": long_name, "short": "치감 필요 - " + long_name, "reason": long_name, "axis": "heal_threat"},
             ],
             "tip_chips": [{"kind": "threat", "label": long_name, "text": long_name}],
         })
@@ -1490,7 +1529,7 @@ class OverlaySmokeTests(unittest.TestCase):
             if lbl.minimumWidth() == lbl.maximumWidth() and lbl.minimumWidth() > 0:
                 continue
             self.assertTrue(lbl.wordWrap(), repr(lbl.text()[:30]))
-        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.current_page, 0)
         # at the default (narrow) width no scroll page overflows horizontally
         for width in (w.width(), w.minimumWidth()):
             w.resize(width, w.height())
@@ -1537,9 +1576,10 @@ class OverlaySmokeTests(unittest.TestCase):
             "game_time": 520.0, "owned_item_ids": [3031], "enemies": enemies,
         })
         self._pump()
-        w.show_page(1)
+        w.show_page(0)
         self._pump()
-        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.current_page, 0)
+        self.assertTrue(w.ingame_view.isVisible())
         ing = w.ingame_view
 
         # ①–⑤ section order & content
@@ -1554,10 +1594,11 @@ class OverlaySmokeTests(unittest.TestCase):
         ys = [c.mapTo(ing, QPoint(0, 0)).y() for c in cards]
         self.assertEqual(ys, sorted(ys))
 
-        # ① champion portrait + build-type tags
+        # ① champion portrait + build-type tags + small 변경 button
         self.assertEqual(ing.champ_name.text(), store.champion("Jinx")["name"])
         tag_texts = [l.text() for l in ing.champ_tags_row.findChildren(QLabel)]
         self.assertEqual(tag_texts, [overlay.situational.direction_label(w.directions["selected"])])
+        self.assertTrue(ing.btn_champ_change.isVisible())
         # ③ 6 core slots with owned ✓
         self.assertEqual(len(ing.build_cells), 6)
         owned_cells = [c for c in ing.build_cells if c["owned"]]
@@ -1565,34 +1606,73 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(owned_cells[0]["name"], "무한의 대검")
         self.assertTrue(any(c["order"] == 1 for c in ing.build_cells if not c["owned"]))
 
-        # ④ enemy threat mini bar graph: colored ThreatBars + contributor tags
-        self.assertTrue(ing.threat_bars)
-        self.assertLessEqual(len(ing.threat_bars), 6)
-        self.assertTrue(all(isinstance(b, overlay.ThreatBar) for b in ing.threat_bars))
-        values = [b.value() for b in ing.threat_bars]
-        self.assertEqual(values[0], 100)
-        self.assertEqual(values, sorted(values, reverse=True))
-        by_key = {b.axis_key: b for b in ing.threat_bars}
-        for key, meta in overlay.situational.AXIS_BAR_META.items():
-            if key in by_key:
-                self.assertEqual(by_key[key].color.name(), QColor(meta["color"]).name())
-                self.assertGreater(by_key[key].fill_ratio(), 0.0)
-        self.assertIn("ap_threat", by_key)
-        self.assertIn("heal_threat", by_key)
-        self.assertIn("crit_threat", by_key)
-        self.assertEqual(by_key["ap_threat"].color.name(), "#a78bfa")      # AP purple/blue
-        self.assertEqual(by_key["crit_threat"].color.name(), "#f2d13a")   # crit gold
-        tag_texts = [t.text() for t in ing.threat_tag_labels]
-        self.assertIn("피오라", tag_texts)
-        self.assertIn("럭스", tag_texts)
-        self.assertIn("징크스", tag_texts)
-        # bars actually paint inside their own widget bounds
-        for bar in ing.threat_bars:
-            self.assertLessEqual(bar.bar_rect().width(), bar.width() + 0.01)
-            pm = QPixmap(bar.width(), bar.height())
+        # ④ grouped enemy topics ------------------------------------------------
+        self.assertTrue(ing.threat_host.isVisible())
+        # ① 피해 구성: AP+AD stacked 100% + crit contributor tag
+        self.assertIsNotNone(ing.damage_split_bar)
+        self.assertEqual(ing.damage_split_bar.ap_pct() + ing.damage_split_bar.ad_pct(), 100)
+        self.assertEqual(ing.damage_share_label.text(),
+                         f"AP {ing.damage_split_bar.ap_pct()}% / AD {ing.damage_split_bar.ad_pct()}%")
+        self.assertIn("징크스", [t.text() for t in ing.crit_tag_labels])
+        self.assertTrue(ing.crit_tag_labels[0].toolTip())
+        # split bar paints both segments inside its own bounds
+        pm = QPixmap(ing.damage_split_bar.width(), ing.damage_split_bar.height())
+        pm.fill(Qt.transparent)
+        ing.damage_split_bar.render(pm)
+        self.assertGreater(pm.toImage().pixelColor(
+            max(1, int(ing.damage_split_bar.ap_rect().width() / 2)), ing.damage_split_bar.height() // 2).alpha(), 0)
+        self.assertLessEqual(ing.damage_split_bar.ap_rect().right(), ing.damage_split_bar.width() + 0.01)
+        # ② 맷집: 체력 높음 / 방어 높음 / 마저 높음 share bars + champion tags
+        bulk = {r["key"]: r for r in ing.bulk_rows}
+        self.assertEqual(set(bulk), {"hp_tank", "armor_tank", "mr_stack"})
+        self.assertEqual([r["label"] for r in ing.bulk_rows], ["체력 높음", "방어 높음", "마저 높음"])
+        self.assertGreater(bulk["armor_tank"]["pct"], 0)
+        self.assertEqual(bulk["armor_tank"]["pct_label"].text(), f"{bulk['armor_tank']['pct']}%")
+        self.assertIn("말파이트", bulk["armor_tank"]["champs"])
+        self.assertEqual(bulk["mr_stack"]["pct"], 0)
+        # ③ 변수: 치유 많음 / 보호막 많음 (present axes only)
+        util = {r["key"]: r for r in ing.utility_rows}
+        self.assertEqual(set(util), {"heal_threat", "shield_threat"})
+        self.assertEqual(util["heal_threat"]["label"], "치유 많음")
+        self.assertEqual(util["shield_threat"]["label"], "보호막 많음")
+        self.assertIn("피오라", util["heal_threat"]["champs"])
+        self.assertIn("럭스", util["shield_threat"]["champs"])
+        self.assertTrue(ing.utility_section.isVisible())
+        # ④ 우선 제압: TOP 3 by growth threat, #1 = 100%, name + K/D/A
+        pri = ing.priority_rows
+        self.assertEqual(len(pri), 3)
+        self.assertEqual(pri[0]["value"], 100)
+        vals = [r["value"] for r in pri]
+        self.assertEqual(vals, sorted(vals, reverse=True))
+        for r in pri:
+            self.assertIn("/", r["kda"])
+            self.assertEqual(r["kda_label"].text(), r["kda"])
+            self.assertIn(r["name"], r["name_label"].text())
+            self.assertEqual(r["pct_label"].text(), f"{r['value']}%")
+            pm = QPixmap(r["bar"].width(), r["bar"].height())
             pm.fill(Qt.transparent)
-            bar.render(pm)
-            self.assertGreater(pm.toImage().pixelColor(max(1, int(bar.bar_rect().width() / 2)), bar.height() // 2).alpha(), 0)
+            r["bar"].render(pm)
+            self.assertGreater(pm.toImage().pixelColor(
+                max(1, int(r["bar"].bar_rect().width() / 2)), r["bar"].height() // 2).alpha(), 0)
+        # bars use the axis colors and stay inside their bounds
+        for r in ing.bulk_rows:
+            meta = overlay.situational.AXIS_BAR_META[r["key"]]
+            self.assertEqual(r["bar"].color.name(), QColor(meta["color"]).name())
+            if r["pct"] > 0:
+                self.assertGreater(r["bar"].fill_ratio(), 0.0)
+        for bar in ing.threat_bars:
+            self.assertIsInstance(bar, overlay.ThreatBar)
+            self.assertLessEqual(bar.bar_rect().width(), bar.width() + 0.01)
+        # short 100%-basis hints + tooltips
+        hint_texts = " ".join(h.text() for h in ing.topic_hints)
+        self.assertIn("100%", hint_texts)
+        self.assertIn("위협", hint_texts)
+        self.assertTrue(ing.topic_hints[0].toolTip())
+        # contributor champion tags exist across topics
+        tags = [t.text() for t in ing.threat_tag_labels]
+        self.assertIn("피오라", tags)
+        self.assertIn("럭스", tags)
+        self.assertIn("징크스", tags)
 
         # ⑤ alternatives: icon + `이유 - 챔피언` tag, full reason only in tooltip
         self.assertTrue(w.situational and w.situational["items"])
@@ -1601,6 +1681,8 @@ class OverlaySmokeTests(unittest.TestCase):
             self.assertEqual(card["name"], it["name"])
             self.assertEqual(card["tag"], it["short"])
             self.assertIn(" - ", card["tag"])
+            self.assertNotIn("↑", card["tag"])
+            self.assertNotIn("↓", card["tag"])
             self.assertTrue(any(n in card["tag"] for n in ("피오라", "럭스", "징크스", "말파이트")))
             self.assertIn(it["reason"], card["widget"].toolTip())
         # tip chips: short keyword labels, full sentence only in the tooltip
@@ -1608,10 +1690,15 @@ class OverlaySmokeTests(unittest.TestCase):
         for chip in ing.tip_chips:
             self.assertLessEqual(len(chip.text()), 16, chip.text())
             self.assertTrue(chip.toolTip())
-        # no long threat sentences anywhere in the in-game view labels
+            self.assertNotIn("↑", chip.text())
+            self.assertNotIn("↓", chip.text())
+            self.assertNotIn("↑", chip.toolTip())
+            self.assertNotIn("↓", chip.toolTip())
+        # no long threat sentences / empty-state text / arrows in the in-game view
         texts = [l.text() for l in ing.findChildren(QLabel)]
         joined = "\n".join(texts)
-        for banned in ("피해 비중", "잘 큰 위협", "오른쪽 대안 추천의", "마저템으로 버티세요", "먼저 올리세요"):
+        for banned in ("피해 비중", "잘 큰 위협", "오른쪽 대안 추천의", "마저템으로 버티세요", "먼저 올리세요",
+                       "시너지 없음", "대안 없음", "특이사항 없음", "팁 없음", "↑", "↓"):
             self.assertNotIn(banned, joined)
 
     # ------------------------------------------------------------------ 20
@@ -1623,9 +1710,9 @@ class OverlaySmokeTests(unittest.TestCase):
             "game_time": 480.0, "owned_item_ids": [3031], "enemies": [],
         })
         self._pump()
-        w.show_page(1)
+        w.show_page(0)
         self._pump()
-        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.current_page, 0)
         ing = w.ingame_view
         self.assertEqual(w.state["picks"], [])
         self.assertFalse(ing.btn_clear_picks.isEnabled())
@@ -1652,8 +1739,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIn(w.store.augment_name(target), ing.pick_chip_buttons[0].text())
         self.assertIn("✕", ing.pick_chip_buttons[0].text())
         self.assertTrue(ing.btn_clear_picks.isEnabled())
-        # synced everywhere: 초기 세팅 증강 칩 + item bar + LCU shop item-set signature
-        self.assertEqual([b.text() for b in w.panel.pick_chip_buttons], [ing.pick_chip_buttons[0].text()])
+        # synced to the item bar + LCU shop item-set signature
         sig_after, item_set = w._current_item_set()
         self.assertNotEqual(sig_before, sig_after)
         self.assertIsNotNone(item_set)
@@ -1671,26 +1757,24 @@ class OverlaySmokeTests(unittest.TestCase):
         self._pump()
         self.assertIn(top_id, w.state["picks"])
         self.assertEqual(len(ing.pick_chip_buttons), 2)
-        self.assertEqual(len(w.panel.pick_chip_buttons), 2)
-        # clicking a chip removes ONLY that augment (both pages stay in sync)
+        # clicking a chip removes ONLY that augment
         removed = int(w.state["picks"][0])
         ing.pick_chip_buttons[0].click()
         self._pump()
         self.assertNotIn(removed, w.state["picks"])
         self.assertEqual(len(ing.pick_chip_buttons), 1)
-        self.assertEqual(len(w.panel.pick_chip_buttons), 1)
         # 전체 초기화 clears every pick and updates the item bar/shop signature
         sig_before_clear, _ = w._current_item_set()
         ing.btn_clear_picks.click()
         self._pump()
         self.assertEqual(w.state["picks"], [])
         self.assertEqual(ing.pick_chip_buttons, [])
-        self.assertEqual(w.panel.pick_chip_buttons, [])
         self.assertFalse(ing.btn_clear_picks.isEnabled())
-        self.assertTrue(ing.picks_label.isHidden() is False)
+        # no empty-state `아직 인식된 증강이 없어요` label is shown
+        self.assertTrue(ing.picks_label.isHidden())
         sig_after_clear, _ = w._current_item_set()
         self.assertNotEqual(sig_before_clear, sig_after_clear)
-        # the 초기 세팅 page's state writes also show up in the in-game chips
+        # external state writes also show up in the in-game chips
         pool = w.store.pool_for_rarity(2)
         w.add_pick(int(pool[0]), notify=False)
         self._pump()
@@ -1700,12 +1784,12 @@ class OverlaySmokeTests(unittest.TestCase):
         # no horizontal overflow even while search results are open
         ing.aug_search.setText("무한")
         self._pump()
-        w.show_page(1)
+        w.show_page(0)
         self._pump()
         for width in (w.width(), w.minimumWidth()):
             w.resize(width, w.height())
             self._pump()
-            page = w.page_stack.widget(1)
+            page = w.page_stack.widget(0)
             inner = page.widget()
             self.assertLessEqual(inner.width(), page.viewport().width() + 1, width)
             self.assertLessEqual(inner.minimumSizeHint().width(), page.viewport().width() + 1, width)
@@ -1719,15 +1803,18 @@ class OverlaySmokeTests(unittest.TestCase):
         items = [{"id": 3036 + i, "name": str(i), "order": i + 1} for i in range(6)]
         directions = [{"id": "default", "label": "기본", "auto": True}]
         alts = [
-            {"id": 3033, "name": "필멸자의 운명", "short": "치감 - 문도 박사, 피오라",
+            {"id": 3033, "name": "필멸자의 운명", "short": "치감 필요 - 문도 박사, 피오라",
              "reason": "적 치유가 강해요 — 고통스러운 상처 - 문도 박사, 피오라", "axis": "heal_threat"},
-            {"id": 3036, "name": "도미닉 경의 인사", "short": "방어↑ - 말파이트",
+            {"id": 3036, "name": "도미닉 경의 인사", "short": "방어 높음 - 말파이트",
              "reason": "적 방어력이 높아요 — 방어구 관통 - 말파이트", "axis": "armor_tank"},
         ]
         bar.set_build(items, 6, owned_ids=set(), directions=directions,
                       selected="default", auto="default", alternatives=alts)
         st = bar.alt_state()
-        self.assertEqual([a["short"] for a in st], ["치감 - 문도 박사, 피오라", "방어↑ - 말파이트"])
+        self.assertEqual([a["short"] for a in st], ["치감 필요 - 문도 박사, 피오라", "방어 높음 - 말파이트"])
+        for a in st:
+            self.assertNotIn("↑", a["short"])
+            self.assertNotIn("↓", a["short"])
         fm = overlay.QFontMetrics(overlay._ui_font(int(bar._metrics()["alt_font_px"]), False))
         for a in st:
             self.assertTrue(1 <= len(a["lines"]) <= bar.ALT_MAX_LINES)
@@ -1779,7 +1866,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(len(bar.items_state()), 6)
         self.assertTrue(any(s["id"] is not None for s in bar.items_state()))
         # in-game view: no arch row / no `기본` label, 6-slot tree only
-        w.show_page(1)
+        w.in_game = True
+        w._render_main_view()
         self._pump()
         ing = w.ingame_view
         self.assertEqual(ing.arch_buttons, [])
@@ -1800,7 +1888,8 @@ class OverlaySmokeTests(unittest.TestCase):
         btn_labels = [b["label"] for b in w.item_bar.direction_buttons_state()]
         self.assertEqual(btn_labels, labels)
         self.assertNotIn("자동 추천", w.item_bar.tooltip_for_button("default"))
-        w.show_page(1)
+        w.in_game = True
+        w._render_main_view()
         self._pump()
         ing = w.ingame_view
         self.assertEqual([b.text() for b in ing.arch_buttons], labels)
@@ -1820,21 +1909,21 @@ class OverlaySmokeTests(unittest.TestCase):
         chip.close()
         owned_chip.close()
 
-        # 초기 세팅 preview uses the same icon-only chips (no item-name labels / note)
+        # main view build cells are icon-only: exact Korean item name in hover tooltip only
         w.show_page(0)
         self._pump()
         w.refresh()
         self._pump()
-        chips = w.main_build.findChildren(overlay.ItemChip)
-        self.assertTrue(chips)
-        for c in chips:
-            self.assertTrue(c.toolTip())
-            for l in c.findChildren(QLabel):
-                self.assertNotIn(c.toolTip(), l.text())
-        mb_texts = [l.text() for l in w.main_build.findChildren(QLabel)]
-        self.assertFalse(any("번호는 올리는 순서" in t for t in mb_texts))
-        self.assertFalse(any("보유 완료" in t or "다음 추천" in t for t in mb_texts))
-        w.toast.finish_now()
+        self.assertFalse(hasattr(w, "main_build"))
+        self.assertEqual(len(ing.build_cells), 6)
+        for cell in ing.build_cells:
+            if cell["id"] is None:
+                continue
+            self.assertTrue(cell["name"])
+            tips = [wd.toolTip() for wd in [cell["widget"]] + list(cell["widget"].findChildren(QWidget))]
+            self.assertIn(cell["name"], tips)
+        self.assertFalse(any("번호는 올리는 순서" in l.text() for l in ing.findChildren(QLabel)))
+        self.assertFalse(any("보유 완료" in l.text() or "다음 추천" in l.text() for l in ing.findChildren(QLabel)))
 
     # ------------------------------------------------------------------ 23
     def test_23_capture_hysteresis_keeps_overlay_on_brief_misses(self):

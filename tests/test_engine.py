@@ -439,9 +439,9 @@ class ReasonAndItemSetTests(unittest.TestCase):
         rs = engine.card_reasons(s, aug_id=5, tier="C", build_type="crit", build_fit=2)
         self.assertEqual(rs[0]["kind"], engine.REASON_FIT_BAD)
         self.assertEqual(rs[0]["text"], "선택한 치명타 빌드와 안 맞아요.")
-        # neutral fit produces no fit line (only the short tier summary)
+        # neutral fit adds nothing, and a plain A-tier gets no filler line either
         rs = engine.card_reasons(s, aug_id=5, tier="A", build_type="tank", build_fit=0)
-        self.assertEqual([r["kind"] for r in rs], [engine.REASON_TIER])
+        self.assertEqual(rs, [])
 
     def test_fixed_item_reason_line(self):
         s = self._FakeStore()
@@ -454,9 +454,35 @@ class ReasonAndItemSetTests(unittest.TestCase):
         champ = {"weapon": {"items": [2517], "strong": False}}
         rs = engine.card_reasons(s, aug_id=3081, tier="B", champion=champ)
         self.assertEqual(rs[0]["text"], "이 증강을 고르면 운명템 아이템을 함께 올려요.")
-        # plain augment -> one short tier summary line
-        plain = engine.card_reasons(s, aug_id=5, tier="A")
-        self.assertEqual(plain, [{"kind": engine.REASON_TIER, "text": "지금 가장 좋은 선택이에요."}])
+        # plain mid-tier augment → no reason line at all (no filler text)
+        for tier in ("A", "B", "C"):
+            self.assertEqual(engine.card_reasons(s, aug_id=5, tier=tier), [], tier)
+        # only extreme tiers keep a short line
+        s_line = engine.card_reasons(s, aug_id=5, tier="S")
+        self.assertEqual([r["kind"] for r in s_line], [engine.REASON_TIER])
+        self.assertIn("S티어", s_line[0]["text"])
+        d_line = engine.card_reasons(s, aug_id=5, tier="D")
+        self.assertEqual([r["kind"] for r in d_line], [engine.REASON_TIER])
+        self.assertIn("낮", d_line[0]["text"])
+        # must always explains itself
+        must_line = engine.card_reasons(s, aug_id=5, tier="B", must=True)
+        self.assertEqual(must_line, [{"kind": engine.REASON_TIER, "text": "현재 챔피언 핵심 증강이에요."}])
+
+    def test_no_filler_reason_lines_anywhere(self):
+        """'무난해요' / '남기기 좋아요' / '지금 가장 좋은 선택' fillers are gone."""
+        s = self._FakeStore()
+        banned = ("무난하게", "무난해요", "남기기 좋아요", "지금 가장 좋은 선택",
+                  "우선순위가 낮은 증강이에요.")
+        for tier in ("S", "A", "B", "C", "D"):
+            for kw in (dict(), dict(build_fit=0, build_type="tank"), dict(must=False)):
+                rs = engine.card_reasons(s, aug_id=5, tier=tier, **kw)
+                for r in rs:
+                    for bad in banned:
+                        if tier == "D" and bad == "우선순위가 낮은 증강이에요.":
+                            continue   # D-tier keeps its own short bad-tier line
+                        self.assertNotIn(bad, r["text"], (tier, r))
+        for tier in ("A", "B", "C"):
+            self.assertEqual(engine.card_reasons(s, aug_id=5, tier=tier), [], tier)
 
     def test_risky_and_no_data_reason_lines(self):
         s = self._FakeStore()
@@ -537,7 +563,8 @@ class ReasonAndItemSetTests(unittest.TestCase):
         banned = [
             "한 티어", "티어 올라", "티어 내려", "티어 상승", "티어 하락",
             "평가가 올라", "평가가 내려", "단계 올라", "단계 내려", "단계 더",
-            "단계 낮게", "기본 티어보다",
+            "단계 낮게", "기본 티어보다", "무난하게", "남기기 좋아요",
+            "지금 가장 좋은 선택",
         ]
         cases = [
             dict(aug_id=5, tier="S"),
@@ -1067,7 +1094,9 @@ class RealDataTests(unittest.TestCase):
         self.assertTrue(all(b["items"] for b in item_set["blocks"]))
 
         # golden build case: fixed Hydra/Immolate duplicates are now filtered out
-        st2 = engine.empty_state(encounter="none", champion="Garen", rarity=2, picks=[1152, 2141, 3081, 1392])
+        # (explicit encounter keeps the strict round count → 4 picks = done;
+        # default `none` is auto and keeps recommending past round 4)
+        st2 = engine.empty_state(encounter="commandline", champion="Garen", rarity=2, picks=[1152, 2141, 3081, 1392])
         view2 = engine.compute_view(s, st2)
         self.assertEqual(view2["step"], "done")
         item_set2 = engine.build_shop_item_set(view2, garen["key"], garen["name"])
@@ -1179,6 +1208,76 @@ class RerollDetectionTests(unittest.TestCase):
         st = engine.pick_offer_augment(s, st, pool[11])
         self.assertEqual(st["rerolled_slots"], [False, True, False])
         self.assertEqual(st["slots"][1]["left"], 0)
+
+    # ------------------------------------------------------------------ auto encounter
+    def test_auto_encounter_accepts_three_or_four_card_offers(self):
+        """Default encounter (`none`/unset): 3 or 4 detected cards all become offers."""
+        s = self.store
+        pool = [int(x) for x in s.pool_for_rarity(2)]
+        ids4 = pool[40:44]
+        # explicit default `none`
+        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        st2 = engine.apply_detected_cards(s, st, ids4)
+        self.assertIsNotNone(st2)
+        self.assertEqual([x["id"] for x in st2["slots"]], ids4)
+        self.assertEqual(len(st2["slots"]), 4)          # never truncated to X=3
+        view = engine.compute_view(s, st2)
+        self.assertEqual(view["step"], "verdict")
+        self.assertEqual(len(view["cards"]), 4)
+        self.assertEqual(sorted(c["id"] for c in view["cards"]), sorted(ids4))
+        # unset encounter is auto as well
+        st_unset = engine.empty_state(champion="Garen", rarity=2)
+        st_unset2 = engine.apply_detected_cards(s, st_unset, ids4)
+        self.assertIsNotNone(st_unset2)
+        self.assertEqual(st_unset2["encounter"], "none")
+        self.assertEqual([x["id"] for x in st_unset2["slots"]], ids4)
+        # 3-card row works unchanged
+        st3 = engine.apply_detected_cards(
+            s, engine.empty_state(encounter="none", champion="Garen", rarity=2), ids4[:3])
+        self.assertIsNotNone(st3)
+        self.assertEqual(len(st3["slots"]), 3)
+        self.assertEqual(len(engine.compute_view(s, st3)["cards"]), 3)
+        # actual card rarities drive the round automatically (no encounter choice):
+        # a prismatic row detected after a reroll updates rarity without hacking
+        p3 = [int(x) for x in s.pool_for_rarity(3)][:3]
+        st_r = engine.apply_detected_cards(
+            s, engine.empty_state(encounter="none", champion="Garen"), p3)
+        self.assertIsNotNone(st_r)
+        self.assertEqual(st_r["rarity"], 3)
+        view_r = engine.compute_view(s, st_r)
+        self.assertEqual(view_r["offers_rarity"], 3)
+        self.assertEqual(view_r["rarity_label"], "프리즘")
+
+    def test_auto_encounter_keeps_recommending_past_round_limit(self):
+        """Default encounter: picks already at Z (4) do not block the 5th offer."""
+        s = self.store
+        pool = [int(x) for x in s.pool_for_rarity(2)]
+        picks = pool[50:54]
+        ids = pool[60:63]
+        st = engine.empty_state(encounter="none", champion="Garen", rarity=2, picks=picks)
+        self.assertEqual(len(picks), 4)                  # == default Z
+        st2 = engine.apply_detected_cards(s, st, ids)
+        self.assertIsNotNone(st2)                        # was None before (len(picks) >= Z)
+        self.assertEqual([x["id"] for x in st2["slots"]], ids)
+        view = engine.compute_view(s, st2)
+        self.assertEqual(view["step"], "verdict")
+        self.assertEqual(len(view["cards"]), 3)
+        self.assertEqual(view["round_text"], "5번째 증강")
+        # a 4-card row on the 5th round is accepted too
+        st4 = engine.apply_detected_cards(s, st, pool[60:64])
+        self.assertIsNotNone(st4)
+        self.assertEqual(len(engine.compute_view(s, st4)["cards"]), 4)
+        # taking the 5th pick is allowed as well
+        st3 = engine.take_card(s, st2, ids[0])
+        self.assertEqual(st3["picks"], picks + [ids[0]])
+        # an explicitly chosen encounter keeps its strict round limit
+        st_exp = engine.empty_state(encounter="maestro", champion="Garen", rarity=2, picks=picks)
+        self.assertIsNone(engine.apply_detected_cards(s, st_exp, ids))
+        blocked = engine.take_card(s, {
+            **engine.empty_state(encounter="maestro", champion="Garen", rarity=2, picks=picks),
+            "slots": [{"id": ids[0], "left": 1, "bonus": 0}],
+        }, ids[0])
+        self.assertEqual(blocked["picks"], picks)
 
 
 if __name__ == "__main__":
