@@ -360,12 +360,45 @@ def analyze_enemies(store: Optional[Any], enemies: Iterable[dict[str, Any]]) -> 
         if t not in labels:
             labels.append(t)
 
+    # Per-axis top contributors: the enemy champion(s) that actually drive each
+    # threat axis (weighted by their own threat * axis score).  Used by the
+    # right-side `대안` labels as `이유 - 챔피언명` (e.g. 치감 - 피오라).
+    contributors: dict[str, list[dict[str, Any]]] = {}
+    top_champs: dict[str, list[str]] = {}
+    for k in AXIS_KEYS:
+        total_k = float(axes.get(k, 0.0))
+        if total_k <= 0.0 or not infos:
+            contributors[k] = []
+            top_champs[k] = []
+            continue
+        ranked = sorted(
+            (i for i in infos if float(i["contrib"].get(k, 0.0)) > 0.0),
+            key=lambda i: (-float(i["contrib"].get(k, 0.0)), -float(i.get("threat", 0.0))),
+        )
+        rows: list[dict[str, Any]] = []
+        if ranked:
+            top_score = float(ranked[0]["contrib"].get(k, 0.0))
+            for info in ranked[:2]:
+                sc = float(info["contrib"].get(k, 0.0))
+                if rows and sc < top_score * 0.25:
+                    break          # ignore a footnote-level second contributor
+                rows.append({
+                    "id": str(info.get("champion_id") or info.get("key") or ""),
+                    "name": str(info.get("name") or "?"),
+                    "score": round(sc, 3),
+                    "share": round(sc / total_k, 3) if total_k > 0 else 0.0,
+                })
+        contributors[k] = rows
+        top_champs[k] = [r["name"] for r in rows]
+
     top = max(infos, key=lambda i: i["threat"]) if infos else None
     return {
         "count": len(infos),
         "total_threat": round(total_threat, 3),
         "axes": axes_r,
         "norm": norm_r,
+        "contributors": contributors,
+        "top_champs": top_champs,
         "dominant": {
             "damage": dmg_label,
             "tanks": [t for _, t in sorted(tank_parts, reverse=True)],
@@ -517,6 +550,10 @@ def build_direction_options(
     option_ids = archetype_ids(champion)
     if len(option_ids) > int(max_options):
         option_ids = option_ids[: int(max_options)]
+    # A champion with a single onnj.gg build (79 champions: only `default`) has
+    # no direction to choose — callers hide the whole button/label row and show
+    # just the 6-slot tree.
+    show_directions = len(option_ids) > 1
     inferred = infer_build_type(champion, owned_known)
     auto = inferred if (inferred and inferred in option_ids and inferred != "default") else "default"
     if selected in option_ids:
@@ -587,7 +624,7 @@ def build_direction_options(
             })
         return chips, raw
 
-    options: list[dict[str, Any]] = []
+    all_options: list[dict[str, Any]] = []
     selected_chips: list[dict[str, Any]] = []
     selected_raw: list[dict[str, Any]] = []
     for did in option_ids:
@@ -596,7 +633,7 @@ def build_direction_options(
         if did == sel:
             selected_chips = chips
             selected_raw = raw
-        options.append({
+        all_options.append({
             "id": did,
             "label": DIRECTION_LABELS.get(did, did),
             "title": DIRECTION_TITLES.get(did, did),
@@ -607,6 +644,7 @@ def build_direction_options(
             "reason": DIRECTION_TITLES.get(did, did),
             "build_type": None if did == "default" else did,
         })
+    options = all_options if show_directions else []
 
     remaining = [c["id"] for c in selected_chips if not c["owned"]]
     steps = len(remaining)
@@ -618,6 +656,7 @@ def build_direction_options(
         "build_type": None if sel == "default" else sel,
         "auto": auto,
         "selected": sel,
+        "show_directions": show_directions,
         "options": options,
         "slots": selected_chips,
         "remaining": remaining,
@@ -635,6 +674,102 @@ def build_direction_options(
 # ---------------------------------------------------------------------------
 
 
+# Short Korean axis names + colors for the in-game threat bar graph.
+AXIS_BAR_META: dict[str, dict[str, str]] = {
+    "ap_threat": {"label": "AP", "color": "#a78bfa"},        # 보라/파랑
+    "ad_threat": {"label": "AD", "color": "#fb923c"},        # 주황/빨강
+    "crit_threat": {"label": "치명타", "color": "#f2d13a"},   # 금색
+    "hp_tank": {"label": "고체력", "color": "#34d399"},      # 초록
+    "armor_tank": {"label": "방어", "color": "#93c5fd"},     # 청회
+    "mr_stack": {"label": "마저", "color": "#7dd3fc"},      # 청회
+    "heal_threat": {"label": "치유", "color": "#10b981"},   # 에메랄드
+    "shield_threat": {"label": "보호막", "color": "#38bdf8"}, # 하늘
+}
+
+
+def enemy_threat_bars(an: Optional[dict[str, Any]], limit: int = 6) -> list[dict[str, Any]]:
+    """Threat axes as compact bar-graph rows (strongest first, up to `limit`).
+
+    * `value`: 0–100 relative intensity (the strongest axis fills the bar)
+    * `share`: 0–100 % share among the positive axes
+    * `champs`: 1–2 Korean champion names that drive the axis
+    """
+    an = an or {}
+    if int(an.get("count") or 0) <= 0:
+        return []
+    axes = an.get("axes") or {}
+    contrib = an.get("contributors") or {}
+    top = an.get("top_champs") or {}
+    positive = [(k, float(axes.get(k) or 0.0)) for k in AXIS_KEYS
+                if float(axes.get(k) or 0.0) > 0.0]
+    if not positive:
+        return []
+    positive.sort(key=lambda kv: (-kv[1], AXIS_KEYS.index(kv[0])))
+    top_score = positive[0][1]
+    total = sum(v for _, v in positive) or 1.0
+    out: list[dict[str, Any]] = []
+    for key, score in positive:
+        if len(out) >= max(1, int(limit)):
+            break
+        if score < top_score * 0.02:
+            continue                   # ignore noise-level axes
+        meta = AXIS_BAR_META.get(key) or {"label": key, "color": "#94a3b8"}
+        names = [str(n).strip() for n in (top.get(key) or []) if str(n).strip()][:2]
+        if not names:
+            names = [str(r.get("name", "")).strip() for r in (contrib.get(key) or [])
+                     if str(r.get("name", "")).strip()][:2]
+        out.append({
+            "key": key,
+            "label": meta["label"],
+            "color": meta["color"],
+            "score": round(score, 2),
+            "value": int(max(1, min(100, round(100.0 * score / top_score)))) if top_score > 0 else 0,
+            "share": round(100.0 * score / total, 1),
+            "champs": names,
+        })
+    return out
+
+
+def ingame_tip_chips(
+    store: Any,
+    *,
+    direction: Optional[dict[str, Any]] = None,
+    enemies_summary: Optional[dict[str, Any]] = None,
+    picks: Iterable[int] = (),
+    owned_items: Iterable[int] = (),
+) -> list[dict[str, Any]]:
+    """Short keyword chips for the in-game view (full sentence goes in tooltip)."""
+    es = enemies_summary or {}
+    d = direction or {}
+    traits = list(es.get("traits") or [])
+    chips: list[dict[str, Any]] = []
+
+    def add(kind: str, label: str, text: str, **extra: Any) -> None:
+        chips.append({"kind": kind, "label": label, "text": text, **extra})
+
+    if any("치유" in t for t in traits):
+        add("threat", "치감 필요", "적 치유가 강해요 — 오른쪽 대안 추천의 치감 아이템을 먼저 올리세요")
+    if any("보호막" in t for t in traits):
+        add("threat", "보호막 파괴", "적 보호막이 있어요 — 대안 추천의 보호막 파괴 아이템을 고려하세요")
+    if any("치명타" in t for t in traits):
+        add("threat", "방어↑", "적 치명타가 커요 — 방어력 위주로 버티세요")
+    elif float(es.get("ap_share") or 0.0) >= 0.62 and es.get("count"):
+        add("threat", "마저↑", "적 AP 비중이 높아요 — 마저템으로 버티세요")
+    elif float(es.get("ad_share") or 0.0) >= 0.62 and es.get("count"):
+        add("threat", "방어↑", "적 AD 비중이 높아요 — 방어력 위주로 버티세요")
+    if not chips and es.get("count"):
+        add("info", str(es.get("damage") or "혼합"), "적 조합에 맞춘 대안 추천을 확인하세요")
+    if not es.get("count"):
+        add("info", "상대 대기", "게임이 시작되면 적 조합에 맞춘 대안 추천이 표시돼요")
+    # The next item is already the numbered icon in the core-build slots, so
+    # no `다음 추천` text chip is added here (visual only, tooltip has the name).
+    if owned_items and not (d.get("remaining") or []):
+        add("info", "코어 완성", "추천 아이템을 모두 갖췄어요 — 아키타입 버튼으로 나머지 칸을 채우세요")
+    if not picks:
+        add("info", "증강 미선택", "증강을 고르면 시너지에 맞춰 템트리가 자동으로 바뀝니다")
+    return chips[:4]
+
+
 def enemy_summary(an: Optional[dict[str, Any]]) -> dict[str, Any]:
     """Compact enemy-composition summary for the in-game view page."""
     an = an or {}
@@ -642,7 +777,7 @@ def enemy_summary(an: Optional[dict[str, Any]]) -> dict[str, Any]:
     if count <= 0:
         return {
             "has_data": False, "count": 0, "damage": "", "ap_share": 0.0, "ad_share": 0.0,
-            "traits": [], "threats": [], "top": None,
+            "traits": [], "threats": [], "top": None, "bars": [],
             "lines": ["상대 팀 정보 대기 중 (게임 시작 시 자동 표시)"],
         }
     axes = an.get("axes") or {}
@@ -687,6 +822,7 @@ def enemy_summary(an: Optional[dict[str, Any]]) -> dict[str, Any]:
         "traits": traits,
         "threats": threat_rows,
         "top": threat_rows[0] if threat_rows else None,
+        "bars": enemy_threat_bars(an),
         "lines": lines,
     }
 
@@ -736,25 +872,64 @@ def ingame_tips(
 # ---------------------------------------------------------------------------
 
 
+# Concise threat reason shown before ` - 챔피언명` in the right-side 대안 area.
 _SHORT_REASONS: dict[str, str] = {
-    "heal_threat": "치유↑ · 치감",
-    "armor_tank": "고방어 · 관통",
-    "hp_tank": "고체력 · 비례피해",
-    "ap_threat": "AP↑ · 마저",
-    "ad_threat": "AD↑ · 방어",
-    "crit_threat": "치명타↑ · 방어",
-    "shield_threat": "보호막↑ · 파괴",
-    "mr_stack": "고마저 · 마관",
-    "mixed": "혼합 · 균형방어",
+    "heal_threat": "치감",
+    "armor_tank": "방어↑",
+    "hp_tank": "고체력",
+    "ap_threat": "AP↑",
+    "ad_threat": "AD↑",
+    "crit_threat": "치명타",
+    "shield_threat": "보호막",
+    "mr_stack": "마저↑",
+    "mixed": "혼합",
     "base": "기본 방어·유틸",
 }
 
 
 def _rule(axis: str, score: float, items: list[int], reason: str, take: int = 1,
-          short: Optional[str] = None) -> dict[str, Any]:
+          short: Optional[str] = None, contrib_axis: Optional[str] = None) -> dict[str, Any]:
     return {"axis": axis, "score": float(score), "items": [int(i) for i in items],
             "reason": reason, "short": str(short or _SHORT_REASONS.get(axis, reason)),
+            "contrib_axis": str(contrib_axis or axis),
             "take": int(take)}
+
+
+def _axis_champs(an: dict[str, Any], axis: str, limit: int = 2) -> list[str]:
+    """Korean display names of the 1–2 enemies that drive `axis` (may be empty)."""
+    top = an.get("top_champs") or {}
+    names = [str(n).strip() for n in (top.get(axis) or []) if str(n).strip()]
+    if names:
+        return names[:limit]
+    if axis == "mixed":
+        # rule-only axis: merge the damage contributor rows (AP / AD / crit)
+        contrib = an.get("contributors") or {}
+        rows: list[tuple[float, str, str]] = []
+        for a in ("ap_threat", "ad_threat", "crit_threat"):
+            for r in contrib.get(a) or []:
+                rows.append((float(r.get("score", 0.0)), str(r.get("id", "")), str(r.get("name", ""))))
+        rows.sort(key=lambda x: -x[0])
+        out: list[str] = []
+        seen: set[str] = set()
+        for _s, cid, nm in rows:
+            key = cid or nm
+            if not nm or key in seen:
+                continue
+            seen.add(key)
+            out.append(nm)
+            if len(out) >= limit:
+                break
+        return out
+    return []
+
+
+def _with_champs(text: str, champs: Iterable[str]) -> str:
+    """`이유 - 챔피언명` (never leaves a dangling ` - ` when there is no champion)."""
+    base = str(text or "").strip()
+    names = [str(c).strip() for c in (champs or ()) if str(c).strip()]
+    if not names:
+        return base
+    return f"{base} - {', '.join(names)}"
 
 
 def _rules_for_role(role: str, an: dict[str, Any]) -> list[dict[str, Any]]:
@@ -773,53 +948,65 @@ def _rules_for_role(role: str, an: dict[str, Any]) -> list[dict[str, Any]]:
 
     if role == "marksman":
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치유↑ · 치감"))
+            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치감"))
         if norm["armor_tank"] >= 0.35:
-            rules.append(_rule("armor_tank", armor, [3036], "적 방어력이 높아요 — 방어구 관통", short="고방어 · 관통"))
+            rules.append(_rule("armor_tank", armor, [3036], "적 방어력이 높아요 — 방어구 관통", short="방어↑"))
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [3153], "적 체력이 높아요 — 현재 체력 비례 피해", short="고체력 · 비례피해"))
+            rules.append(_rule("hp_tank", hp, [3153], "적 체력이 높아요 — 현재 체력 비례 피해", short="고체력"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3156, 3139], "적 AP 위협이 커요 — 마법 방어", take=2, short="AP↑ · 마저"))
+            rules.append(_rule("ap_threat", ap, [3156, 3139], "적 AP 위협이 커요 — 마법 방어", take=2, short="AP↑"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [6673, 3072], "적 AD·암살 위협이 커요 — 생존", take=2, short="AD↑ · 생존"))
+            crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
+            rules.append(_rule("ad_threat", max(ad, crit), [6673, 3072], "적 AD·암살 위협이 커요 — 생존", take=2,
+                               short=("치명타" if crit_led else "AD↑"),
+                               contrib_axis=("crit_threat" if crit_led else "ad_threat")))
     elif role == "ad_fighter":
         if norm["armor_tank"] >= 0.35:
-            rules.append(_rule("armor_tank", armor, [3071, 6694], "적 방어력이 높아요 — 방어력 감소/관통", take=2, short="고방어 · 관통"))
+            rules.append(_rule("armor_tank", armor, [3071, 6694], "적 방어력이 높아요 — 방어력 감소/관통", take=2, short="방어↑"))
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [3153, 6692], "적 체력이 높아요 — 현재 체력 비례 피해", take=2, short="고체력 · 비례피해"))
+            rules.append(_rule("hp_tank", hp, [3153, 6692], "적 체력이 높아요 — 현재 체력 비례 피해", take=2, short="고체력"))
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치유↑ · 치감"))
+            rules.append(_rule("heal_threat", heal, [3033], "적 치유가 강해요 — 고통스러운 상처", short="치감"))
         if norm["shield_threat"] >= 0.20:
-            rules.append(_rule("shield_threat", shield, [6695], "적 보호막이 강해요 — 보호막 파괴", short="보호막↑ · 파괴"))
+            rules.append(_rule("shield_threat", shield, [6695], "적 보호막이 강해요 — 보호막 파괴", short="보호막"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3156, 3053], "적 AP 위협이 커요 — 마법 방어/생명선", take=2, short="AP↑ · 마저"))
+            rules.append(_rule("ap_threat", ap, [3156, 3053], "적 AP 위협이 커요 — 마법 방어/생명선", take=2, short="AP↑"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [6333], "적 AD 위협이 커요 — 피해 분산", short="AD↑ · 분산"))
+            crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
+            rules.append(_rule("ad_threat", max(ad, crit), [6333], "적 AD 위협이 커요 — 피해 분산",
+                               short=("치명타" if crit_led else "AD↑"),
+                               contrib_axis=("crit_threat" if crit_led else "ad_threat")))
     elif role == "ap_mage":
         if norm["hp_tank"] >= 0.35:
-            rules.append(_rule("hp_tank", hp, [6653], "적 체력이 높아요 — 최대 체력 비례 피해", short="고체력 · 비례피해"))
+            rules.append(_rule("hp_tank", hp, [6653], "적 체력이 높아요 — 최대 체력 비례 피해", short="고체력"))
         if norm["mr_stack"] >= 0.35:
-            rules.append(_rule("mr_stack", mr, [3135, 3137], "적 마법 저항력이 높아요 — 마법 관통", take=2, short="고마저 · 마관"))
+            rules.append(_rule("mr_stack", mr, [3135, 3137], "적 마법 저항력이 높아요 — 마법 관통", take=2, short="마저↑"))
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치유↑ · 치감"))
+            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치감"))
         if norm["ap_threat"] >= 0.35 and ap_share >= 0.55:
-            rules.append(_rule("ap_threat", ap, [3102], "적 AP·누커가 많아요 — 주문 방어막", short="AP↑ · 마저"))
+            rules.append(_rule("ap_threat", ap, [3102], "적 AP·누커가 많아요 — 주문 방어막", short="AP↑"))
         if norm["ad_threat"] >= 0.45 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [3157], "적 AD·암살 위협이 커요 — 존야", short="AD↑ · 존야"))
+            crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
+            rules.append(_rule("ad_threat", max(ad, crit), [3157], "적 AD·암살 위협이 커요 — 존야",
+                               short=("치명타" if crit_led else "AD↑"),
+                               contrib_axis=("crit_threat" if crit_led else "ad_threat")))
     elif role == "tank":
         if norm["ap_threat"] >= 0.30:
-            rules.append(_rule("ap_threat", ap, [2504, 4401, 3065], "적 AP가 잘 컸어요 — 마법 저항", take=3, short="AP↑ · 마저"))
+            rules.append(_rule("ap_threat", ap, [2504, 4401, 3065], "적 AP가 잘 컸어요 — 마법 저항", take=3, short="AP↑"))
         if norm["ad_threat"] >= 0.30 or norm["crit_threat"] >= 0.35:
-            rules.append(_rule("ad_threat", max(ad, crit), [3143, 3110], "적 AD·치명타가 잘 컸어요 — 방어력", take=2, short="AD·치명타↑ · 방어"))
+            crit_led = norm["crit_threat"] >= 0.35 and crit >= ad
+            rules.append(_rule("ad_threat", max(ad, crit), [3143, 3110], "적 AD·치명타가 잘 컸어요 — 방어력", take=2,
+                               short=("치명타" if crit_led else "AD↑"),
+                               contrib_axis=("crit_threat" if crit_led else "ad_threat")))
         if norm["heal_threat"] >= 0.20 and (norm["ad_threat"] >= 0.20 or norm["crit_threat"] >= 0.20):
-            rules.append(_rule("heal_threat", heal, [3075], "적 치유·AD가 강해요 — 가시 갑옷", short="치유·AD↑ · 가시"))
+            rules.append(_rule("heal_threat", heal, [3075], "적 치유·AD가 강해요 — 가시 갑옷", short="치감"))
         if norm["ap_threat"] >= 0.25 and norm["ad_threat"] >= 0.25:
-            rules.append(_rule("mixed", min(ap, ad), [6665], "적 AP·AD가 섞여 있어요 — 혼합 방어", short="혼합 · 균형방어"))
+            rules.append(_rule("mixed", min(ap, ad), [6665], "적 AP·AD가 섞여 있어요 — 혼합 방어", short="혼합"))
     elif role == "enchanter":
         if norm["heal_threat"] >= 0.20:
-            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치유↑ · 치감"))
+            rules.append(_rule("heal_threat", heal, [3165], "적 치유가 강해요 — 치유 감소", short="치감"))
         if norm["ap_threat"] >= 0.35:
-            rules.append(_rule("ap_threat", ap, [3222, 3190], "적 AP·군중제어 위협 — 아군 보호", take=2, short="AP↑ · 아군 보호"))
+            rules.append(_rule("ap_threat", ap, [3222, 3190], "적 AP·군중제어 위협 — 아군 보호", take=2, short="AP↑"))
         rules.append(_rule("base", 0.0, [3107], "기본 방어·유틸", short="기본 방어·유틸"))
     rules.sort(key=lambda r: -r["score"])
     return rules
@@ -903,12 +1090,15 @@ def recommend_situational(
             if _clashes(iid, chosen):         # owned, duplicate, or same exclusive group
                 continue
             chosen.append(iid)
+            contrib_axis = str(rule.get("contrib_axis") or rule["axis"])
+            champs = _axis_champs(an, contrib_axis)
             picked.append({
                 "id": iid,
                 "name": store.item_name(iid),
-                "reason": rule["reason"],
-                "short": rule.get("short") or rule["reason"],
+                "reason": _with_champs(rule["reason"], champs),
+                "short": _with_champs(rule.get("short") or rule["reason"], champs),
                 "axis": rule["axis"],
+                "contributors": champs,
             })
             got += 1
 

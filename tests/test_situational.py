@@ -383,27 +383,35 @@ class DirectionDynamicBuildTests(unittest.TestCase):
             for en in ([], enemies, self._armor_tanks()):
                 rec = situational.build_direction_options(s, champion=ch, enemies=en)
                 opts = rec["options"]
-                # exactly 기본 + the champion's own builds[].type (no invented buttons)
-                self.assertEqual([o["id"] for o in opts], ["default"] + want_types, ch["id"])
-                self.assertLessEqual(len(opts), 5, ch["id"])
-                labels = [o["label"] for o in opts]
-                self.assertEqual(len(labels), len(set(labels)))
-                self.assertEqual(opts[0]["id"], "default")
-                for o in opts:
-                    self.assertLessEqual(len(o["label"]), 6, (ch["id"], o["label"]))
-                    self.assertNotIn(" ", o["label"])
-                    self.assertNotIn("대응", o["label"])
-                    self.assertIn(o["id"], situational.DIRECTION_LABELS)
-                self.assertIn(rec["selected"], [o["id"] for o in opts])
-                self.assertEqual(rec["selected"], rec["auto"])
+                if want_types:
+                    # multi-build champion: exactly 기본 + the champion's own builds[].type
+                    self.assertTrue(rec["show_directions"], ch["id"])
+                    self.assertEqual([o["id"] for o in opts], ["default"] + want_types, ch["id"])
+                    self.assertLessEqual(len(opts), 5, ch["id"])
+                    labels = [o["label"] for o in opts]
+                    self.assertEqual(len(labels), len(set(labels)))
+                    self.assertEqual(opts[0]["id"], "default")
+                    for o in opts:
+                        self.assertLessEqual(len(o["label"]), 6, (ch["id"], o["label"]))
+                        self.assertNotIn(" ", o["label"])
+                        self.assertNotIn("대응", o["label"])
+                        self.assertIn(o["id"], situational.DIRECTION_LABELS)
+                    self.assertIn(rec["selected"], [o["id"] for o in opts])
+                    self.assertEqual(rec["selected"], rec["auto"])
+                else:
+                    # single-build champion → NO 기본 button/label row at all
+                    self.assertFalse(rec["show_directions"], ch["id"])
+                    self.assertEqual(opts, [], ch["id"])
+                    self.assertEqual(rec["selected"], "default")
+                    self.assertEqual(rec["auto"], "default")
                 self.assertEqual(len(rec["slots"]), 6)
-            if not want_types:
-                # single-archetype champion → only 기본, no forced rule buttons
-                rec = situational.build_direction_options(s, champion=ch)
-                self.assertEqual([o["label"] for o in rec["options"]], ["기본"])
-        # no champion → only 기본, no crash
+        # 79 single-build champions exist in the current data set
+        single = sum(1 for ch in s.champions if not situational.build_direction_options(s, champion=ch)["show_directions"])
+        self.assertEqual(single, 79)
+        # no champion → no direction row, no crash
         rec = situational.build_direction_options(s, champion=None)
-        self.assertEqual([o["id"] for o in rec["options"]], ["default"])
+        self.assertFalse(rec["show_directions"])
+        self.assertEqual(rec["options"], [])
         self.assertEqual(rec["slots"], [])
 
     def test_auto_from_owned_build_items_and_manual_selection_persists(self):
@@ -486,10 +494,15 @@ class DirectionDynamicBuildTests(unittest.TestCase):
             self.assertNotIn(3068, opt["items"], opt["label"])
         # owned Manaflow item (3004) blocks Archangel's (3003) / Winter's (3119)
         rec3 = self._opts("Lux", owned_items=[3004], enemies=self._armor_tanks())
+        # Lux has a single onnj.gg build → no direction row, but the 6 slots still respect exclusivity
+        self.assertEqual(rec3["options"], [])
         all_ids = [i for o in rec3["options"] for i in o["items"]]
-        self.assertNotIn(3003, all_ids)
-        self.assertNotIn(3119, all_ids)
-        self.assertNotIn(3004, all_ids)
+        slot_non_owned = [c["id"] for c in rec3["slots"] if not c["owned"]]
+        self.assertNotIn(3003, all_ids + slot_non_owned)
+        self.assertNotIn(3119, all_ids + slot_non_owned)
+        self.assertNotIn(3004, slot_non_owned)
+        self.assertFalse(engine.exclusive_conflict(
+            [c["id"] for c in rec3["slots"]], ignore_duplicates=True))
         # every option is internally exclusive-safe and duplicate-free
         for opt in rec3["options"]:
             ids = [opt["slots"][0]] + list(opt["items"])
@@ -565,8 +578,81 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         self.assertTrue(rec["items"])
         for it in rec["items"]:
             self.assertTrue(it["short"])
-            self.assertLessEqual(len(it["short"]), 14, it["short"])
+            self.assertLessEqual(len(it["short"]), 22, it["short"])
             self.assertTrue(it["reason"])
+            # `이유 - 챔피언명` format with real enemy champion names
+            self.assertIn(" - ", it["short"])
+            self.assertIn(" - ", it["reason"])
+            self.assertTrue(it["contributors"])
+
+    def test_alt_reason_labels_name_the_contributing_enemy_champion(self):
+        s = self.store
+
+        def rec(champ, enemies, role=None):
+            return situational.recommend_situational(
+                s, champion=s.champion(champ), enemies=enemies, role=role, max_items=3)
+
+        # heal threat -> 치감 - 피오라
+        heal = [_enemy(s, "Fiora", 15, [3072], 10, 1, 5), _enemy(s, "Lulu", 10, [3102], 1, 6, 3)]
+        r = rec("Jinx", heal)
+        self.assertEqual(r["items"][0]["short"], "치감 - 피오라")
+        self.assertIn("고통스러운 상처", r["items"][0]["reason"])
+        self.assertTrue(r["items"][0]["reason"].endswith("- 피오라"))
+        # two heal contributors -> both names after the dash
+        heal2 = [_enemy(s, "Soraka", 14, [3074, 6617], 0, 3, 12),
+                 _enemy(s, "Aatrox", 14, [3074, 6333], 6, 2, 3)]
+        r2 = rec("Jinx", heal2)
+        self.assertEqual(r2["items"][0]["short"], "치감 - 아트록스, 소라카")
+        # crit threat -> 치명타 - 징크스
+        crit = [_enemy(s, "Jinx", 16, [3031, 3046, 3036, 3085, 3094], 11, 1, 5),
+                _enemy(s, "Lux", 10, [3089], 1, 6, 3)]
+        r3 = rec("Jinx", crit)
+        self.assertEqual(r3["items"][0]["short"], "치명타 - 징크스")
+        self.assertIn("치명타 - 징크스", [it["short"] for it in r3["items"]])
+        # AP threat -> AP↑ - 럭스, 제라스
+        aps = [_enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),
+               _enemy(s, "Xerath", 14, [4645, 6655], 6, 3, 5)]
+        r4 = rec("Jinx", aps)
+        self.assertEqual(r4["items"][0]["short"], "AP↑ - 럭스, 제라스")
+        # high-HP tanks -> 고체력 - 초가스, 문도 박사
+        hp = [_enemy(s, "Chogath", 15, [3083, 3084, 6664, 3075], 7, 1, 5),
+              _enemy(s, "DrMundo", 14, [3084, 3083, 3065], 3, 2, 5)]
+        r5 = rec("Jinx", hp)
+        self.assertEqual(r5["items"][0]["short"], "고체력 - 초가스, 문도 박사")
+        # armor stack -> 방어↑ - 말파이트, 람머스
+        armor = [_enemy(s, "Malphite", 15, [3110, 3075, 3143, 3742], 5, 1, 5),
+                 _enemy(s, "Rammus", 13, [3110, 3075], 2, 4, 6)]
+        r6 = rec("Jinx", armor)
+        self.assertEqual(r6["items"][0]["short"], "방어↑ - 말파이트, 람머스")
+        # MR stack -> 마저↑ - 갈리오, 레오나
+        mr = [_enemy(s, "Galio", 15, [3065, 2504, 6664, 4401], 5, 1, 5),
+              _enemy(s, "Leona", 13, [3065, 2504], 1, 5, 6)]
+        r7 = rec("Lux", mr)
+        self.assertEqual(r7["items"][0]["short"], "마저↑ - 갈리오, 레오나")
+        # shield threat (ad_fighter rule) -> 보호막 - 룰루, 잔나
+        shield = [_enemy(s, "Lulu", 15, [3102, 3190, 3053], 2, 1, 12),
+                  _enemy(s, "Janna", 14, [3102, 3156], 1, 2, 13)]
+        r8 = rec("Jinx", shield, role="ad_fighter")
+        self.assertIn("보호막 - 룰루, 잔나", [it["short"] for it in r8["items"]])
+
+        # analyze_enemies records contributors + top_champs per axis
+        an = situational.analyze_enemies(s, heal)
+        self.assertEqual(an["top_champs"]["heal_threat"], ["피오라"])
+        self.assertGreater(an["contributors"]["heal_threat"][0]["share"], 0.0)
+        self.assertEqual(an["top_champs"]["crit_threat"], [])
+
+        # no contributors for an axis -> keep the short reason only, never ` - `
+        base = rec("Sona", aps)
+        base_items = [it for it in base["items"] if it["axis"] == "base"]
+        self.assertTrue(base_items)
+        for it in base_items:
+            self.assertEqual(it["short"], "기본 방어·유틸")
+            self.assertEqual(it["reason"], "기본 방어·유틸")
+            self.assertEqual(it["contributors"], [])
+        self.assertFalse(any(it["short"].rstrip().endswith("-") for it in base["items"]))
+        self.assertEqual(situational._with_champs("치감", []), "치감")
+        self.assertEqual(situational._with_champs("치감", ["", " "]), "치감")
+        self.assertEqual(situational._with_champs("치감", ["피오라"]), "치감 - 피오라")
 
     def test_enemy_summary_and_ingame_tips(self):
         s = self.store
@@ -601,6 +687,46 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         tips2 = situational.ingame_tips(s, direction=rec, enemies_summary=empty, picks=[], owned_items=[])
         self.assertTrue(tips2)
         self.assertIn("게임이 시작되면", tips2[0])
+
+    def test_enemy_threat_bars_and_tip_chips(self):
+        s = self.store
+        enemies = [
+            _enemy(s, "Fiora", 15, [3072], 10, 1, 5),
+            _enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),
+            _enemy(s, "Jinx", 14, [3031, 3046, 3036, 3085], 8, 2, 4),
+        ]
+        an = situational.analyze_enemies(s, enemies)
+        bars = situational.enemy_threat_bars(an)
+        self.assertTrue(1 <= len(bars) <= 6)
+        # strongest first, 0..100 relative bar values, axis colors + champs
+        self.assertEqual(bars[0]["value"], 100)
+        self.assertTrue(all(0 < b["value"] <= 100 for b in bars))
+        self.assertEqual([b["value"] for b in bars], sorted([b["value"] for b in bars], reverse=True))
+        keys = {b["key"]: b for b in bars}
+        self.assertIn("heal_threat", keys)
+        self.assertEqual(keys["heal_threat"]["label"], "치유")
+        self.assertTrue(keys["heal_threat"]["color"].startswith("#"))
+        self.assertIn("피오라", keys["heal_threat"]["champs"])
+        self.assertEqual(keys["ap_threat"]["label"], "AP")
+        self.assertIn("럭스", keys["ap_threat"]["champs"])
+        self.assertEqual(keys["crit_threat"]["label"], "치명타")
+        self.assertIn("징크스", keys["crit_threat"]["champs"])
+        self.assertEqual(situational.enemy_threat_bars(None), [])
+        self.assertEqual(situational.enemy_threat_bars(situational.analyze_enemies(s, [])), [])
+        # enemy_summary exposes the same bars for the in-game view
+        es = situational.enemy_summary(an)
+        self.assertEqual(len(es["bars"]), len(bars))
+        # tip chips are short keywords (full explanation only in tooltip text)
+        chips = situational.ingame_tip_chips(s, direction={"remaining": [3156]}, enemies_summary=es, picks=[], owned_items=[])
+        self.assertTrue(1 <= len(chips) <= 4)
+        for c in chips:
+            self.assertTrue(c["label"])
+            self.assertLessEqual(len(c["label"]), 16, c["label"])
+            self.assertTrue(c["text"])
+        labels = [c["label"] for c in chips]
+        self.assertTrue(any("치감" in x for x in labels), labels)
+        # next-item text is intentionally NOT repeated as a chip (numbered icon covers it)
+        self.assertFalse(any("다음" in x for x in labels), labels)
 
 
 if __name__ == "__main__":
