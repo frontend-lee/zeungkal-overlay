@@ -136,6 +136,116 @@ def match_augment_name(
     return int(best_id), best_score, margin
 
 
+def match_tooltip_text(
+    text: str,
+    candidates: Any,
+    min_score: float = 0.60,
+    min_margin: float = 0.05,
+) -> Optional[tuple[int, float, float]]:
+    """Match the OCR text of a Tab-hold augment tooltip against augment names.
+
+    The in-game tooltip shows the augment **name** on its first line followed
+    by a longer description.  Unlike card names, a description line can
+    contain an augment name inside a long sentence, so lines much longer than
+    a name are ignored (`name_similarity` rewards substring containment).
+
+    Returns `(augment_id, score, margin)` for the best matching line, or None
+    when nothing reaches `min_score` / `min_margin`.
+    """
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", str(text or "")) if ln.strip()]
+    cands = _normalized_candidates(candidates)
+    if not lines or not cands:
+        return None
+
+    best_overall: Optional[tuple[int, float, float]] = None
+    for ln in lines:
+        norm_line = normalize_name(ln)
+        if len(norm_line) < 2:
+            continue
+        scored: list[tuple[float, int]] = []
+        for aid, norm_name in cands:
+            # Skip description-length lines: a tooltip name is short.
+            if len(norm_line) > len(norm_name) + 8:
+                continue
+            sim = name_similarity(norm_line, norm_name)
+            if sim > 0.0:
+                scored.append((sim, aid))
+        if not scored:
+            continue
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        best_raw, best_id = scored[0]
+        second_raw = scored[1][0] if len(scored) > 1 else 0.0
+        score = min(1.0, float(best_raw))
+        margin = max(0.0, float(best_raw - second_raw))
+        if score < float(min_score) or margin < float(min_margin):
+            continue
+        if best_overall is None or score > best_overall[1]:
+            best_overall = (int(best_id), score, margin)
+    return best_overall
+
+
+class TooltipAugmentWatcher:
+    """Consecutive-frame confirmation for Tab-hold tooltip OCR (§5).
+
+    Only feed this while Tab is held.  The same augment id must be matched in
+    `min_confirm` consecutive frames before it is reported (anti-false-positive)
+    and each augment is reported once until `reset()` is called or another
+    augment takes over.  Augments already in `already_picked` are ignored.
+    """
+
+    def __init__(self, min_confirm: int = 2, min_score: float = 0.60, min_margin: float = 0.05):
+        self.min_confirm = max(1, int(min_confirm))
+        self.min_score = float(min_score)
+        self.min_margin = float(min_margin)
+        self._last_id: Optional[int] = None
+        self._streak = 0
+        self._reported: set[int] = set()
+
+    def reset(self) -> None:
+        self._last_id = None
+        self._streak = 0
+
+    def reset_all(self) -> None:
+        self.reset()
+        self._reported.clear()
+
+    @property
+    def streak(self) -> int:
+        return self._streak
+
+    def update(
+        self,
+        text: str,
+        candidates: Any,
+        already_picked: Iterable[int] = (),
+    ) -> Optional[int]:
+        picked = set()
+        for p in already_picked or ():
+            try:
+                picked.add(int(p))
+            except (TypeError, ValueError):
+                continue
+        res = match_tooltip_text(
+            text, candidates, min_score=self.min_score, min_margin=self.min_margin,
+        )
+        if res is None:
+            self.reset()
+            return None
+        aid = int(res[0])
+        if aid in picked or aid in self._reported:
+            self.reset()
+            return None
+        if aid == self._last_id:
+            self._streak += 1
+        else:
+            self._last_id = aid
+            self._streak = 1
+        if self._streak >= self.min_confirm:
+            self._reported.add(aid)
+            return aid
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Crop preprocessing for League augment card titles
 # ---------------------------------------------------------------------------
@@ -317,6 +427,20 @@ class WinOcrEngine:
         if not isinstance(texts, list) or len(texts) != n:
             return [""] * n
         return [str(t or "") for t in texts]
+
+    def recognize_tooltip(self, crop_rgb: np.ndarray) -> str:
+        """Recognise one tooltip crop (RGB array around the cursor) -> raw text.
+
+        Returns "" when the engine is unavailable or the crop cannot be read.
+        Never raises.
+        """
+        if self._engine is None or crop_rgb is None:
+            return ""
+        try:
+            texts = self.recognize_name_crops([crop_rgb])
+        except Exception:
+            return ""
+        return str(texts[0] or "") if texts else ""
 
     async def _recognize_all(self, images: list[Optional[Image.Image]]) -> list[str]:
         out: list[str] = []

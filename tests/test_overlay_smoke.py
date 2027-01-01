@@ -113,6 +113,15 @@ class OverlaySmokeTests(unittest.TestCase):
         w.owned_item_ids = set()
         w.last_detection = None
         w.card_overlay.clear()
+        try:
+            w.toast.finish_now()
+        except Exception:
+            pass
+        w.show_page(0)
+        w.manual_open = True
+        w._panel_user_opened = True
+        if not w.isVisible():
+            w.show()
         self._pump()
 
     def _pump(self):
@@ -165,8 +174,11 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.state["picks"], [target])
         self.assertEqual(w.state["slots"], [])
         self.assertFalse(w.card_overlay.isVisible())
-        # item bar pick count follows the pick
-        self.assertEqual(w.item_bar.pick_count, 1)
+        # the picked augment shows up in the view model, directions and item bar
+        self.assertEqual([p["id"] for p in w.view["picks"]], [target])
+        self.assertIsNotNone(w.directions)
+        self.assertGreaterEqual(len(w.item_bar.items_state()), 1)
+        self.assertEqual(w.item_bar.items_state()[0]["id"], w.directions["slots"][0]["id"])
 
     # ------------------------------------------------------------------ 02
     def test_02_reroll_flow_ui(self):
@@ -507,37 +519,22 @@ class OverlaySmokeTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ 10
     def test_10_item_bar_situational_hint_and_exclusive_exclusion(self):
-        # direct widget: hint hidden → compact 72px bar, hint shown → extra row, hidden again
-        bar = overlay.ItemBarWindow(None)
-        items = [{"id": 6631, "name": "발걸음 분쇄기"}, {"id": 3046, "name": "유령 무희"}]
-        bar.set_build(items, 2, "징크스", 1, owned_ids={6631}, lcu_status="ok")
-        self.assertEqual(bar.hint_state()["visible"], False)
-        self.assertEqual(bar.height(), bar.PAD + bar.HEAD + 4 + bar.SLOT + bar.PAD)
-        base_h = bar.height()
-        hint = "적 위협: AP 우세 · 치유↑  →  맬모셔스의 아귀 · 필멸자의 운명"
-        bar.set_hint(hint)
-        self.assertTrue(bar.hint_state()["visible"])
-        self.assertEqual(bar.hint_state()["text"], hint)
-        self.assertEqual(bar.height(), base_h + bar.HINT_H)
-        pm = QPixmap(bar._calc_size())
-        pm.fill(Qt.transparent)
-        bar.render(pm)
-        arr = _rgba_array(pm.toImage())
-        hint_row = arr[base_h - bar.PAD + 2: base_h + bar.HINT_H - 2, bar.PAD + 2: bar.width() - bar.PAD - 2, 3]
-        self.assertGreater(int((hint_row > 0).sum()), 100, "hint row not painted")
-        bar.set_hint("")
-        self.assertFalse(bar.hint_state()["visible"])
-        self.assertEqual(bar.height(), base_h)
-        bar.close()
-
-        # end-to-end: live enemy payload → hint appears in the mini bar via ControlWindow
         w = self.win
         w.reset_all()
         w.choose_champion("Jinx")
         w.choose_rarity(2)
         self._pump()
-        self.assertEqual(w.item_bar.hint_state()["visible"], False)  # no enemies yet
         store = w.store
+        # no enemy data yet: still several selectable direction buttons, every
+        # label <= 6 chars without spaces (#4)
+        self.assertEqual(w.directions["selected"], "default")
+        self.assertEqual(w.directions["auto"], "default")
+        labels = [o["label"] for o in w.directions["options"]]
+        self.assertGreaterEqual(len(labels), 4)
+        self.assertLessEqual(len(labels), 5)
+        for lab in labels:
+            self.assertLessEqual(len(lab), 6)
+            self.assertNotIn(" ", lab)
 
         def enemy(champ, level, item_ids, k, d, a):
             c = store.champion(champ)
@@ -569,57 +566,146 @@ class OverlaySmokeTests(unittest.TestCase):
         picked_ids = [it["id"] for it in sit["items"]]
         self.assertNotIn(3036, picked_ids)                 # already owned
         self.assertNotIn(3033, picked_ids)                 # same Fatality group as owned 3036
-        self.assertNotIn(3068, [])                         # (smoke)
         self.assertFalse(overlay.engine.exclusive_conflict([3036] + picked_ids, ignore_duplicates=True))
         self.assertLessEqual(len(picked_ids), 3)
-        hint = w.item_bar.hint_state()
-        self.assertTrue(hint["visible"])
-        self.assertIn("적 위협:", hint["text"])
-        self.assertIn("→", hint["text"])
-        self.assertEqual(hint["text"], sit["hint_text"])
-        for it in sit["items"][:2]:
-            self.assertIn(it["name"], hint["text"])
-        # live enemy change updates the hint (fed enemy items change)
+
+        # #2/#4/#8: direction options + dynamic build (owned 3036 pinned front,
+        # 3033 excluded from EVERY direction, all labels <= 6 chars)
+        rec = w.directions
+        self.assertEqual(rec["slots"][0]["id"], 3036)
+        self.assertTrue(rec["slots"][0]["owned"])
+        self.assertEqual(len(rec["slots"]), 6)
+        for opt in rec["options"]:
+            self.assertLessEqual(len(opt["label"]), 6)
+            self.assertNotIn(" ", opt["label"])
+            self.assertNotIn(3036, opt["items"])
+            self.assertNotIn(3033, opt["items"])
+            self.assertFalse(overlay.engine.exclusive_conflict(
+                [3036] + list(opt["items"]), ignore_duplicates=True), opt["label"])
+        # enemy-driven auto 1순위 direction is highlighted & selected
+        self.assertNotEqual(rec["auto"], "default")
+        self.assertEqual(rec["selected"], rec["auto"])
+        bar = w.item_bar
+        btn_states = bar.direction_buttons_state()
+        self.assertEqual([b["label"] for b in btn_states], [o["label"] for o in rec["options"]])
+        self.assertTrue(any(b["auto"] for b in btn_states))
+        self.assertTrue(next(b for b in btn_states if b["auto"])["selected"])
+        # #3: the mini bar is ONLY buttons + 6 item slots (no hint row, no header)
+        self.assertEqual(bar.height(), bar.PAD + bar.BTN_H + bar.BTN_GAP + bar.SLOT + bar.PAD)
+        self.assertTrue(bar.items_state()[0]["bought"])
+        self.assertEqual(bar.items_state()[0]["id"], 3036)
+        self.assertEqual(bar.tooltip_for_slot(0), "도미닉 경의 인사\n보유 완료")
+
+        # user presses another direction button → selection persists, ONLY the
+        # remaining slots are recalculated (#4/#8)
+        before = [(s["id"], s["owned"], s["order"]) for s in rec["slots"]]
+        alt = next(o for o in rec["options"] if o["id"] != rec["auto"])
+        w.item_bar.direction_clicked.emit(alt["id"])
+        self._pump()
+        self.assertEqual(w.directions["selected"], alt["id"])
+        after = [(s["id"], s["owned"], s["order"]) for s in w.directions["slots"]]
+        self.assertEqual(after[0], before[0])            # owned item stays pinned
+        self.assertNotEqual(after[1:], before[1:])       # remaining slots recalculated
+        self.assertEqual(len(after), 6)
+
+        # #7 page 2 (인게임 뷰): enemy summary + selected direction + owned/next + tips
+        ing = w.ingame_view
+        self.assertIn("피해 비중", ing.enemy_label.text())
+        self.assertIn("잘 큰 위협", ing.enemy_label.text())
+        self.assertIn(alt["label"], ing.direction_label.text())
+        self.assertIn("보유 완료", ing.owned_label.text())
+        self.assertIn("도미닉 경의 인사", ing.owned_label.text())
+        self.assertIn("다음 추천", ing.next_label.text())
+        self.assertTrue(ing.tip_label.text())
+        self.assertIn("시너지", ing.synergy_label.text())
+
+        # live enemy change updates directions + page 2
         enemies2 = [enemy("Lux", 16, [3089, 6655, 3135, 4646], 12, 1, 4)]
         w.apply_live_update({**live, "game_time": 760.0, "enemies": enemies2})
         self._pump()
         self.assertEqual(len(w.enemies), 1)
-        self.assertNotEqual(w.situational["hint_text"], sit["hint_text"])
-        # leaving the game clears enemies and hides the hint row cleanly
+        self.assertEqual(w.directions["threats"]["count"], 1)
+        self.assertIn("럭스", w.ingame_view.enemy_label.text())
+
+        # leaving the game clears enemies and page 2 returns to the waiting state
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
         self._pump()
         self.assertEqual(w.enemies, [])
-        self.assertFalse(w.item_bar.hint_state()["visible"])
-        self.assertEqual(w.item_bar.hint_text, "")
-        # in-game again without enemy data (wait/test mode): hint stays hidden
-        w.apply_live_update({**live, "enemies": []})
+        self.assertEqual(w.owned_item_ids, set())
+        self.assertIn("대기", w.ingame_view.enemy_label.text())
+
+        # in-game again without enemy data: no enemy data → default stays auto,
+        # the role's default direction buttons are offered
+        w.apply_live_update({**live, "owned_item_ids": [], "enemies": [], "game_time": 30.0})
         self._pump()
-        self.assertFalse(w.item_bar.hint_state()["visible"])
-        self.assertIsNone(w.situational)
+        self.assertEqual(w.directions["auto"], "default")
+        self.assertEqual(w.directions["selected"], "default")
+        self.assertGreaterEqual(len(w.directions["options"]), 4)
+        self.assertTrue(all(len(o["label"]) <= 6 for o in w.directions["options"]))
+
+
 
     # ------------------------------------------------------------------ 05
     def test_05_item_bar_slots_order_dim_bought(self):
         bar = overlay.ItemBarWindow(None)
         items = [
-            {"id": 6631, "name": "발걸음 분쇄기"},
-            {"id": 3046, "name": "유령 무희"},
-            {"id": 3036, "name": "도미닉 경의 인사"},
-            {"id": 3031, "name": "무한의 대검"},
-            {"id": 6676, "name": "수호 천사"},
-            {"id": 3083, "name": "경계의 와드"},
+            {"id": 6631, "name": "발걸음 분쇄기", "owned": True},
+            {"id": 3046, "name": "유령 무희", "owned": True},
+            {"id": 3036, "name": "도미닉 경의 인사", "order": 1},
+            {"id": 3031, "name": "무한의 대검", "order": 2},
+            {"id": 6676, "name": "징수의 총", "order": 3},
+            {"id": 3083, "name": "경계의 와드", "order": 4},
         ]
-        bar.set_build(items, 3, "가렌", 2, owned_ids={6631, 3046, 6676}, lcu_status="ok")
+        directions = [
+            {"id": "default", "label": "기본추천", "auto": True},
+            {"id": "tank", "label": "탱커대응", "auto": False},
+            {"id": "hp", "label": "높은체력대응", "auto": False},
+        ]
+        bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
+                      selected="default", auto="default")
         self.assertEqual(bar.items_state(), [
-            {"id": 6631, "name": "발걸음 분쇄기", "order": 1, "dim": False, "bought": True},
-            {"id": 3046, "name": "유령 무희", "order": 2, "dim": False, "bought": True},
-            {"id": 3036, "name": "도미닉 경의 인사", "order": 3, "dim": False, "bought": False},
-            {"id": 3031, "name": "무한의 대검", "order": None, "dim": True, "bought": False},
-            {"id": 6676, "name": "수호 천사", "order": None, "dim": False, "bought": True},
-            {"id": 3083, "name": "경계의 와드", "order": None, "dim": True, "bought": False},
+            {"id": 6631, "name": "발걸음 분쇄기", "order": None, "dim": False, "bought": True},
+            {"id": 3046, "name": "유령 무희", "order": None, "dim": False, "bought": True},
+            {"id": 3036, "name": "도미닉 경의 인사", "order": 1, "dim": False, "bought": False},
+            {"id": 3031, "name": "무한의 대검", "order": 2, "dim": False, "bought": False},
+            {"id": 6676, "name": "징수의 총", "order": 3, "dim": False, "bought": False},
+            {"id": 3083, "name": "경계의 와드", "order": 4, "dim": False, "bought": False},
         ])
-        self.assertEqual(bar.champion_name, "가렌")
-        self.assertEqual(bar.pick_count, 2)
-        self.assertEqual(bar.lcu_status, "ok")
+        # #3: the bar paints ONLY direction buttons + 6 item slots — the
+        # champion name / augment count / LCU status / hint row are gone.
+        for gone in ("hint_text", "hint_state", "pick_count", "lcu_status", "set_hint", "set_lcu_status"):
+            self.assertFalse(hasattr(bar, gone), gone)
+        self.assertEqual(bar.height(), bar.PAD + bar.BTN_H + bar.BTN_GAP + bar.SLOT + bar.PAD)
+        btns = bar.direction_buttons_state()
+        self.assertEqual([b["label"] for b in btns], ["기본추천", "탱커대응", "높은체력대응"])
+        self.assertTrue(btns[0]["selected"])
+        self.assertTrue(btns[0]["auto"])
+        self.assertFalse(btns[1]["selected"])
+        connected = []
+        bar.direction_clicked.connect(lambda did: connected.append(did))
+        tank_rect = btns[1]["rect"]
+        self.assertEqual(bar.button_at(tank_rect.center()), "tank")
+        self.assertIsNone(bar.slot_at(tank_rect.center()))
+        # clicking a direction button emits its id and does not start a drag
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        ev = QMouseEvent(QEvent.MouseButtonPress, tank_rect.center(), tank_rect.center(),
+                         Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        bar.mousePressEvent(ev)
+        self.assertEqual(connected, ["tank"])
+        self.assertIsNone(bar._drag)
+        # #3 tooltips: exact Korean item name + 보유/추천 status on hover
+        self.assertTrue(bar.hasMouseTracking())
+        self.assertEqual(bar.tooltip_for_slot(0), "발걸음 분쇄기\n보유 완료")
+        self.assertEqual(bar.tooltip_for_slot(2), "도미닉 경의 인사\n추천 1순번")
+        self.assertIn("자동 추천 1순위", bar.tooltip_for_button("default"))
+        slot2 = bar._slot_rect(2)
+        bar._update_hover(slot2.center())
+        self.assertEqual(bar._hover_item, 2)
+        self.assertTrue(bar._last_tooltip.startswith("도미닉 경의 인사"))
+        bar._update_hover(btns[0]["rect"].center())
+        self.assertIsNone(bar._hover_item)
+        self.assertEqual(bar._hover_btn, "default")
         # default placement: bottom-centre of the screen, above the item HUD
         geo = QRect(0, 0, 1920, 1080)
         bar.place(geo, 1.0, None)
@@ -633,21 +719,21 @@ class OverlaySmokeTests(unittest.TestCase):
         # bought items update live without rebuilding the bar
         bar.set_owned({3036})
         self.assertTrue(bar.items_state()[2]["bought"])
-        self.assertFalse(bar.items_state()[0]["bought"])
-        bar.set_lcu_status("pending")
-        self.assertEqual(bar.lcu_status, "pending")
+        self.assertIsNone(bar.items_state()[2]["order"])
         # click-through flag
         bar.set_click_through(True)
         self.assertTrue(bool(bar.windowFlags() & Qt.WindowTransparentForInput))
         bar.set_click_through(False)
         self.assertFalse(bool(bar.windowFlags() & Qt.WindowTransparentForInput))
-        # paints without crash and puts pixels on the bar
+        # paints without crash and puts pixels on the bar (buttons + slots)
         pm = QPixmap(bar._calc_size())
         pm.fill(Qt.transparent)
         bar.render(pm)
         img = pm.toImage()
         self.assertGreater(img.pixelColor(4, 4).alpha(), 0)
         self.assertGreater(img.pixelColor(bar.width() // 2, bar.height() // 2).alpha(), 0)
+        btn_y = int(bar.PAD + bar.BTN_H // 2)
+        self.assertGreater(img.pixelColor(bar.PAD + 4, btn_y).alpha(), 0)
         bar.close()
 
     # ------------------------------------------------------------------ 06
@@ -684,7 +770,10 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIn("가렌", w.live_chip.text())
         self.assertIn("12레벨", w.live_chip.text())
         self.assertEqual(w.owned_item_ids, {3046})
-        self.assertTrue(w.item_bar.items_state()[1]["bought"])   # 3046 is slot #2
+        # owned items are pinned at the FRONT of the 6 slots as bought (#8)
+        slot0 = w.item_bar.items_state()[0]
+        self.assertEqual(slot0["id"], 3046)
+        self.assertTrue(slot0["bought"])
         self.assertTrue(w.item_bar.isVisible())
 
         # live client reports a different champion → auto-switch & reset picks
@@ -695,7 +784,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self._pump()
         self.assertEqual(w.state["champion"], "Lux")
         self.assertEqual(w.state["picks"], [])
-        self.assertEqual(w.item_bar.champion_name, "럭스")
+        self.assertEqual(w.directions["role"], "ap_mage")
+        self.assertEqual(w.item_bar.items_state()[0]["id"], w.directions["slots"][0]["id"])
 
         # idle: LCU champ-select pre-game detection
         w.apply_live_update({"in_game": False, "lcu": True, "champ_select_champion": 86})
@@ -794,20 +884,339 @@ class OverlaySmokeTests(unittest.TestCase):
         w.push_item_set_now()
         self.assertEqual(w.lcu_status, "pending")
         self.assertIn("LCU", w._note or "")
-        self.assertEqual(w.item_bar.lcu_status, "pending")
-        # worker results drive the status dot
+        self.assertIn("대기", w.lcu_label.text())
+        # worker results drive the setup-page status label (the small bar no longer shows it)
         w._on_push_result(True, "LCU 상점 세트 반영됨")
         self.assertEqual(w.lcu_status, "ok")
-        self.assertEqual(w.item_bar.lcu_status, "ok")
+        self.assertIn("반영됨", w.lcu_label.text())
         w._on_push_result(False, "LoL 클라이언트를 찾지 못했습니다")
         self.assertEqual(w.lcu_status, "idle")
         w._on_push_result(False, "상점 세트 쓰기 실패 (HTTP 500)")
         self.assertEqual(w.lcu_status, "fail")
+        self.assertIn("실패", w.lcu_label.text())
         # no champion → no item set
         w.reset_all()
         self.assertEqual(w._current_item_set(), (None, None))
         w.push_item_set_now()
         self.assertIn("챔피언", w._note or "")
+    # ------------------------------------------------------------------ 11
+    def test_11_control_window_half_width_two_pages_and_ingame_view(self):
+        w = self.win
+        w.reset_all()
+        self._pump()
+        # #7: width halved compared to the old 416-460 (424 default) panel
+        self.assertLessEqual(w.width(), 260)
+        self.assertLessEqual(w.maximumWidth(), 260)
+        self.assertLessEqual(w.minimumWidth(), 230)
+        self.assertGreaterEqual(w.minimumWidth(), 180)
+        self.assertLess(w.width(), 424)
+        # two pages: 초기 세팅 (page 0) and 인게임 뷰 (page 1)
+        self.assertEqual(w.page_stack.count(), 2)
+        self.assertEqual(w.btn_tab_setup.text(), "초기 세팅")
+        self.assertEqual(w.btn_tab_ingame.text(), "인게임 뷰")
+        w.show_page(0)
+        self._pump()
+        self.assertEqual(w.current_page, 0)
+        self.assertEqual(w.page_stack.currentIndex(), 0)
+        self.assertTrue(w.btn_tab_setup.isChecked())
+        self.assertFalse(w.btn_tab_ingame.isChecked())
+        # page 1 holds the one-time setup widgets
+        self.assertIsNotNone(w.panel)
+        self.assertIsNotNone(w.setup_quickpick)
+        self.assertIsNotNone(w.monitor_combo)
+        self.assertGreaterEqual(w.monitor_combo.count(), 1)
+        self.assertIsNotNone(w.btn_item_bar)
+        self.assertIsNotNone(w.btn_capture)
+        self.assertIsNotNone(w.btn_click)
+        self.assertIsNotNone(w.btn_sync)
+        self.assertIsNotNone(w.btn_push)
+        self.assertIn("F6", w.hotkey_label.text())
+        self.assertIn("OCR", w.ocr_label.text())
+
+        # switch to page 2 with the tab button
+        w.btn_tab_ingame.click()
+        self._pump()
+        self.assertEqual(w.current_page, 1)
+        self.assertEqual(w.page_stack.currentIndex(), 1)
+        self.assertTrue(w.btn_tab_ingame.isChecked())
+
+        # fill page 2: champion + picked augments + owned items + enemies
+        w.show_page(0)
+        w.choose_champion("Jinx")
+        pool = w.store.pool_for_rarity(2)
+        a1, a2 = int(pool[0]), int(pool[1])
+        w.add_pick(a1, notify=False)
+        w.add_pick(a2, notify=False)
+        self._pump()
+        ing = w.ingame_view
+        self.assertIn(w.store.augment_name(a1), ing.picks_label.text())
+        self.assertIn(w.store.augment_name(a2), ing.picks_label.text())
+        self.assertIn("시너지", ing.synergy_label.text())
+        self.assertIn(w.directions["options"][0]["label"], ing.direction_label.text())
+        self.assertIn("보유 완료", ing.owned_label.text())
+        self.assertIn("다음 추천", ing.next_label.text())
+        self.assertIn("대기", ing.enemy_label.text())
+
+        store = w.store
+        c = store.champion("Lux")
+        lux = {"champion_key": "Lux", "champion_name": "Lux", "raw_champion_name": "", "level": 15,
+               "items": [3089, 6655, 3135], "kills": 10, "deaths": 1, "assists": 5,
+               "creep_score": 0.0, "team": "CHAOS"}
+        w.apply_live_update({
+            "in_game": True, "champion_name": "Jinx", "raw_champion_name": "", "level": 13,
+            "game_time": 500.0, "owned_item_ids": [3031], "enemies": [lux],
+        })
+        self._pump()
+        self.assertIn("피해 비중", ing.enemy_label.text())
+        self.assertIn("럭스", ing.enemy_label.text())
+        self.assertIn("보유 완료", ing.owned_label.text())
+        self.assertIn("무한의 대검", ing.owned_label.text())
+        self.assertTrue(ing.tip_label.text())
+        self.assertIn("AP", ing.enemy_label.text())
+        # page 2 is read-only info: no search box / click-to-choose buttons inside it
+        from PySide6.QtWidgets import QLineEdit, QPushButton
+        self.assertEqual(ing.findChildren(QLineEdit), [])
+        self.assertEqual(ing.findChildren(QPushButton), [])
+        w.show_page(0)
+        self._pump()
+
+    # ------------------------------------------------------------------ 12
+    def test_12_item_bar_direction_buttons_click_and_hover(self):
+        w = self.win
+        w.reset_all()
+        w.choose_champion("Garen")
+        self._pump()
+        bar = w.item_bar
+        self.assertTrue(bar.isVisible())
+        btns = bar.direction_buttons_state()
+        self.assertGreaterEqual(len(btns), 4)
+        self.assertLessEqual(len(btns), 5)
+        for b in btns:
+            self.assertLessEqual(len(b["label"]), 6)
+            self.assertNotIn(" ", b["label"])
+        # click a non-selected direction button with a real mouse event
+        target = next(b for b in btns if not b["selected"])
+        rect = target["rect"]
+        try:
+            from PySide6.QtTest import QTest
+            QTest.mouseClick(bar, Qt.LeftButton, Qt.NoModifier, rect.center().toPoint())
+        except Exception:
+            from PySide6.QtCore import QEvent
+            from PySide6.QtGui import QMouseEvent
+            ev = QMouseEvent(QEvent.MouseButtonPress, rect.center(), rect.center(),
+                             Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+            bar.mousePressEvent(ev)
+        self._pump()
+        self.assertEqual(w.directions["selected"], target["id"])
+        self.assertEqual(w.selected_direction, target["id"])
+        selected_btn = next(b for b in bar.direction_buttons_state() if b["selected"])
+        self.assertEqual(selected_btn["id"], target["id"])
+        # the choice survives unrelated refreshes (e.g. adding an augment)
+        w.add_pick(int(w.store.pool_for_rarity(2)[0]), notify=False)
+        self._pump()
+        self.assertEqual(w.directions["selected"], target["id"])
+        # hover tooltip on an item slot shows the exact Korean item name
+        st = bar.items_state()
+        idx = next(i for i, s in enumerate(st) if s["id"] is not None)
+        bar._update_hover(bar._slot_rect(idx).center())
+        tip = bar._last_tooltip
+        self.assertTrue(tip.startswith(st[idx]["name"]), (tip, st[idx]))
+        bar.leaveEvent(None)
+        self.assertIsNone(bar._hover_item)
+
+    # ------------------------------------------------------------------ 13
+    def test_13_toast_feedback_on_pick_and_tooltip(self):
+        w = self.win
+        w.reset_all()
+        w.choose_champion("Jinx")
+        self._pump()
+        w.toast.finish_now()
+        pool = w.store.pool_for_rarity(2)
+        a1, a2 = int(pool[0]), int(pool[1])
+        # click-inferred pick → toast: ✓ 증강 인식됨: [name] (현재 1개)
+        w._on_auto_picked(a1)
+        self._pump()
+        self.assertEqual(w.state["picks"], [a1])
+        self.assertTrue(w.toast.isVisible())
+        txt = w.toast.toast_text()
+        self.assertIn("증강 인식됨", txt)
+        self.assertIn(w.store.augment_name(a1), txt)
+        self.assertIn("현재 1개", txt)
+        # the toast never blocks clicks
+        self.assertTrue(w.toast.is_click_through())
+        self.assertTrue(bool(w.toast.windowFlags() & Qt.WindowTransparentForInput))
+        self.assertTrue(w.toast._hide_timer.isActive())
+        # duplicate click is ignored silently (no second toast / no count change)
+        w._on_auto_picked(a1)
+        self.assertEqual(w.state["picks"], [a1])
+        self.assertIn("현재 1개", w.toast.toast_text())
+        # #5 Tab tooltip recognition path gives the same toast feedback
+        w._on_tooltip_picked(a2)
+        self._pump()
+        self.assertEqual(w.state["picks"], [a1, a2])
+        self.assertIn("증강 인식됨", w.toast.toast_text())
+        self.assertIn(w.store.augment_name(a2), w.toast.toast_text())
+        self.assertIn("현재 2개", w.toast.toast_text())
+        # duplicate tooltip detection is ignored
+        before = w.toast.toast_text()
+        w._on_tooltip_picked(a2)
+        self.assertEqual(w.state["picks"], [a1, a2])
+        self.assertEqual(w.toast.toast_text(), before)
+        # page 1 chips + page 2 picks list reflect the additions immediately
+        self.assertEqual(len(w.setup_quickpick.chip_buttons), 2)
+        self.assertIn(w.store.augment_name(a1), w.ingame_view.picks_label.text())
+        self.assertIn(w.store.augment_name(a2), w.ingame_view.picks_label.text())
+        # toast finishes cleanly
+        w.toast.finish_now()
+        self.assertFalse(w.toast.isVisible())
+
+    # ------------------------------------------------------------------ 14
+    def test_14_quickpick_unified_search_chips_and_clear(self):
+        w = self.win
+        w.reset_all()
+        w.choose_champion("Garen")
+        self._pump()
+        # the old rarity-combo / click-through-hundreds UI is gone
+        self.assertFalse(hasattr(w.panel, "have_rarity"))
+        self.assertFalse(hasattr(w.panel, "have_list"))
+        qp = w.setup_quickpick
+        self.assertEqual(qp.chip_buttons, [])
+        self.assertTrue(qp.no_picks_label.isVisible())
+        self.assertFalse(qp.btn_clear_all.isEnabled())
+        # typing filters instantly, across rarities, capped at 10 rows
+        qp.search.setText("무한")
+        self._pump()
+        rows = qp.results
+        self.assertTrue(1 <= len(rows) <= qp.MAX_RESULTS)
+        self.assertEqual(len(qp.result_buttons), len(rows))
+        self.assertGreaterEqual(len({int(r.get("rarity", 0)) for r in rows}), 2)
+        # every result row carries its rarity badge text + painter property
+        for btn, row in zip(qp.result_buttons, rows):
+            label = overlay.engine.rarity_label(int(row["rarity"]))
+            self.assertIn(label, btn.text())
+            self.assertIn(row["name"], btn.text())
+            self.assertEqual(btn.property("rarity"), str(int(row["rarity"])))
+        # Enter adds the top result, clears the search box and refreshes chips
+        top_id = int(rows[0]["id"])
+        qp.search.returnPressed.emit()
+        self._pump()
+        self.assertEqual(w.state["picks"], [top_id])
+        self.assertEqual(qp.search.text(), "")
+        self.assertEqual(len(qp.chip_buttons), 1)
+        self.assertIn(w.store.augment_name(top_id), qp.chip_buttons[0].text())
+        self.assertIn("증강 추가됨", w.toast.toast_text())
+        self.assertIn("현재 1개", w.toast.toast_text())
+        self.assertTrue(qp.btn_clear_all.isEnabled())
+        # already picked augments never show up in results again
+        qp.search.setText(w.store.augment_name(top_id))
+        self._pump()
+        self.assertNotIn(top_id, [int(r["id"]) for r in qp.results])
+        # one click on a result row adds it too
+        qp.search.setText("의")
+        self._pump()
+        second = int(qp.results[0]["id"])
+        qp.result_buttons[0].click()
+        self._pump()
+        self.assertEqual(w.state["picks"], [top_id, second])
+        self.assertEqual(qp.search.text(), "")
+        self.assertEqual(len(qp.chip_buttons), 2)
+        # clicking a chip removes ONLY that augment
+        qp.chip_buttons[0].click()
+        self._pump()
+        self.assertEqual(w.state["picks"], [second])
+        self.assertEqual(len(qp.chip_buttons), 1)
+        # 전체 초기화 clears everything at once
+        qp.btn_clear_all.click()
+        self._pump()
+        self.assertEqual(w.state["picks"], [])
+        self.assertEqual(qp.chip_buttons, [])
+        self.assertTrue(qp.no_picks_label.isVisible())
+        # the same widget is used by the "이미 고른 증강" wizard page
+        w.set_having(True)
+        self._pump()
+        self.assertEqual(w.view["step"], "have")
+        self.assertEqual(w.panel.stack.currentIndex(), w.panel.page_index["have"])
+        self.assertIs(w.panel.quick_have.owner, w)
+        w.panel.quick_have.search.setText("무한")
+        self._pump()
+        self.assertTrue(w.panel.quick_have.result_buttons)
+        w.panel.quick_have._add_first()
+        self._pump()
+        self.assertEqual(len(w.state["picks"]), 1)
+        w.clear_picks()
+        w.toast.finish_now()
+
+    # ------------------------------------------------------------------ 15
+    def test_15_capture_worker_tab_tooltip_poll(self):
+        import numpy as np
+        from unittest import mock
+        w = self.win
+        store = w.store
+        aug = next(a for a in store.listed_augments if len(a["name"]) >= 2)
+        aid, name = int(aug["id"]), str(aug["name"])
+        names = [(int(a["id"]), str(a["name"])) for a in store.listed_augments]
+
+        class FakeOcr:
+            available = True
+
+            def is_available(self):
+                return True
+
+            def recognize_tooltip(self, crop):
+                return f"{name}\n어떤 설명 문장입니다."
+
+        worker = overlay.CaptureWorker(store)
+        got = []
+        worker.tooltip_detected.connect(lambda a: got.append(int(a)))
+        img = np.zeros((400, 400, 3), dtype=np.uint8)
+        reg = {"left": 0, "top": 0, "width": 400, "height": 400}
+        with mock.patch.object(overlay, "_win_tab_and_cursor", lambda: (200, 200)):
+            # frame 1: streak 1 → nothing yet
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+            self.assertEqual(got, [])
+            # frame 2: same augment consecutively → emitted exactly once
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+            self.assertEqual(got, [aid])
+            # frame 3: no spam
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+            self.assertEqual(got, [aid])
+            # already picked → ignored entirely
+            worker.set_picked([aid])
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+            self.assertEqual(got, [aid])
+            worker.set_picked([])
+        # Tab released → watcher resets; needs two fresh frames again
+        with mock.patch.object(overlay, "_win_tab_and_cursor", lambda: None):
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+        with mock.patch.object(overlay, "_win_tab_and_cursor", lambda: (200, 200)):
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+            self.assertEqual(got, [aid])   # only streak 1 again
+
+        # OCR unavailable → no crash, no signal, watcher reset
+        class NoOcr:
+            def is_available(self):
+                return False
+
+        worker._tab_watcher.reset_all()
+        with mock.patch.object(overlay, "_win_tab_and_cursor", lambda: (200, 200)):
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, NoOcr(), names)
+        self.assertEqual(got, [aid])
+
+        # cursor outside the captured frame → no crash
+        worker._tab_watcher.reset_all()
+        with mock.patch.object(overlay, "_win_tab_and_cursor", lambda: (5000, 5000)):
+            worker._last_tooltip_poll = 0.0
+            worker._poll_tab_tooltip(img, reg, FakeOcr(), names)
+        self.assertEqual(got, [aid])
 
 
 if __name__ == "__main__":

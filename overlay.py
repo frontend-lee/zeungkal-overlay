@@ -51,8 +51,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
+    QToolTip, QVBoxLayout, QWidget,
 )
 
 import engine
@@ -253,8 +253,8 @@ QLabel#badgeReroll { background: #38d3e8; color: #04212a; border-radius: 10px; p
 QLabel#badgeKeep { background: #34d399; color: #04241a; border-radius: 10px; padding: 2px 10px; font-weight: 800; font-size: 11px; }
 QLabel#numBadge { background: #f2d13a; color: #0b0f1e; border-radius: 7px; font-size: 9px; font-weight: 800; }
 QLabel#numBadgeOff { background: transparent; color: transparent; font-size: 9px; }
-QLabel#stepChip { border-radius: 10px; padding: 3px 9px; background: rgba(255,255,255,0.06); color: #c7cee0; font-weight: 700; font-size: 11px; }
-QLabel#stepChipActive { border-radius: 10px; padding: 3px 9px; background: #f2d13a; color: #0b0f1e; font-weight: 800; font-size: 11px; }
+QLabel#stepChip { border-radius: 10px; padding: 2px 4px; background: rgba(255,255,255,0.06); color: #c7cee0; font-weight: 700; font-size: 10px; }
+QLabel#stepChipActive { border-radius: 10px; padding: 2px 4px; background: #f2d13a; color: #0b0f1e; font-weight: 800; font-size: 10px; }
 QLabel#slotChip { background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.18); border-radius: 9px; padding: 3px 8px; font-weight: 700; font-size: 11px; }
 QLabel#placeholder { color: #7e87a0; font-size: 15px; font-weight: 700; }
 QLabel#footer { color: #8a93ab; font-size: 10px; }
@@ -300,6 +300,20 @@ QListWidget::item:selected { background: rgba(242,209,58,0.25); }
 QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
 QScrollBar::handle:vertical { background: rgba(255,255,255,0.22); border-radius: 4px; min-height: 24px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QPushButton#tabBtn { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.14); border-radius: 9px; padding: 5px 6px; font-size: 11px; font-weight: 800; color: #aab2c7; }
+QPushButton#tabBtn:checked { background: #f2d13a; border: none; color: #0b0f1e; }
+QPushButton#augResult { text-align: left; padding: 4px 8px; font-size: 11px; font-weight: 700; }
+QPushButton#augResult[rarity="1"] { border-left: 3px solid #94a3b8; color: #d7dee9; }
+QPushButton#augResult[rarity="2"] { border-left: 3px solid #d6aa48; color: #f3d08a; }
+QPushButton#augResult[rarity="3"] { border-left: 3px solid #a778dc; color: #dcc3ff; }
+QPushButton#pickChip { background: rgba(242,209,58,0.14); border: 1px solid #f2d13a; color: #f2d13a; border-radius: 9px; padding: 2px 6px; font-size: 10px; font-weight: 700; }
+QPushButton#pickChip:hover { background: rgba(244,63,94,0.25); border-color: #fb7185; color: #ffd7dd; }
+QLabel#sectionTitle { color: #8f98b0; font-size: 10px; font-weight: 800; letter-spacing: .5px; }
+QLabel#ingameText { color: #dfe5f3; font-size: 11px; }
+QLabel#ingameDim { color: #9aa4bd; font-size: 10px; }
+QLabel#ingameTip { color: #fcd34d; font-size: 11px; font-weight: 700; }
+QFrame#ingameCard { background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.10); border-radius: 10px; }
+QFrame#quickPick { background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.10); border-radius: 10px; }
 """
 
 
@@ -526,6 +540,25 @@ def _win_cursor_and_lbutton() -> Optional[tuple[int, int, bool]]:
         return None
 
 
+def _win_tab_and_cursor() -> Optional[tuple[int, int]]:
+    """Return the cursor (x, y) in virtual-screen physical pixels ONLY while
+    the Tab key is held (VK_TAB = 0x09). None on non-Windows or when not held."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        if not (user32.GetAsyncKeyState(0x09) & 0x8000):
+            return None
+        pt = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        return int(pt.x), int(pt.y)
+    except Exception:
+        return None
+
+
 def _hit_card_index(x: int, y: int, rects: list[dict[str, float]]) -> Optional[int]:
     """Return the index of the augment card clicked at (x, y), ignoring the
     small reroll button strip near the very bottom of each card."""
@@ -543,11 +576,16 @@ def _hit_card_index(x: int, y: int, rects: list[dict[str, float]]) -> Optional[i
 class CaptureWorker(QThread):
     """Screenshots the monitor ONLY while League of Legends is actually in game,
     recognises augment cards with exact on-screen geometry, and tracks left
-    clicks on the cards to auto-record which augment the player just picked."""
+    clicks on the cards to auto-record which augment the player just picked.
+
+    Also polls the scoreboard augment tooltip while Tab is held (#5): the crop
+    around the mouse cursor is OCR'd and matched against the augment names so a
+    game that started mid-augment can still learn the picked augments."""
 
     detected = Signal(object)       # vision.Detection (with global screen geometry)
     cleared = Signal()              # card row disappeared for several frames
     picked = Signal(int)            # augment id inferred from clicking a card before close
+    tooltip_detected = Signal(int)  # augment id recognised from the Tab-hold tooltip (#5)
     status = Signal(str)
     monitor_info = Signal(dict)     # mss monitor rect (physical px)
 
@@ -567,12 +605,57 @@ class CaptureWorker(QThread):
         self._prev_lbutton = False
         self._ocr_label = "Windows OCR + 아이콘 보조"
         self._ocr_reason = ""
+        self._summoner_name = ""
+        self._picked_ids: set[int] = set()
+        self._tab_watcher = win_ocr.TooltipAugmentWatcher(min_confirm=2)
+        self._last_tooltip_poll = 0.0
 
     def stop(self) -> None:
         self._stop.set()
 
     def set_game_active(self, active: bool) -> None:
         self._game_active = bool(active)
+
+    def set_summoner_name(self, name: str) -> None:
+        self._summoner_name = str(name or "")
+
+    def set_picked(self, picks: Any) -> None:
+        self._picked_ids = {_int_or(p, -1) for p in (picks or ()) if _int_or(p, -1) >= 0}
+
+    def _poll_tab_tooltip(self, img, reg: dict[str, Any], ocr: Any, names: list[tuple[int, str]]) -> None:
+        """#5: while Tab is held, OCR the cursor crop and match the augment tooltip."""
+        if ocr is None or not names:
+            self._tab_watcher.reset()
+            return
+        try:
+            if not ocr.is_available():
+                self._tab_watcher.reset()
+                return
+        except Exception:
+            self._tab_watcher.reset()
+            return
+        cur = _win_tab_and_cursor()
+        if cur is None:
+            self._tab_watcher.reset()
+            return
+        now = time.monotonic()
+        if now - self._last_tooltip_poll < 0.35:
+            return
+        self._last_tooltip_poll = now
+        cx = int(cur[0]) - int(reg.get("left", 0))
+        cy = int(cur[1]) - int(reg.get("top", 0))
+        h, w = img.shape[:2]
+        if not (0 <= cx < w and 0 <= cy < h):
+            self._tab_watcher.reset()
+            return
+        crop = vision.crop_around_point(img, cx, cy)
+        try:
+            text = ocr.recognize_tooltip(crop)
+        except Exception:
+            return
+        aid = self._tab_watcher.update(text, names, already_picked=self._picked_ids)
+        if aid is not None:
+            self.tooltip_detected.emit(int(aid))
 
     def _is_in_game(self) -> bool:
         if not self.require_game:
@@ -665,6 +748,10 @@ class CaptureWorker(QThread):
                 self.status.emit(f"캡처 오류: {e}")
                 self._sleep(1.5, poll_click=False)
                 continue
+            try:
+                self._poll_tab_tooltip(img, reg, ocr, all_names)
+            except Exception:
+                pass
             if det is None:
                 streak = 0
                 last_key = None
@@ -979,10 +1066,11 @@ class BuildStrip(QWidget):
 
 
 class MainBuildStrip(QFrame):
-    def __init__(self, icons: Optional[ItemIconStore], parent=None):
+    def __init__(self, icons: Optional[ItemIconStore], columns: int = 3, parent=None):
         super().__init__(parent)
         self.setObjectName("mainBuild")
         self.icons = icons
+        self.columns = max(1, int(columns))
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(10, 7, 10, 7)
         self.lay.setSpacing(3)
@@ -995,6 +1083,7 @@ class MainBuildStrip(QFrame):
         self.note = QLabel("번호는 올리는 순서, 흐린 아이템은 그다음에 살 후보예요")
         self.note.setObjectName("dim")
         self.note.setStyleSheet("color: #7e87a0; font-size: 10px;")
+        self.note.setWordWrap(True)
         self.lay.addWidget(self.note)
 
     def set_content(self, main_build: Optional[dict[str, Any]]) -> None:
@@ -1005,7 +1094,7 @@ class MainBuildStrip(QFrame):
         self.setVisible(True)
         self.title.setText(main_build.get("title", ""))
         for b in main_build.get("builds", []):
-            self.body.addWidget(BuildStrip(b, self.icons, columns=3))
+            self.body.addWidget(BuildStrip(b, self.icons, columns=self.columns))
         wl = main_build.get("weapon_hint")
         if wl:
             lbl = QLabel(wl)
@@ -1587,31 +1676,42 @@ LCU_STATUS_COLOR = {
 
 
 class ItemBarWindow(QWidget):
-    """Layer B: compact 6-slot recommended build bar anchored above the item HUD.
+    """Layer B: ultra-compact in-game item bar — direction buttons + 6 item slots.
 
-    Shows build-order numbers 1..steps, dims follow-up items, checks off items
-    the player already owns (Live Client Data) and shows a small LCU shop-item-set
-    status dot. Draggable when unlocked (F9 toggles click-through)."""
+    Only two things are drawn (#3): a row of short build-direction buttons
+    (`기본추천`, `탱커대응`, …) and the 6-slot item tree.  The champion name,
+    augment count, LCU shop status and hint lines were removed.  Hovering an
+    item slot shows its exact Korean name (and 보유 여부/추천 순번) as a tooltip.
+    Clicking a direction button emits `direction_clicked(id)`; dragging the
+    bar moves it (F9 toggles click-through).
+    """
 
     SLOT = 34
     GAP = 4
     PAD = 8
-    HEAD = 18
-    HINT_H = 20
+    BTN_H = 24
+    BTN_GAP = 5
+    BTN_MIN_W = 40
+    BTN_PAD_X = 9
+
+    direction_clicked = Signal(str)
 
     def __init__(self, icons: Optional[ItemIconStore] = None, parent=None):
         super().__init__(parent)
         self.icons = icons
         self.items: list[dict[str, Any]] = []
         self.steps = 0
-        self.champion_name = ""
-        self.pick_count = 0
         self.owned: set[int] = set()
-        self.lcu_status = "unknown"
-        self.hint_text = ""
+        self.directions: list[dict[str, Any]] = []
+        self.selected_direction: str = ""
+        self.auto_direction: str = ""
         self.click_through = False
         self._drag: Optional[QPoint] = None
         self._screen_geo: Optional[QRect] = None
+        self._btn_rects: list[tuple[str, QRectF]] = []
+        self._hover_item: Optional[int] = None
+        self._hover_btn: Optional[str] = None
+        self._last_tooltip = ""
         self.on_moved = None  # callback(x, y) when dragged
         self.setWindowTitle("ARAM Mayhem Item Bar")
         self.setWindowFlags(
@@ -1621,6 +1721,7 @@ class ItemBarWindow(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.NoFocus)
+        self.setMouseTracking(True)
         sz = self._calc_size()
         self.resize(sz)
         if icons is not None:
@@ -1629,72 +1730,130 @@ class ItemBarWindow(QWidget):
     def _on_icon_updated(self, _iid: int) -> None:
         self.update()
 
+    # -- geometry -----------------------------------------------------------
+    def _button_font(self) -> QFont:
+        return _ui_font(10, True)
+
+    def _button_widths(self) -> list[int]:
+        fm = QFontMetrics(self._button_font())
+        out = []
+        for d in self.directions:
+            tw = fm.horizontalAdvance(str(d.get("label", "")))
+            out.append(max(self.BTN_MIN_W, tw + self.BTN_PAD_X * 2))
+        return out
+
+    def _slots_width(self) -> int:
+        return self.PAD * 2 + 6 * self.SLOT + 5 * self.GAP
+
+    def _buttons_width(self) -> int:
+        if not self.directions:
+            return 0
+        ws = self._button_widths()
+        return self.PAD * 2 + sum(ws) + self.BTN_GAP * (len(ws) - 1)
+
     def _calc_size(self) -> QSize:
-        w = self.PAD * 2 + 6 * self.SLOT + 5 * self.GAP
-        h = self.PAD + self.HEAD + 4 + self.SLOT + self.PAD
-        if self.hint_text:
-            h += self.HINT_H
-        return QSize(w, h)
+        w = max(self._slots_width(), self._buttons_width())
+        h = self.PAD + self.SLOT + self.PAD
+        if self.directions:
+            h += self.BTN_H + self.BTN_GAP
+        return QSize(int(w), int(h))
+
+    def _layout_buttons(self) -> list[tuple[str, str, QRectF]]:
+        """[(id, label, rect)] for the current direction buttons."""
+        out: list[tuple[str, str, QRectF]] = []
+        if not self.directions:
+            return out
+        ws = self._button_widths()
+        x = float(self.PAD)
+        y = float(self.PAD)
+        for d, w in zip(self.directions, ws):
+            out.append((str(d["id"]), str(d.get("label", "")), QRectF(x, y, float(w), float(self.BTN_H))))
+            x += float(w) + float(self.BTN_GAP)
+        return out
+
+    def _slots_top(self) -> float:
+        top = float(self.PAD)
+        if self.directions:
+            top += float(self.BTN_H + self.BTN_GAP)
+        return top
+
+    def _slot_rect(self, index: int) -> QRectF:
+        x0 = float(self.PAD + index * (self.SLOT + self.GAP))
+        return QRectF(x0, self._slots_top(), float(self.SLOT), float(self.SLOT))
+
+    def slot_at(self, pos: QPointF) -> Optional[int]:
+        """Index (0..5) of the item slot under `pos`, or None."""
+        for i in range(6):
+            if self._slot_rect(i).contains(pos):
+                return i
+        return None
+
+    def button_at(self, pos: QPointF) -> Optional[str]:
+        """Direction id of the button under `pos`, or None."""
+        for did, _label, rect in self._layout_buttons():
+            if rect.contains(pos):
+                return did
+        return None
 
     # -- content ------------------------------------------------------------
     def set_build(
         self,
         items: list[dict[str, Any]],
-        steps: int,
-        champion_name: str,
-        pick_count: int,
+        steps: int = 0,
         owned_ids: Optional[set[int] | list[int]] = None,
-        lcu_status: Optional[str] = None,
+        *,
+        directions: Optional[list[dict[str, Any]]] = None,
+        selected: Optional[str] = None,
+        auto: Optional[str] = None,
     ) -> None:
         self.items = list(items or [])[:6]
         self.steps = int(steps or 0)
-        self.champion_name = champion_name or ""
-        self.pick_count = int(pick_count or 0)
         if owned_ids is not None:
             self.owned = {int(x) for x in owned_ids}
-        if lcu_status is not None:
-            self.lcu_status = str(lcu_status)
+        # keep bought flags in sync with owned_ids
+        for it in self.items:
+            if it.get("id") is not None:
+                it["bought"] = int(it["id"]) in self.owned
+                if it.get("owned") is None:
+                    it["owned"] = bool(it["bought"])
+        if directions is not None:
+            self.directions = [
+                {"id": str(d["id"]), "label": str(d["label"]), "auto": bool(d.get("auto"))}
+                for d in directions
+            ]
+        if selected is not None:
+            self.selected_direction = str(selected)
+        if auto is not None:
+            self.auto_direction = str(auto)
         if self.icons is not None:
             for it in self.items:
-                self.icons.request(int(it["id"]))
+                if it.get("id") is not None:
+                    self.icons.request(int(it["id"]))
+        self._resize_keep_anchor()
+
+    def _resize_keep_anchor(self) -> None:
+        old = self.size()
+        new = self._calc_size()
+        if new == old:
+            self.update()
+            return
+        if self.isVisible() and self._screen_geo is not None:
+            # keep the bottom edge anchored (bar sits above the item HUD)
+            nx = max(self._screen_geo.x(), min(self._screen_geo.x() + max(0, self._screen_geo.width() - new.width()), self.x()))
+            ny = max(self._screen_geo.y(), self.y() - (new.height() - old.height()))
+            self.setGeometry(nx, ny, new.width(), new.height())
+        else:
+            self.resize(new)
         self.update()
 
     def set_owned(self, owned_ids: set[int] | list[int]) -> None:
         new = {int(x) for x in owned_ids}
         if new != self.owned:
             self.owned = new
+            for it in self.items:
+                if it.get("id") is not None:
+                    it["bought"] = int(it["id"]) in self.owned
             self.update()
-
-    def set_lcu_status(self, status: str) -> None:
-        if status != self.lcu_status:
-            self.lcu_status = status
-            self.update()
-
-    def set_hint(self, text: Optional[str]) -> None:
-        """One compact situational line shown under the 6 slots.
-
-        Empty/None hides the row completely (idle / test mode with no enemies).
-        When the row appears or disappears the bottom edge stays anchored.
-        """
-        text = str(text or "").strip()
-        if text == self.hint_text:
-            return
-        old_h = self.height()
-        self.hint_text = text
-        new_sz = self._calc_size()
-        if new_sz.height() != old_h:
-            if self.isVisible():
-                nx, ny = self.x(), self.y() - (new_sz.height() - old_h)
-                if self._screen_geo is not None:
-                    nx = max(self._screen_geo.x(), nx)
-                    ny = max(self._screen_geo.y(), ny)
-                self.move(nx, ny)
-            self.resize(new_sz)
-        self.update()
-
-    def hint_state(self) -> dict[str, Any]:
-        """Hint row state used by painting and asserted in tests."""
-        return {"text": self.hint_text, "visible": bool(self.hint_text), "height": self.height()}
 
     def items_state(self) -> list[dict[str, Any]]:
         """Per-slot state used by painting and asserted in tests."""
@@ -1703,16 +1862,56 @@ class ItemBarWindow(QWidget):
             if i < len(self.items):
                 it = self.items[i]
                 iid = int(it["id"])
+                owned = bool(it.get("owned")) or iid in self.owned
                 out.append({
                     "id": iid,
                     "name": it.get("name", ""),
-                    "order": (i + 1) if (self.steps > 0 and i < self.steps) else None,
-                    "dim": bool(self.steps > 0 and i >= self.steps and iid not in self.owned),
-                    "bought": iid in self.owned,
+                    "order": None if owned else it.get("order"),
+                    "dim": False if owned else bool(it.get("dim", False)),
+                    "bought": bool(owned or iid in self.owned),
                 })
             else:
                 out.append({"id": None, "name": "", "order": None, "dim": False, "bought": False})
         return out
+
+    def direction_buttons_state(self) -> list[dict[str, Any]]:
+        """Direction buttons as painted (id, label, selected, auto, rect)."""
+        out = []
+        for did, label, rect in self._layout_buttons():
+            out.append({
+                "id": did,
+                "label": label,
+                "selected": did == self.selected_direction,
+                "auto": did == self.auto_direction,
+                "rect": rect,
+            })
+        return out
+
+    def tooltip_for_slot(self, index: int) -> str:
+        """Exact Korean item name + status line shown when hovering slot `index`."""
+        st = self.items_state()
+        if not (0 <= int(index) < len(st)):
+            return ""
+        row = st[int(index)]
+        if row["id"] is None:
+            return ""
+        name = row["name"] or str(row["id"])
+        if row["bought"]:
+            return f"{name}\n보유 완료"
+        if row.get("order"):
+            return f"{name}\n추천 {row['order']}순번"
+        return name
+
+    def tooltip_for_button(self, direction_id: str) -> str:
+        d = next((x for x in self.directions if str(x.get("id")) == str(direction_id)), None)
+        if d is None:
+            return ""
+        label = str(d.get("label", ""))
+        title = situational.DIRECTION_TITLES.get(str(d.get("id")), label)
+        text = f"{label} — {title}"
+        if d.get("auto"):
+            text += " (자동 추천 1순위)"
+        return text
 
     # -- placement / dragging ----------------------------------------------
     def place(self, screen_geo: QRect, dpr: float = 1.0, saved_pos: Optional[list[int]] = None) -> None:
@@ -1748,15 +1947,61 @@ class ItemBarWindow(QWidget):
         if was_visible:
             self.show()
 
+    # -- mouse / tooltip ----------------------------------------------------
+    def _update_hover(self, pos: QPointF) -> None:
+        btn = self.button_at(pos)
+        idx = None if btn is not None else self.slot_at(pos)
+        if btn == self._hover_btn and idx == self._hover_item:
+            return
+        self._hover_btn = btn
+        self._hover_item = idx
+        tip = ""
+        if btn is not None:
+            tip = self.tooltip_for_button(btn)
+        elif idx is not None:
+            tip = self.tooltip_for_slot(idx)
+        if tip:
+            self._last_tooltip = tip
+            try:
+                gpos = self.mapToGlobal(pos.toPoint())
+                QToolTip.showText(gpos, tip, self)
+            except Exception:
+                pass
+        else:
+            try:
+                QToolTip.hideText()
+            except Exception:
+                pass
+        self.update()
+
+    def leaveEvent(self, e):  # noqa: N802
+        self._hover_item = None
+        self._hover_btn = None
+        try:
+            QToolTip.hideText()
+        except Exception:
+            pass
+        self.update()
+        super().leaveEvent(e)
+
     def mousePressEvent(self, e):  # noqa: N802
-        if e.button() == Qt.LeftButton and not self.click_through:
-            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        if e.button() != Qt.LeftButton or self.click_through:
+            return
+        pos = e.position()
+        did = self.button_at(pos)
+        if did is not None:
+            self.direction_clicked.emit(str(did))
             e.accept()
+            return
+        self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        e.accept()
 
     def mouseMoveEvent(self, e):  # noqa: N802
         if self._drag is not None and (e.buttons() & Qt.LeftButton):
             self.move(e.globalPosition().toPoint() - self._drag)
             e.accept()
+            return
+        self._update_hover(e.position())
 
     def mouseReleaseEvent(self, e):  # noqa: N802
         if self._drag is not None:
@@ -1787,41 +2032,40 @@ class ItemBarWindow(QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
 
-        # --- header row ---
-        name_font = _ui_font(11, True)
-        small_font = _ui_font(10, False)
-        fm_name = QFontMetrics(name_font)
-        fm_small = QFontMetrics(small_font)
-        champ = self.champion_name or "챔피언 대기"
-        p.setFont(name_font)
-        p.setPen(QColor("#f2d13a"))
-        p.drawText(QRectF(self.PAD, 5.0, 110.0, 16.0), Qt.AlignLeft | Qt.AlignVCenter, champ)
-        x = self.PAD + fm_name.horizontalAdvance(champ) + 6.0
-        pick_text = f"증강 {self.pick_count}"
-        p.setFont(small_font)
-        p.setPen(QColor("#9aa4bd"))
-        p.drawText(QRectF(x, 5.0, 70.0, 16.0), Qt.AlignLeft | Qt.AlignVCenter, pick_text)
-
-        status = self.lcu_status if self.lcu_status in LCU_STATUS_LABEL else "unknown"
-        st_text = LCU_STATUS_LABEL[status]
-        tw = float(fm_small.horizontalAdvance(st_text))
-        dot_r = 3.0
-        dot_x = W - self.PAD - tw - 9.0
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(LCU_STATUS_COLOR[status]))
-        p.drawEllipse(QPointF(dot_x, 13.0), dot_r, dot_r)
-        p.setPen(QColor("#aab2c7"))
-        p.setFont(small_font)
-        p.drawText(QRectF(dot_x + 6.0, 5.0, tw + 2.0, 16.0), Qt.AlignLeft | Qt.AlignVCenter, st_text)
+        # --- direction buttons row ---
+        btn_font = self._button_font()
+        for did, label, brect in self._layout_buttons():
+            selected = did == self.selected_direction
+            is_auto = did == self.auto_direction
+            bpath = QPainterPath()
+            inner = brect.adjusted(0.5, 0.5, -0.5, -0.5)
+            bpath.addRoundedRect(inner, 7.0, 7.0)
+            if selected:
+                p.fillPath(bpath, QColor("#f2d13a"))
+                txt_color = QColor("#0b0f1e")
+            else:
+                p.fillPath(bpath, QColor(255, 255, 255, 18))
+                txt_color = QColor("#d9e0f0") if did != self._hover_btn else QColor("#ffffff")
+            bpen = QPen(QColor(242, 209, 58, 220) if is_auto else QColor(255, 255, 255, 42))
+            bpen.setWidthF(1.4 if is_auto else 1.0)
+            p.setPen(bpen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(bpath)
+            p.setFont(btn_font)
+            p.setPen(txt_color)
+            p.drawText(inner, Qt.AlignCenter, label)
+            if is_auto and not selected:
+                # small gold dot = auto recommended 1순위
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("#f2d13a"))
+                p.drawEllipse(QPointF(inner.right() - 3.0, inner.top() + 3.0), 2.4, 2.4)
 
         # --- 6 item slots ---
         states = self.items_state()
         slot_font = _ui_font(10, True)
         badge_font = _ui_font(9, True)
-        top = self.PAD + self.HEAD + 4
         for i, st in enumerate(states):
-            x0 = float(self.PAD + i * (self.SLOT + self.GAP))
-            box = QRectF(x0, float(top), float(self.SLOT), float(self.SLOT))
+            box = self._slot_rect(i)
             if st["id"] is None:
                 ep = QPen(QColor(255, 255, 255, 34))
                 ep.setWidthF(1.0)
@@ -1835,7 +2079,6 @@ class ItemBarWindow(QWidget):
             p.save()
             if dim:
                 p.setOpacity(0.42)
-            # background
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255, 22))
             p.drawRoundedRect(box, 7.0, 7.0)
@@ -1853,6 +2096,12 @@ class ItemBarWindow(QWidget):
                 short = (st["name"] or str(st["id"]))[:2]
                 p.drawText(box, Qt.AlignCenter, short)
             p.restore()
+            if self._hover_item == i:
+                hp = QPen(QColor(255, 255, 255, 150))
+                hp.setWidthF(1.2)
+                p.setPen(hp)
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(box, 7.0, 7.0)
             if bought:
                 bp = QPen(QColor(52, 211, 153, 255))
                 bp.setWidthF(1.8)
@@ -1875,25 +2124,461 @@ class ItemBarWindow(QWidget):
                 p.setFont(badge_font)
                 p.setPen(QColor(11, 15, 30))
                 p.drawText(QRectF(c.x() - 6.5, c.y() - 6.5, 13.0, 13.0), Qt.AlignCenter, str(order))
-        # --- situational hint row (hidden when there are no enemy data) ---
-        if self.hint_text:
-            hint_font = _ui_font(8, True)
-            fm_h = QFontMetrics(hint_font)
-            hy = float(self.PAD + self.HEAD + 4 + self.SLOT + 2)
-            hr = QRectF(float(self.PAD), hy, W - 2.0 * float(self.PAD), float(self.HINT_H - 4))
-            hp = QPainterPath()
-            hp.addRoundedRect(hr, 6.0, 6.0)
-            p.fillPath(hp, QColor(242, 209, 58, 26))
-            hpen = QPen(QColor(242, 209, 58, 150))
-            hpen.setWidthF(1.0)
-            p.setPen(hpen)
-            p.setBrush(Qt.NoBrush)
-            p.drawPath(hp)
-            p.setPen(QColor("#f2d13a"))
-            p.setFont(hint_font)
-            shown = fm_h.elidedText(self.hint_text, Qt.ElideRight, int(hr.width() - 8.0))
-            p.drawText(hr.adjusted(4.0, 0.0, -4.0, 0.0), Qt.AlignLeft | Qt.AlignVCenter, shown)
         p.end()
+
+
+# ---------------------------------------------------------------------------
+# Toast (#1) — short click-through recognition feedback at the top of the screen
+# ---------------------------------------------------------------------------
+
+
+class ToastWindow(QWidget):
+    """Short-lived click-through toast ("✓ 증강 인식됨: … (현재 N개)")."""
+
+    KIND_COLORS = {"pick": "#34d399", "info": "#f2d13a", "warn": "#fb7185"}
+    DEFAULT_MS = 2600
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.message = ""
+        self.kind = "pick"
+        self._opacity = 1.0
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._start_fade)
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setInterval(40)
+        self._fade_timer.timeout.connect(self._fade_tick)
+        self.setWindowTitle("ARAM Mayhem Toast")
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
+            Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def toast_text(self) -> str:
+        return self.message
+
+    def is_click_through(self) -> bool:
+        return bool(self.windowFlags() & Qt.WindowTransparentForInput)
+
+    def show_message(
+        self,
+        text: str,
+        kind: str = "pick",
+        duration_ms: int = DEFAULT_MS,
+        anchor_rect: Optional[QRect] = None,
+    ) -> None:
+        self.message = str(text or "")
+        self.kind = str(kind or "pick")
+        self._opacity = 1.0
+        self._fade_timer.stop()
+        fm = QFontMetrics(_ui_font(13, True))
+        w = max(200, min(660, fm.horizontalAdvance(self.message) + 44))
+        h = 38
+        self.resize(int(w), int(h))
+        if anchor_rect is not None:
+            x = anchor_rect.x() + (anchor_rect.width() - int(w)) // 2
+            y = anchor_rect.y() + 64
+            self.move(max(anchor_rect.x(), x), max(anchor_rect.y(), y))
+        self.show()
+        try:
+            self.raise_()
+        except Exception:
+            pass
+        self._hide_timer.start(max(300, int(duration_ms)))
+        self.update()
+
+    def _start_fade(self) -> None:
+        self._fade_timer.start()
+
+    def _fade_tick(self) -> None:
+        self._opacity = max(0.0, self._opacity - 0.14)
+        if self._opacity <= 0.0:
+            self._fade_timer.stop()
+            self.hide()
+        self.update()
+
+    def finish_now(self) -> None:
+        """Immediately hide (used by tests and on game exit)."""
+        self._hide_timer.stop()
+        self._fade_timer.stop()
+        self._opacity = 0.0
+        self.hide()
+
+    def paintEvent(self, e):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.setOpacity(max(0.0, float(self._opacity)))
+        W = float(self.width())
+        H = float(self.height())
+        rect = QRectF(1.0, 1.0, W - 2.0, H - 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 14.0, 14.0)
+        p.fillPath(path, QColor(8, 12, 24, 236))
+        color = QColor(self.KIND_COLORS.get(self.kind, "#f2d13a"))
+        pen = QPen(color)
+        pen.setWidthF(1.5)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        p.setPen(QColor("#f4f7ff"))
+        p.setFont(_ui_font(13, True))
+        p.drawText(rect, Qt.AlignCenter, self.message)
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# Unified augment quick-pick (#6) — selected chips + clear + rarity-agnostic search
+# ---------------------------------------------------------------------------
+
+
+class AugmentQuickPick(QFrame):
+    """Manual augment input UI (#6).
+
+    * Top: chips of the currently picked augments — click a chip to remove
+      ONLY that augment, or press `전체 초기화` to clear all.
+    * One search box searches silver / gold / prismatic augments all at once
+      (no tier tabs, no huge click list).  Results update instantly (max 10),
+      each row a colored rarity badge; Enter or one click adds the augment and
+      clears the search box.
+    """
+
+    MAX_RESULTS = 10
+    CHIP_COLS = 2
+
+    def __init__(self, owner, parent=None, exclude_slots: bool = False):
+        super().__init__(parent)
+        self.setObjectName("quickPick")
+        self.owner = owner
+        self.exclude_slots = bool(exclude_slots)
+        self.chip_buttons: list[QPushButton] = []
+        self.result_buttons: list[QPushButton] = []
+        self.results: list[dict[str, Any]] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(7, 6, 7, 6)
+        lay.setSpacing(4)
+
+        head = QHBoxLayout()
+        head.setSpacing(4)
+        title = QLabel("선택된 증강")
+        title.setObjectName("sectionTitle")
+        head.addWidget(title, 1)
+        self.btn_clear_all = QPushButton("전체 초기화")
+        self.btn_clear_all.setObjectName("ghost")
+        self.btn_clear_all.setToolTip("선택한 증강을 한 번에 모두 지웁니다")
+        self.btn_clear_all.clicked.connect(self._clear_all)
+        head.addWidget(self.btn_clear_all)
+        lay.addLayout(head)
+
+        self.chips_box = QWidget()
+        self.chips_layout = QGridLayout(self.chips_box)
+        self.chips_layout.setContentsMargins(0, 0, 0, 0)
+        self.chips_layout.setHorizontalSpacing(3)
+        self.chips_layout.setVerticalSpacing(3)
+        lay.addWidget(self.chips_box)
+        self.no_picks_label = QLabel("아직 선택한 증강이 없습니다")
+        self.no_picks_label.setObjectName("ingameDim")
+        lay.addWidget(self.no_picks_label)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("증강 검색 (등급 무관 · 초성 가능 · Enter로 추가)")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._refresh_results)
+        self.search.returnPressed.connect(self._add_first)
+        lay.addWidget(self.search)
+
+        self.results_box = QWidget()
+        self.results_layout = QVBoxLayout(self.results_box)
+        self.results_layout.setContentsMargins(0, 0, 0, 0)
+        self.results_layout.setSpacing(3)
+        lay.addWidget(self.results_box)
+
+        self.hint_label = QLabel("증강 이름을 입력하면 실버·골드·프리즘 구분 없이 바로 검색됩니다")
+        self.hint_label.setObjectName("ingameDim")
+        self.hint_label.setWordWrap(True)
+        lay.addWidget(self.hint_label)
+
+    # -- selected chips -----------------------------------------------------
+    def picked_ids(self) -> list[int]:
+        try:
+            return [int(x) for x in (self.owner.state.get("picks") or [])]
+        except Exception:
+            return []
+
+    def _clear_all(self) -> None:
+        self.owner.clear_picks()
+
+    def _remove(self, aug_id: int) -> None:
+        self.owner.remove_pick(int(aug_id))
+
+    def _refresh_chips(self) -> None:
+        _take_all(self.chips_layout)
+        self.chip_buttons = []
+        ids = self.picked_ids()
+        self.no_picks_label.setVisible(not ids)
+        self.btn_clear_all.setEnabled(bool(ids))
+        for i, aid in enumerate(ids):
+            name = self.owner.store.augment_name(aid)
+            btn = QPushButton(f"{name}  ✕")
+            btn.setObjectName("pickChip")
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setToolTip(f"{name} — 누르면 이 증강만 지웁니다")
+            btn.clicked.connect(lambda checked=False, a=int(aid): self._remove(a))
+            self.chips_layout.addWidget(btn, i // self.CHIP_COLS, i % self.CHIP_COLS)
+            self.chip_buttons.append(btn)
+        for c in range(self.CHIP_COLS):
+            self.chips_layout.setColumnStretch(c, 1)
+
+    # -- unified rarity-agnostic search ------------------------------------
+    def _excluded(self) -> set[int]:
+        ex: set[int] = set()
+        try:
+            ex.update(int(x) for x in (self.owner.state.get("picks") or []))
+            if self.exclude_slots:
+                ex.update(int(s["id"]) for s in (self.owner.state.get("slots") or []) if "id" in s)
+        except Exception:
+            pass
+        return ex
+
+    def _refresh_results(self, *_args) -> None:
+        q = self.search.text()
+        self._rebuild_results(q)
+
+    def _rebuild_results(self, q: str) -> None:
+        _take_all(self.results_layout)
+        self.result_buttons = []
+        self.results = []
+        rows = self.owner.store.search_augments_unified(q, exclude=self._excluded(), limit=self.MAX_RESULTS)
+        self.results = list(rows)
+        for a in rows:
+            aid = int(a["id"])
+            rarity = int(a.get("rarity", 0) or 0)
+            label = engine.rarity_label(rarity)
+            btn = QPushButton(f"{a['name']}   ·  {label}")
+            btn.setObjectName("augResult")
+            btn.setProperty("rarity", str(rarity))
+            btn.setProperty("augment_id", aid)
+            btn.setIcon(self.owner.icons.augment_icon(self.owner.store.sprite_cell.get(aid, -1)))
+            btn.setIconSize(QSize(22, 22))
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setToolTip(f"{a['name']} ({label}) — 클릭하면 바로 추가")
+            btn.clicked.connect(lambda checked=False, i=aid: self._add(i))
+            self.results_layout.addWidget(btn)
+            self.result_buttons.append(btn)
+        if not q.strip():
+            self.hint_label.setText("증강 이름을 입력하면 실버·골드·프리즘 구분 없이 바로 검색됩니다")
+            self.hint_label.setVisible(True)
+        elif not rows:
+            self.hint_label.setText("검색 결과가 없습니다")
+            self.hint_label.setVisible(True)
+        else:
+            self.hint_label.setVisible(False)
+
+    def _add(self, aug_id: int) -> None:
+        ok = self.owner.add_pick(int(aug_id), notify=True, source="manual")
+        if ok:
+            self.search.clear()
+        self.refresh_state()
+
+    def _add_first(self) -> None:
+        if self.results:
+            self._add(int(self.results[0]["id"]))
+
+    def refresh_state(self) -> None:
+        """Called from the owner's refresh(): chips + live results stay in sync."""
+        self._refresh_chips()
+        if self.search.text().strip():
+            self._rebuild_results(self.search.text())
+
+
+# ---------------------------------------------------------------------------
+# In-game view page (#7 page 2) — always-on read-only information
+# ---------------------------------------------------------------------------
+
+
+class InGameView(QFrame):
+    """Page 2 `인게임 뷰`: read-only in-game information (no clicks needed)."""
+
+    def __init__(self, icons: Icons, item_icons: Optional[ItemIconStore], parent=None):
+        super().__init__(parent)
+        self.icons = icons
+        self.item_icons = item_icons
+        self.data: dict[str, Any] = {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        # --- current augments + synergy ---
+        c1 = QFrame()
+        c1.setObjectName("ingameCard")
+        l1 = QVBoxLayout(c1)
+        l1.setContentsMargins(8, 6, 8, 6)
+        l1.setSpacing(4)
+        t1 = QLabel("현재 인식된 증강")
+        t1.setObjectName("sectionTitle")
+        l1.addWidget(t1)
+        self.picks_row = QWidget()
+        self.picks_layout = QHBoxLayout(self.picks_row)
+        self.picks_layout.setContentsMargins(0, 0, 0, 0)
+        self.picks_layout.setSpacing(4)
+        l1.addWidget(self.picks_row)
+        self.picks_label = QLabel("아직 인식된 증강이 없어요")
+        self.picks_label.setObjectName("ingameText")
+        self.picks_label.setWordWrap(True)
+        l1.addWidget(self.picks_label)
+        self.synergy_label = QLabel("")
+        self.synergy_label.setObjectName("ingameDim")
+        self.synergy_label.setWordWrap(True)
+        l1.addWidget(self.synergy_label)
+        lay.addWidget(c1)
+
+        # --- build direction + owned / next items ---
+        c2 = QFrame()
+        c2.setObjectName("ingameCard")
+        l2 = QVBoxLayout(c2)
+        l2.setContentsMargins(8, 6, 8, 6)
+        l2.setSpacing(4)
+        t2 = QLabel("빌드 방향")
+        t2.setObjectName("sectionTitle")
+        l2.addWidget(t2)
+        self.direction_label = QLabel("")
+        self.direction_label.setObjectName("ingameText")
+        self.direction_label.setWordWrap(True)
+        l2.addWidget(self.direction_label)
+        self.build_icons_row = QWidget()
+        self.build_icons_layout = QHBoxLayout(self.build_icons_row)
+        self.build_icons_layout.setContentsMargins(0, 0, 0, 0)
+        self.build_icons_layout.setSpacing(4)
+        l2.addWidget(self.build_icons_row)
+        self.owned_label = QLabel("")
+        self.owned_label.setObjectName("ingameText")
+        self.owned_label.setWordWrap(True)
+        l2.addWidget(self.owned_label)
+        self.next_label = QLabel("")
+        self.next_label.setObjectName("ingameText")
+        self.next_label.setWordWrap(True)
+        l2.addWidget(self.next_label)
+        lay.addWidget(c2)
+
+        # --- enemy team summary ---
+        c3 = QFrame()
+        c3.setObjectName("ingameCard")
+        l3 = QVBoxLayout(c3)
+        l3.setContentsMargins(8, 6, 8, 6)
+        l3.setSpacing(4)
+        t3 = QLabel("상대 팀 조합")
+        t3.setObjectName("sectionTitle")
+        l3.addWidget(t3)
+        self.enemy_label = QLabel("상대 팀 정보 대기 중 (게임 시작 시 자동 표시)")
+        self.enemy_label.setObjectName("ingameText")
+        self.enemy_label.setWordWrap(True)
+        l3.addWidget(self.enemy_label)
+        lay.addWidget(c3)
+
+        # --- short in-game tips ---
+        c4 = QFrame()
+        c4.setObjectName("ingameCard")
+        l4 = QVBoxLayout(c4)
+        l4.setContentsMargins(8, 6, 8, 6)
+        l4.setSpacing(3)
+        t4 = QLabel("인게임 팁")
+        t4.setObjectName("sectionTitle")
+        l4.addWidget(t4)
+        self.tip_label = QLabel("")
+        self.tip_label.setObjectName("ingameTip")
+        self.tip_label.setWordWrap(True)
+        l4.addWidget(self.tip_label)
+        lay.addWidget(c4)
+        lay.addStretch(1)
+
+    def _clear_picks_row(self) -> None:
+        _take_all(self.picks_layout)
+
+    def _clear_build_row(self) -> None:
+        _take_all(self.build_icons_layout)
+
+    def set_content(self, data: dict[str, Any]) -> None:
+        self.data = dict(data or {})
+        d = self.data
+        picks = d.get("picks") or []
+        self._clear_picks_row()
+        for p in picks:
+            holder = QWidget()
+            hl = QHBoxLayout(holder)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(2)
+            ic = QLabel()
+            ic.setPixmap(self.icons.augment_pixmap(int(p.get("cell", -1)), 24))
+            hl.addWidget(ic)
+            name = QLabel(str(p.get("name", "")))
+            name.setStyleSheet(
+                "font-size: 10px; font-weight: 700; color: %s;" % (
+                    {1: "#d7dee9", 2: "#f3d08a", 3: "#dcc3ff"}.get(int(p.get("rarity", 0) or 0), "#dfe5f3")
+                )
+            )
+            hl.addWidget(name)
+            self.picks_layout.addWidget(holder)
+        self.picks_layout.addStretch(1)
+        if picks:
+            names = " · ".join(str(p.get("name", "")) for p in picks)
+            self.picks_label.setText(f"{len(picks)}개: {names}")
+        else:
+            self.picks_label.setText("아직 인식된 증강이 없어요")
+        syn = d.get("synergy") or []
+        self.synergy_label.setText("시너지: " + " / ".join(syn) if syn else "시너지 조합 없음")
+
+        direction = d.get("direction") or {}
+        if direction:
+            auto_txt = " · 자동 추천 1순위" if direction.get("auto_selected") else (
+                " · 자동 추천 1순위: " + str(direction.get("auto_label", "")) if direction.get("auto_label") else ""
+            )
+            self.direction_label.setText(f"{direction.get('label', '기본추천')} — {direction.get('title', '')}{auto_txt}")
+        else:
+            self.direction_label.setText("챔피언을 고르면 빌드 방향이 표시됩니다")
+        self._clear_build_row()
+        slots = d.get("slots") or []
+        for i in range(6):
+            cell = QLabel()
+            cell.setFixedSize(28, 28)
+            cell.setAlignment(Qt.AlignCenter)
+            if i < len(slots):
+                it = slots[i]
+                pm = self.item_icons.pixmap(int(it["id"])) if self.item_icons is not None else None
+                if pm is not None and not pm.isNull():
+                    cell.setPixmap(pm.scaled(26, 26, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                else:
+                    cell.setText(str(it.get("name", ""))[:2])
+                    cell.setStyleSheet(
+                        "background: rgba(255,255,255,0.08); border-radius: 5px; font-size: 9px;"
+                    )
+                cell.setToolTip(str(it.get("name", "")))
+                if it.get("owned"):
+                    cell.setStyleSheet(cell.styleSheet() + "border:1.5px solid #34d399; border-radius:6px;")
+            else:
+                cell.setStyleSheet("border: 1px dashed rgba(255,255,255,0.18); border-radius: 6px;")
+            self.build_icons_layout.addWidget(cell)
+        self.build_icons_layout.addStretch(1)
+        owned = d.get("owned_names") or []
+        next_items = d.get("next_names") or []
+        self.owned_label.setText("보유 완료: " + (" · ".join(owned) if owned else "없음"))
+        if next_items:
+            self.next_label.setText("다음 추천: " + " · ".join(
+                f"{i + 1}. {n}" for i, n in enumerate(next_items)
+            ))
+        else:
+            self.next_label.setText("다음 추천: 없음")
+
+        es = d.get("enemies") or {}
+        lines = es.get("lines") or []
+        self.enemy_label.setText("\n".join(lines) if lines else "상대 팀 정보 대기 중 (게임 시작 시 자동 표시)")
+        tips = d.get("tips") or []
+        self.tip_label.setText("\n".join(f"· {t}" for t in tips) if tips else "—")
 
 
 # ---------------------------------------------------------------------------
@@ -1908,7 +2593,6 @@ class ManualPanel(QFrame):
         super().__init__(parent)
         self.setObjectName("panel")
         self.owner = owner
-        self.setFixedWidth(392)
         self._build_ui()
 
     # -- construction ------------------------------------------------------
@@ -1918,12 +2602,13 @@ class ManualPanel(QFrame):
         lay.setSpacing(6)
 
         head = QHBoxLayout()
-        t = QLabel("수동 선택 (폴백)")
-        t.setStyleSheet("font-size: 13px; font-weight: 800;")
+        t = QLabel("수동 선택")
+        t.setStyleSheet("font-size: 12px; font-weight: 800;")
         head.addWidget(t)
         head.addStretch(1)
-        all_reset = QPushButton("전체 초기화")
+        all_reset = QPushButton("초기화")
         all_reset.setObjectName("ghost")
+        all_reset.setToolTip("조우자·챔피언·증강을 모두 지웁니다")
         all_reset.clicked.connect(lambda: self.owner.reset_all())
         head.addWidget(all_reset)
         lay.addLayout(head)
@@ -1943,13 +2628,15 @@ class ManualPanel(QFrame):
 
         # build type row (shown when the champion has build types)
         self.build_row = QWidget()
-        bl = QHBoxLayout(self.build_row)
+        bl = QVBoxLayout(self.build_row)
         bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(4)
-        bl.addWidget(QLabel("빌드"))
+        bl.setSpacing(3)
+        b_lbl = QLabel("빌드 유형")
+        b_lbl.setObjectName("sectionTitle")
+        bl.addWidget(b_lbl)
         self.build_buttons: list[QPushButton] = []
-        self.build_btn_layout = QHBoxLayout()
-        self.build_btn_layout.setSpacing(4)
+        self.build_btn_layout = QGridLayout()
+        self.build_btn_layout.setSpacing(3)
         bl.addLayout(self.build_btn_layout)
         lay.addWidget(self.build_row)
 
@@ -1971,12 +2658,18 @@ class ManualPanel(QFrame):
         self.stack.addWidget(self.page_encounter)
         self.enc_buttons: dict[str, QPushButton] = {}
         for i, enc in enumerate(engine.encounter_list()):
-            b = QPushButton(f"{enc['name']}\n{enc.get('effect', '')}")
+            b = QPushButton(str(enc['name']))
             b.setObjectName("encBtn")
+            b.setToolTip(str(enc.get('effect', '')))
             b.setCursor(QCursor(Qt.PointingHandCursor))
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.clicked.connect(lambda checked=False, eid=enc["id"]: self.owner.choose_encounter(eid))
-            self.enc_grid.addWidget(b, i // 2, i % 2)
+            self.enc_grid.addWidget(b, i, 0)
             self.enc_buttons[enc["id"]] = b
+        self.enc_note = QLabel("")
+        self.enc_note.setObjectName("small")
+        self.enc_note.setWordWrap(True)
+        el.addWidget(self.enc_note)
 
         # ---- champion page ----
         self.page_champion = QWidget()
@@ -2047,50 +2740,39 @@ class ManualPanel(QFrame):
         self.aug_list.setIconSize(QSize(26, 26))
         self.aug_list.itemClicked.connect(self._augment_clicked)
         ol.addWidget(self.aug_list, 1)
-        brow = QHBoxLayout()
-        brow.setSpacing(5)
-        self.random_btn = QPushButton("랜덤으로 뽑기")
+        brow = QGridLayout()
+        brow.setSpacing(4)
+        self.random_btn = QPushButton("랜덤 뽑기")
         self.random_btn.setObjectName("primary")
         self.random_btn.clicked.connect(lambda: self.owner.random_draw())
-        brow.addWidget(self.random_btn)
+        brow.addWidget(self.random_btn, 0, 0, 1, 2)
         self.cancel_replace_btn = QPushButton("리롤 취소")
         self.cancel_replace_btn.setObjectName("ghost")
         self.cancel_replace_btn.clicked.connect(lambda: self.owner.cancel_replace())
-        brow.addWidget(self.cancel_replace_btn)
-        self.have_btn_offers = QPushButton("+ 이미 고른 증강")
+        brow.addWidget(self.cancel_replace_btn, 1, 0)
+        self.have_btn_offers = QPushButton("+ 고른 증강")
         self.have_btn_offers.setObjectName("ghost")
         self.have_btn_offers.clicked.connect(lambda: self.owner.set_having(True))
-        brow.addWidget(self.have_btn_offers)
+        brow.addWidget(self.have_btn_offers, 1, 1)
         ol.addLayout(brow)
         self.stack.addWidget(self.page_offers)
 
-        # ---- have page ----
+        # ---- have page (#6: unified search + selected chips with clear) ----
         self.page_have = QWidget()
         hl = QVBoxLayout(self.page_have)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(5)
-        hrow = QHBoxLayout()
-        hrow.setSpacing(5)
-        hrow.addWidget(QLabel("증강 등급"))
-        self.have_rarity = QComboBox()
-        for r in (1, 2, 3):
-            self.have_rarity.addItem(engine.rarity_label(r), r)
-        self.have_rarity.setCurrentIndex(1)
-        self.have_rarity.currentIndexChanged.connect(self._fill_have)
-        hrow.addWidget(self.have_rarity, 1)
+        q = QLabel("이미 고른 증강을 넣어 두세요. 등급 구분 없이 검색되고 칩을 누르면 바로 빠집니다.")
+        q.setObjectName("small")
+        q.setWordWrap(True)
+        hl.addWidget(q)
+        self.quick_have = AugmentQuickPick(self.owner, exclude_slots=True)
+        hl.addWidget(self.quick_have)
         done_btn = QPushButton("다 넣었어요")
         done_btn.setObjectName("primary")
         done_btn.clicked.connect(lambda: self.owner.set_having(False))
-        hrow.addWidget(done_btn)
-        hl.addLayout(hrow)
-        self.have_search = QLineEdit()
-        self.have_search.setPlaceholderText("증강 검색 (초성 가능)")
-        self.have_search.textChanged.connect(self._fill_have)
-        hl.addWidget(self.have_search)
-        self.have_list = QListWidget()
-        self.have_list.setIconSize(QSize(26, 26))
-        self.have_list.itemClicked.connect(self._have_clicked)
-        hl.addWidget(self.have_list, 1)
+        hl.addWidget(done_btn)
+        hl.addStretch(1)
         self.stack.addWidget(self.page_have)
 
         # ---- verdict page ----
@@ -2175,20 +2857,7 @@ class ManualPanel(QFrame):
         self.owner.pick_offer(int(item.data(Qt.UserRole)))
 
     def _fill_have(self, *_args) -> None:
-        q = self.have_search.text()
-        rarity = self.have_rarity.currentData()
-        ex = set(int(x) for x in self.owner.state.get("picks", [])) | {
-            int(s["id"]) for s in self.owner.state.get("slots", [])
-        }
-        self.have_list.clear()
-        for a in self.owner.store.search_augments(q, rarity=int(rarity), exclude=ex):
-            it = QListWidgetItem(self.owner.icons.augment_icon(self.owner.store.sprite_cell.get(int(a["id"]), -1)), a["name"])
-            it.setData(Qt.UserRole, int(a["id"]))
-            it.setToolTip(a.get("text", ""))
-            self.have_list.addItem(it)
-
-    def _have_clicked(self, item: QListWidgetItem) -> None:
-        self.owner.add_have(int(item.data(Qt.UserRole)))
+        self.quick_have.refresh_state()
 
     # -- refresh -----------------------------------------------------------
     def refresh(self, view: dict[str, Any]) -> None:
@@ -2208,19 +2877,24 @@ class ManualPanel(QFrame):
         self.build_row.setVisible(bool(opts) and step != "champion")
         _take_all(self.build_btn_layout)
         if opts:
-            for b in [{"type": None, "label": "전체"}] + opts:
+            for i, b in enumerate([{"type": None, "label": "전체"}] + opts):
                 btn = QPushButton(b["label"])
                 btn.setCheckable(True)
                 btn.setChecked((st.get("build") or None) == b["type"])
                 btn.setObjectName("ghost")
+                btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
                 btn.clicked.connect(lambda checked=False, t=b["type"]: self.owner.choose_build(t))
-                self.build_btn_layout.addWidget(btn)
+                self.build_btn_layout.addWidget(btn, i // 2, i % 2)
+            for c in range(2):
+                self.build_btn_layout.setColumnStretch(c, 1)
 
         if panel_step == "encounter":
             for eid, b in self.enc_buttons.items():
                 b.setProperty("active", "true" if st.get("encounter") == eid else "false")
                 b.style().unpolish(b)
                 b.style().polish(b)
+            cur_enc = next((e for e in engine.encounter_list() if e["id"] == st.get("encounter")), None)
+            self.enc_note.setText(f"{cur_enc['name']}: {cur_enc.get('effect', '')}" if cur_enc else "조우자를 고르세요")
         elif panel_step == "champion":
             if self.champ_list.count() == 0:
                 self._fill_champions()
@@ -2245,7 +2919,7 @@ class ManualPanel(QFrame):
             self.have_btn_offers.setVisible(bool(view.get("show_have_button")))
             self._fill_augments()
         elif panel_step == "have":
-            self._fill_have()
+            self.quick_have.refresh_state()
         elif panel_step == "verdict":
             self._refresh_verdict(view)
         elif panel_step == "done":
@@ -2285,52 +2959,59 @@ class ManualPanel(QFrame):
         _take_all(self.verdict_list)
         for card in view.get("cards", []):
             row = QWidget()
-            hl = QHBoxLayout(row)
+            outer = QVBoxLayout(row)
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.setSpacing(2)
+            hl = QHBoxLayout()
             hl.setContentsMargins(0, 0, 0, 0)
             hl.setSpacing(4)
             ic = QLabel()
-            ic.setPixmap(self.owner.icons.augment_pixmap(card["cell"], 26))
-            hl.addWidget(ic)
-            col = QVBoxLayout()
-            col.setSpacing(1)
+            ic.setPixmap(self.owner.icons.augment_pixmap(card["cell"], 24))
+            ic.setFixedSize(26, 26)
+            hl.addWidget(ic, 0, Qt.AlignTop)
             lbl = QLabel(f"{card['name']}" + (f"  [{card['action_label']}]" if card.get("action_label") else ""))
             lbl.setStyleSheet("font-weight: 700;")
             lbl.setWordWrap(True)
-            col.addWidget(lbl)
-            reasons = card.get("reasons_text") or []
-            if reasons:
-                rl = QLabel("\n".join(reasons))
-                rl.setObjectName("reasonText")
-                rl.setWordWrap(True)
-                col.addWidget(rl)
-            hl.addLayout(col, 1)
+            hl.addWidget(lbl, 1)
+            outer.addLayout(hl)
+            brow = QHBoxLayout()
+            brow.setSpacing(4)
             b_take = QPushButton("골랐어요")
             b_take.setObjectName("primary" if card.get("action") == "take" else "ghost")
             b_take.clicked.connect(lambda checked=False, aid=card["id"]: self.owner.take(aid))
-            hl.addWidget(b_take)
+            brow.addWidget(b_take, 1)
             if card.get("left", 0) > 0:
                 b_rr = QPushButton("↻ 리롤")
                 b_rr.setObjectName("cyan" if card.get("action") == "reroll" else "ghost")
                 idx = card["index"]
                 b_rr.clicked.connect(lambda checked=False, i=idx: self.owner.reroll(i))
-                hl.addWidget(b_rr)
+                brow.addWidget(b_rr, 1)
+            outer.addLayout(brow)
+            reasons = card.get("reasons_text") or []
+            if reasons:
+                rl = QLabel("\n".join(reasons))
+                rl.setObjectName("reasonText")
+                rl.setWordWrap(True)
+                outer.addWidget(rl)
             self.verdict_list.addWidget(row)
 
     def _refresh_done_picks(self, view: dict[str, Any]) -> None:
         _take_all(self.done_picks_layout)
         for p in view.get("picks", []):
-            box = QVBoxLayout()
+            holder = QWidget()
+            holder.setMaximumWidth(48)
+            box = QVBoxLayout(holder)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(1)
             ic = QLabel()
-            ic.setPixmap(self.owner.icons.augment_pixmap(p["cell"], 34))
+            ic.setPixmap(self.owner.icons.augment_pixmap(p["cell"], 28))
             ic.setAlignment(Qt.AlignCenter)
             box.addWidget(ic)
             lbl = QLabel(p["name"])
             lbl.setWordWrap(True)
             lbl.setAlignment(Qt.AlignCenter)
-            lbl.setStyleSheet("font-size: 10px; font-weight: 700;")
+            lbl.setStyleSheet("font-size: 9px; font-weight: 700;")
             box.addWidget(lbl)
-            holder = QWidget()
-            holder.setLayout(box)
             self.done_picks_layout.addWidget(holder)
 
 
@@ -2367,17 +3048,21 @@ class ControlWindow(QWidget):
         self._capture_status = "캡처 꺼짐 (F8로 시작)"
         self._note: Optional[str] = None
         self._note_is_warn = False
+        self.ocr_status = "Windows OCR 확인 전"
 
         # live / LCU state
         self.owned_item_ids: set[int] = set()
         self.enemies: list[dict[str, Any]] = []
         self.situational: Optional[dict[str, Any]] = None
+        self.directions: Optional[dict[str, Any]] = None
+        self.selected_direction: Optional[str] = None
         self.live_info: dict[str, Any] = {}
         self.lcu_status = "unknown"
         self._live_chip = "LoL 대기 중"
         self._last_live_key: Any = None
         self._last_queued_sig: Any = None
         self._panel_user_opened = False
+        self.current_page = 0
         self._screen = None
         self._screen_geo: Optional[QRect] = None
         self._dpr: float = 1.0
@@ -2389,15 +3074,18 @@ class ControlWindow(QWidget):
         self.item_bar = ItemBarWindow(self.item_icons, parent=None)
         self.item_bar_visible = bool(self.settings.get("item_bar", True))
         self.item_bar.on_moved = self._on_item_bar_moved
+        self.item_bar.direction_clicked.connect(self.choose_direction)
+        self.toast = ToastWindow(parent=None)
 
         self.setWindowTitle(APP_NAME)
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setMinimumWidth(416)
-        self.setMaximumWidth(460)
+        # #7: the control panel width was halved (was 416-460 / 424 default).
+        self.setMinimumWidth(216)
+        self.setMaximumWidth(260)
 
         self._build_ui()
-        self.resize(424, 720)
+        self.resize(236, 760)
         self._install_shortcuts()
         self.item_icons.updated.connect(self._on_item_icon)
         self.tray: Any = None
@@ -2421,80 +3109,200 @@ class ControlWindow(QWidget):
     # -- construction --------------------------------------------------------
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(6)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(5)
 
         # row 1: title + live status + quit
         head = QHBoxLayout()
-        head.setSpacing(6)
+        head.setSpacing(4)
         title = QLabel("ARAM MAYHEM")
         title.setObjectName("appTitle")
         head.addWidget(title)
         self.live_chip = QLabel("LoL 대기 중")
         self.live_chip.setObjectName("subline")
-        self.live_chip.setWordWrap(False)
+        self.live_chip.setWordWrap(True)
         head.addWidget(self.live_chip, 1)
         self.btn_quit = QPushButton("✕")
         self.btn_quit.setObjectName("headerBtn")
-        self.btn_quit.setFixedWidth(30)
+        self.btn_quit.setFixedWidth(28)
         self.btn_quit.setToolTip("종료 (Ctrl+Q)")
         self.btn_quit.clicked.connect(self.close)
         head.addWidget(self.btn_quit)
         root.addLayout(head)
 
-        # row 2: buttons
-        btns = QHBoxLayout()
+        # row 2: two page tabs (#7) — 1) 초기 세팅  2) 인게임 뷰
+        tabs = QHBoxLayout()
+        tabs.setSpacing(4)
+        self.btn_tab_setup = QPushButton("초기 세팅")
+        self.btn_tab_setup.setObjectName("tabBtn")
+        self.btn_tab_setup.setCheckable(True)
+        self.btn_tab_setup.setChecked(True)
+        self.btn_tab_setup.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_tab_setup.clicked.connect(lambda: self.show_page(0))
+        tabs.addWidget(self.btn_tab_setup)
+        self.btn_tab_ingame = QPushButton("인게임 뷰")
+        self.btn_tab_ingame.setObjectName("tabBtn")
+        self.btn_tab_ingame.setCheckable(True)
+        self.btn_tab_ingame.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_tab_ingame.clicked.connect(lambda: self.show_page(1))
+        tabs.addWidget(self.btn_tab_ingame)
+        root.addLayout(tabs)
+
+        self.page_stack = QStackedWidget()
+        root.addWidget(self.page_stack, 1)
+
+        scroll_qss = (
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"
+        )
+
+        # ================= page 0: 초기 세팅 =================
+        setup_scroll = QScrollArea()
+        setup_scroll.setWidgetResizable(True)
+        setup_scroll.setFrameShape(QFrame.NoFrame)
+        setup_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        setup_scroll.setStyleSheet(scroll_qss)
+        setup_inner = QWidget()
+        sl = QVBoxLayout(setup_inner)
+        sl.setContentsMargins(0, 0, 2, 0)
+        sl.setSpacing(6)
+
+        # 자동 감지 상태
+        st_title = QLabel("자동 감지 상태")
+        st_title.setObjectName("sectionTitle")
+        sl.addWidget(st_title)
+        self.setup_status = QLabel("챔피언 자동 감지 대기 중")
+        self.setup_status.setObjectName("small")
+        self.setup_status.setWordWrap(True)
+        sl.addWidget(self.setup_status)
+
+        # manual wizard (조우자 → 챔피언 → 등급 → 증강 → 판정)
+        self.panel = ManualPanel(self)
+        sl.addWidget(self.panel)
+
+        # recommended build preview
+        self.main_build = MainBuildStrip(self.item_icons, columns=1)
+        self.main_build.setVisible(False)
+        sl.addWidget(self.main_build)
+
+        # #6: 기선택 증강 수동 입력 (통합 검색 + 선택 칩 + Clear)
+        qp_title = QLabel("이미 고른 증강 (수동 입력)")
+        qp_title.setObjectName("sectionTitle")
+        sl.addWidget(qp_title)
+        self.setup_quickpick = AugmentQuickPick(self)
+        sl.addWidget(self.setup_quickpick)
+
+        # 설정 — 모니터 / OCR / LCU / 도구 버튼
+        cfg_title = QLabel("설정 · 도구")
+        cfg_title.setObjectName("sectionTitle")
+        sl.addWidget(cfg_title)
+
+        mon_row = QHBoxLayout()
+        mon_row.setSpacing(4)
+        mon_lbl = QLabel("모니터")
+        mon_lbl.setObjectName("small")
+        mon_row.addWidget(mon_lbl)
+        self.monitor_combo = QComboBox()
+        screens = QApplication.screens() if QApplication.instance() is not None else []
+        for i in range(max(1, len(screens))):
+            self.monitor_combo.addItem(f"{i + 1}번", i + 1)
+        idx = max(0, min(self.monitor_combo.count() - 1, int(self.monitor) - 1))
+        self.monitor_combo.setCurrentIndex(idx)
+        self.monitor_combo.currentIndexChanged.connect(self._on_monitor_changed)
+        mon_row.addWidget(self.monitor_combo, 1)
+        sl.addLayout(mon_row)
+
+        self.ocr_label = QLabel("OCR: 확인 전")
+        self.ocr_label.setObjectName("small")
+        self.ocr_label.setWordWrap(True)
+        sl.addWidget(self.ocr_label)
+        self.lcu_label = QLabel("상점 세트: —")
+        self.lcu_label.setObjectName("small")
+        self.lcu_label.setWordWrap(True)
+        sl.addWidget(self.lcu_label)
+
+        btns = QGridLayout()
         btns.setSpacing(4)
         self.btn_item_bar = QPushButton("아이템 바 F6")
         self.btn_item_bar.setObjectName("headerBtn")
         self.btn_item_bar.setCheckable(True)
         self.btn_item_bar.setChecked(self.item_bar_visible)
         self.btn_item_bar.clicked.connect(lambda: self.toggle_item_bar())
-        btns.addWidget(self.btn_item_bar)
+        btns.addWidget(self.btn_item_bar, 0, 0)
 
         self.btn_capture = QPushButton("캡처 F8")
         self.btn_capture.setObjectName("headerBtn")
         self.btn_capture.setCheckable(True)
         self.btn_capture.clicked.connect(self.toggle_capture)
-        btns.addWidget(self.btn_capture)
+        btns.addWidget(self.btn_capture, 0, 1)
 
         self.btn_click = QPushButton("통과 F9")
         self.btn_click.setObjectName("headerBtn")
         self.btn_click.setCheckable(True)
         self.btn_click.clicked.connect(lambda: self.toggle_click_through())
-        btns.addWidget(self.btn_click)
+        btns.addWidget(self.btn_click, 1, 0)
 
         self.btn_sync = QPushButton("동기화")
         self.btn_sync.setObjectName("headerBtn")
         self.btn_sync.setToolTip("새 패치 때 onnj.gg에서 한 번만 다시 받기")
         self.btn_sync.clicked.connect(self.start_sync)
-        btns.addWidget(self.btn_sync)
+        btns.addWidget(self.btn_sync, 1, 1)
 
         self.btn_push = QPushButton("상점 세트 반영")
         self.btn_push.setObjectName("headerBtn")
         self.btn_push.setToolTip("현재 추천 빌드를 LoL 상점 아이템 세트에 지금 반영")
         self.btn_push.clicked.connect(self.push_item_set_now)
-        btns.addWidget(self.btn_push)
-        btns.addStretch(1)
-        root.addLayout(btns)
+        btns.addWidget(self.btn_push, 2, 0, 1, 2)
+        sl.addLayout(btns)
 
-        # manual panel
-        self.panel = ManualPanel(self)
-        root.addWidget(self.panel, 1)
+        self.hotkey_label = QLabel("F6 아이템바 · F7 패널 · F8 캡처 · F9 클릭 통과 · F10 초기화 · Ctrl+Q 종료")
+        self.hotkey_label.setObjectName("footer")
+        self.hotkey_label.setWordWrap(True)
+        sl.addWidget(self.hotkey_label)
+        sl.addStretch(1)
+        setup_scroll.setWidget(setup_inner)
+        self.page_stack.addWidget(setup_scroll)
 
-        # recommended build summary
-        self.main_build = MainBuildStrip(self.item_icons)
-        self.main_build.setVisible(False)
-        root.addWidget(self.main_build)
+        # ================= page 1: 인게임 뷰 =================
+        ing_scroll = QScrollArea()
+        ing_scroll.setWidgetResizable(True)
+        ing_scroll.setFrameShape(QFrame.NoFrame)
+        ing_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        ing_scroll.setStyleSheet(scroll_qss)
+        ing_inner = QWidget()
+        il = QVBoxLayout(ing_inner)
+        il.setContentsMargins(0, 0, 2, 0)
+        il.setSpacing(6)
+        self.ingame_view = InGameView(self.icons, self.item_icons)
+        il.addWidget(self.ingame_view)
+        il.addStretch(1)
+        ing_scroll.setWidget(ing_inner)
+        self.page_stack.addWidget(ing_scroll)
 
-        # footer
+        # footer (kept visible on both pages)
         self.footer = QLabel("")
         self.footer.setObjectName("footer")
         self.footer.setWordWrap(True)
         root.addWidget(self.footer)
-        self.hotkey_label = QLabel("F6 아이템바 · F7 패널 · F8 캡처 · F9 클릭 통과 · F10 초기화 · Ctrl+Q 종료")
-        self.hotkey_label.setObjectName("footer")
-        root.addWidget(self.hotkey_label)
+
+    def _on_monitor_changed(self, idx: int) -> None:
+        try:
+            self.monitor = max(1, int(self.monitor_combo.itemData(int(idx)) or (int(idx) + 1)))
+        except Exception:
+            self.monitor = max(1, int(idx) + 1)
+        self._monitor_rect = None
+        self._last_live_key = None
+        self._save_settings()
+
+    def show_page(self, index: int) -> None:
+        """Switch the control panel between 1) 초기 세팅 and 2) 인게임 뷰."""
+        idx = 1 if int(index) == 1 else 0
+        self.current_page = idx
+        self.page_stack.setCurrentIndex(idx)
+        self.btn_tab_setup.setChecked(idx == 0)
+        self.btn_tab_ingame.setChecked(idx == 1)
+        if idx == 1:
+            self._render_ingame_view()
 
     def _install_shortcuts(self) -> None:
         def bind(seq, fn):
@@ -2603,16 +3411,79 @@ class ControlWindow(QWidget):
 
     def refresh(self) -> None:
         self.view = engine.compute_view(self.store, self.state)
+        self._apply_recommendation()
+        if self.capture_worker is not None:
+            self.capture_worker.set_picked(self.state.get("picks") or [])
         self._render_header()
         self.panel.refresh(self.view)
+        self.setup_quickpick.refresh_state()
         self._render_build()
         self._render_footer()
         self._update_item_bar()
         self._render_card_overlay()
+        self._render_ingame_view()
         self._sync_item_set()
+
+    # -- dynamic directions / owned items (#2 #4 #8) ------------------------
+    def _apply_recommendation(self) -> None:
+        """Compute the selectable build directions + dynamic build from owned items."""
+        ch = self.store.champion(self.state.get("champion"))
+        if not ch:
+            self.directions = None
+            return
+        try:
+            rec = situational.build_direction_options(
+                self.store,
+                champion=ch,
+                picks=self.state.get("picks") or [],
+                owned_items=self.owned_item_ids,
+                enemies=self.enemies,
+                build_type=self.state.get("build"),
+                selected=self.selected_direction,
+            )
+        except Exception:
+            self.directions = None
+            return
+        self.directions = rec
+        if self.selected_direction and rec["selected"] != self.selected_direction:
+            # the explicit choice is no longer offered for this champion → auto
+            self.selected_direction = None
+        chips = [c for c in rec["slots"] if not c["owned"]]
+        opt = next((o for o in rec["options"] if o["id"] == rec["selected"]), None)
+        title = f"{opt['label']} 빌드" if opt else "추천 아이템"
+        builds = [{"camp": None, "steps": rec["steps"], "items": chips, "weapon": rec["weapon"]}]
+        self.view["recommended"] = {
+            "title": title,
+            "builds": builds,
+            "weapon_hint": rec["weapon_hint"],
+        }
+
+    def choose_direction(self, direction_id: str) -> None:
+        """User pressed a build-direction button (#2/#4): keep that choice."""
+        did = str(direction_id)
+        if not self.directions:
+            return
+        ids = [o["id"] for o in self.directions.get("options", [])]
+        if did not in ids:
+            return
+        self.selected_direction = did
+        label = situational.direction_label(did)
+        self._note = f"빌드 방향: {label}"
+        self._note_is_warn = False
+        self.refresh()
 
     def _render_header(self) -> None:
         self.live_chip.setText(self._live_chip or "LoL 대기 중")
+        ch = self.store.champion(self.state.get("champion"))
+        if ch:
+            self.setup_status.setText(
+                f"챔피언: {ch.get('name', ch.get('id'))} · 역할 {situational.ROLE_LABELS.get(situational.classify_role(self.store, ch), '')}"
+            )
+        else:
+            self.setup_status.setText("챔피언 자동 감지 대기 중")
+        self.ocr_label.setText(f"OCR: {self.ocr_status}")
+        status = self.lcu_status if self.lcu_status in LCU_STATUS_LABEL else "unknown"
+        self.lcu_label.setText(f"상점 세트: {LCU_STATUS_LABEL[status]}")
 
     def _render_build(self) -> None:
         rec = self.view.get("main_build") or self.view.get("recommended")
@@ -2628,6 +3499,121 @@ class ControlWindow(QWidget):
         self.footer.setObjectName("footerWarn" if (self._note_is_warn or self.click_through) else "footer")
         self.footer.style().unpolish(self.footer)
         self.footer.style().polish(self.footer)
+
+    # -- toast (#1) ----------------------------------------------------------
+    def _toast_anchor(self) -> Optional[QRect]:
+        if self._screen_geo is not None:
+            return QRect(self._screen_geo)
+        try:
+            self._ensure_overlay_screen()
+        except Exception:
+            pass
+        if self._screen_geo is not None:
+            return QRect(self._screen_geo)
+        screens = QApplication.screens() if QApplication.instance() is not None else []
+        if screens:
+            return QRect(screens[0].geometry())
+        return None
+
+    def show_toast(self, text: str, kind: str = "pick", duration_ms: int = ToastWindow.DEFAULT_MS) -> None:
+        try:
+            self.toast.show_message(text, kind=kind, duration_ms=duration_ms, anchor_rect=self._toast_anchor())
+        except Exception:
+            pass
+
+    def notify_pick(self, aug_id: int, source: str = "auto") -> None:
+        """#1: clear visual feedback that an augment was recognised."""
+        name = self.store.augment_name(int(aug_id))
+        n = len(self.state.get("picks") or [])
+        verb = {"auto": "증강 인식됨", "tab": "증강 인식됨", "manual": "증강 추가됨"}.get(source, "증강 인식됨")
+        self.show_toast(f"✓ {verb}: {name} (현재 {n}개)", kind="pick")
+
+    # -- selected augment editing (#6) ---------------------------------------
+    def add_pick(self, aug_id: int, *, notify: bool = True, source: str = "manual") -> bool:
+        enc = engine.encounter_by_id(self.state.get("encounter"))
+        _, Z, _ = engine.encounter_rules(enc)
+        aug_id = int(aug_id)
+        picks = [int(p) for p in (self.state.get("picks") or [])]
+        if aug_id in picks or len(picks) >= Z:
+            return False
+        picks.append(aug_id)
+        self.state = {**self.state, "picks": picks, "having": len(picks) < Z - 1}
+        self.panel_step = None
+        self._note = f"{self.store.augment_name(aug_id)} 선택됨 ({len(picks)}개)"
+        self._note_is_warn = False
+        self.refresh()
+        if notify:
+            self.notify_pick(aug_id, source=source)
+        return True
+
+    def remove_pick(self, aug_id: int) -> bool:
+        aug_id = int(aug_id)
+        picks = [int(p) for p in (self.state.get("picks") or [])]
+        if aug_id not in picks:
+            return False
+        picks = [p for p in picks if p != aug_id]
+        self.state = {**self.state, "picks": picks}
+        self._note = f"{self.store.augment_name(aug_id)} 제거됨 ({len(picks)}개)"
+        self._note_is_warn = False
+        self.refresh()
+        return True
+
+    def clear_picks(self) -> None:
+        if not (self.state.get("picks") or []):
+            return
+        self.state = {**self.state, "picks": [], "having": False}
+        self._note = "선택한 증강 전체 초기화됨"
+        self._note_is_warn = False
+        self.refresh()
+
+    # -- page 2 in-game view (#7) -------------------------------------------
+    def _build_ingame_data(self) -> dict[str, Any]:
+        ch = self.store.champion(self.state.get("champion"))
+        picks = list(self.view.get("picks") or [])
+        syn = engine.augment_synergy_summary(self.store, [int(p["id"]) for p in picks])
+        rec = self.directions or {}
+        an = rec.get("threats")
+        es = situational.enemy_summary(an if an is not None else None)
+        if not ch and not self.enemies:
+            es = situational.enemy_summary(None)
+        tips = situational.ingame_tips(
+            self.store, direction=rec, enemies_summary=es,
+            picks=[int(p["id"]) for p in picks], owned_items=self.owned_item_ids,
+        )
+        direction = None
+        options = rec.get("options") or []
+        sel = rec.get("selected")
+        auto = rec.get("auto")
+        if options and sel:
+            cur = next((o for o in options if o["id"] == sel), None)
+            aut = next((o for o in options if o["id"] == auto), None)
+            if cur:
+                direction = {
+                    "id": cur["id"],
+                    "label": cur["label"],
+                    "title": cur["title"],
+                    "auto_selected": sel == auto,
+                    "auto_label": aut["label"] if aut else "",
+                }
+        slots = rec.get("slots") or []
+        owned_names = [c["name"] for c in slots if c.get("owned")]
+        next_names = [c["name"] for c in slots if not c.get("owned")]
+        return {
+            "picks": picks,
+            "synergy": [s["text"] for s in syn],
+            "direction": direction,
+            "slots": slots,
+            "owned_names": owned_names,
+            "next_names": next_names,
+            "enemies": es,
+            "tips": tips,
+        }
+
+    def _render_ingame_view(self) -> None:
+        try:
+            self.ingame_view.set_content(self._build_ingame_data())
+        except Exception:
+            pass
 
     # -- live game / LCU ----------------------------------------------------
     def start_live_worker(self) -> None:
@@ -2651,6 +3637,7 @@ class ControlWindow(QWidget):
         if in_game:
             if self.capture_worker is not None:
                 self.capture_worker.set_game_active(True)
+                self.capture_worker.set_summoner_name(str(info.get("summoner_name") or ""))
             if self.item_bar_visible and not self.item_bar.isVisible():
                 self.item_bar.show()
             champ_raw = str(info.get("champion_name") or "")
@@ -2694,13 +3681,16 @@ class ControlWindow(QWidget):
             if not prev_in_game and self.isVisible() and not self._panel_user_opened:
                 self.manual_open = False
                 self.hide()
+            if not prev_in_game:
+                # #7: in-game opens on the read-only 인게임 뷰 page
+                self.show_page(1)
             if key and self.state.get("champion") != key:
                 self.choose_champion(key)
             elif new_game_started:
                 self.new_game()
             else:
-                self._render_header()
-                self._update_item_bar()
+                # owned items / enemies changed → recompute directions + dynamic build
+                self.refresh()
         else:
             if self.capture_worker is not None:
                 self.capture_worker.set_game_active(False)
@@ -2709,6 +3699,10 @@ class ControlWindow(QWidget):
                 self.card_overlay.clear()
                 if self.item_bar.isVisible():
                     self.item_bar.hide()
+                try:
+                    self.toast.finish_now()
+                except Exception:
+                    pass
             cs = info.get("champ_select_champion")
             key = riot_api.resolve_champion_key(self.store, champion_id=cs) if cs else None
             lcu = bool(info.get("lcu"))
@@ -2726,8 +3720,11 @@ class ControlWindow(QWidget):
                     return
             else:
                 self._live_chip = "LoL 클라이언트 연결됨" if lcu else "LoL 대기 중"
-            self._render_header()
-            self._update_item_bar()
+            if self.state.get("champion"):
+                self.refresh()
+            else:
+                self._render_header()
+                self._update_item_bar()
 
     def _current_item_set(self) -> tuple[Any, Optional[dict[str, Any]]]:
         ch = self.store.champion(self.state.get("champion"))
@@ -2739,9 +3736,10 @@ class ControlWindow(QWidget):
         builds = (self.view.get("recommended") or {}).get("builds") or []
         b = builds[0] if builds else {}
         items = tuple(int(c["id"]) for c in (b.get("items") or []))
+        direction = self.directions.get("selected") if self.directions else None
         sig = (
             str(ch["id"]), tuple(int(p) for p in self.state.get("picks", [])),
-            self.state.get("build"), items, int(b.get("steps") or 0),
+            self.state.get("build"), direction, items, int(b.get("steps") or 0),
         )
         return sig, item_set
 
@@ -2760,7 +3758,7 @@ class ControlWindow(QWidget):
         self.lcu_status = "pending"
         if self.live_worker is not None:
             self.live_worker.set_item_set(sig, item_set)
-        self.item_bar.set_lcu_status(self.lcu_status)
+        self._render_header()
 
     def _on_push_result(self, ok: bool, message: str) -> None:
         if ok:
@@ -2772,7 +3770,7 @@ class ControlWindow(QWidget):
             self.lcu_status = "idle" if soft else "fail"
             self._note = message
             self._note_is_warn = not soft
-        self.item_bar.set_lcu_status(self.lcu_status)
+        self._render_header()
         self._render_footer()
 
     def push_item_set_now(self) -> None:
@@ -2792,7 +3790,7 @@ class ControlWindow(QWidget):
         else:
             self._note = "LCU 작업이 꺼져 있어요"
             self._note_is_warn = True
-        self.item_bar.set_lcu_status(self.lcu_status)
+        self._render_header()
         self._render_footer()
 
     # -- overlay rendering --------------------------------------------------
@@ -2884,31 +3882,32 @@ class ControlWindow(QWidget):
         if self._screen_geo is None:
             self._ensure_overlay_screen()
         ch = self.store.champion(self.state.get("champion"))
-        rec = (self.view.get("recommended") or {}).get("builds") or []
-        b = rec[0] if rec else {}
-        items = b.get("items") or []
-        # enemy-composition situational recommendation (live mode only; hidden when no enemy data)
+        # enemy-composition situational recommendation (kept for threat analysis
+        # + backward-compatible data exposed as `self.situational`)
         sit: Optional[dict[str, Any]] = None
-        hint = ""
         if ch and self.enemies:
             try:
                 sit = situational.recommend_situational(
                     self.store, champion=ch, owned_items=self.owned_item_ids,
                     enemies=self.enemies,
                 )
-                hint = str(sit.get("hint_text") or "")
             except Exception:
                 sit = None
-                hint = ""
         self.situational = sit
-        self.item_bar.set_build(
-            items, int(b.get("steps") or 0),
-            self.store.champion_name(self.state.get("champion")) if ch else "",
-            len(self.state.get("picks") or []),
-            self.owned_item_ids, self.lcu_status,
-        )
-        self.item_bar.set_hint(hint)
-        show = bool(self.item_bar_visible and ch and items)
+        rec = self.directions
+        if rec and ch:
+            options = [
+                {"id": o["id"], "label": o["label"], "auto": bool(o.get("auto"))}
+                for o in rec.get("options") or []
+            ]
+            self.item_bar.set_build(
+                rec.get("slots") or [], int(rec.get("steps") or 0), self.owned_item_ids,
+                directions=options, selected=rec.get("selected"), auto=rec.get("auto"),
+            )
+            show = bool(self.item_bar_visible and (rec.get("slots") or []))
+        else:
+            self.item_bar.set_build([], 0, self.owned_item_ids, directions=[], selected="", auto="")
+            show = False
         if show:
             self.item_bar.show_overlay()
         elif self.item_bar.isVisible():
@@ -2933,6 +3932,8 @@ class ControlWindow(QWidget):
     def choose_champion(self, cid: str) -> None:
         if not self.store.champion(cid):
             return
+        if self.state.get("champion") != cid:
+            self.selected_direction = None
         st = {**engine.empty_state(), "encounter": self.state.get("encounter") or "none", "champion": cid}
         self._note = None
         self.set_state(st, panel_step=None)
@@ -3018,16 +4019,7 @@ class ControlWindow(QWidget):
         self.refresh()
 
     def add_have(self, aug_id: int) -> None:
-        enc = engine.encounter_by_id(self.state.get("encounter"))
-        _, Z, _ = engine.encounter_rules(enc)
-        picks = list(self.state.get("picks", []))
-        if len(picks) >= Z or aug_id in picks:
-            return
-        picks.append(int(aug_id))
-        having = (len(picks) < Z - 1)
-        self.state = {**self.state, "picks": picks, "having": having}
-        self.panel_step = None
-        self.refresh()
+        self.add_pick(int(aug_id), notify=False, source="manual")
 
     def jump_step(self, key: str) -> None:
         if not self.isVisible():
@@ -3054,6 +4046,7 @@ class ControlWindow(QWidget):
             champion=self.state.get("champion"),
             build=self.state.get("build"),
         )
+        self.selected_direction = None
         self.panel_step = None
         self._note = None
         self.last_detection = None
@@ -3061,6 +4054,7 @@ class ControlWindow(QWidget):
         self.set_state(st)
 
     def reset_all(self) -> None:
+        self.selected_direction = None
         self.panel_step = None
         self._note = None
         self.last_detection = None
@@ -3073,6 +4067,7 @@ class ControlWindow(QWidget):
     def _render_build_icons(self) -> None:
         # rebuild the item chips so freshly downloaded icons appear
         self._render_build()
+        self._render_ingame_view()
         self.item_bar.update()
 
     # -- manual / item bar / click-through / capture toggles ----------------
@@ -3127,8 +4122,11 @@ class ControlWindow(QWidget):
         self.capture_worker.detected.connect(self.on_detected)
         self.capture_worker.cleared.connect(self._on_capture_cleared)
         self.capture_worker.picked.connect(self._on_auto_picked)
+        self.capture_worker.tooltip_detected.connect(self._on_tooltip_picked)
         self.capture_worker.status.connect(self.on_capture_status)
         self.capture_worker.monitor_info.connect(self.apply_monitor)
+        self.capture_worker.set_picked(self.state.get("picks") or [])
+        self.capture_worker.set_summoner_name(str((self.live_info or {}).get("summoner_name") or ""))
         if bool((self.live_info or {}).get("in_game")):
             self.capture_worker.set_game_active(True)
         self.capture_worker.start()
@@ -3151,6 +4149,9 @@ class ControlWindow(QWidget):
 
     def on_capture_status(self, text: str) -> None:
         self._capture_status = text
+        if str(text).startswith("인식 엔진:"):
+            self.ocr_status = str(text).split(":", 1)[1].strip() or self.ocr_status
+            self._render_header()
         self._render_footer()
 
     # -- detection handling ---------------------------------------------------
@@ -3218,6 +4219,19 @@ class ControlWindow(QWidget):
         self.last_detection = None
         self.card_overlay.clear()
         self.refresh()
+        self.notify_pick(int(aug_id), source="auto")
+
+    def _on_tooltip_picked(self, aug_id: int) -> None:
+        """#5: augment recognised from the Tab-hold tooltip OCR."""
+        aug_id = int(aug_id)
+        picks = [int(p) for p in (self.state.get("picks") or [])]
+        if aug_id in picks:
+            return
+        name = self.store.augment_name(aug_id)
+        self._note = f"Tab 툴팁 인식: {name}"
+        self._note_is_warn = False
+        if self.add_pick(aug_id, notify=True, source="tab"):
+            self._render_footer()
 
     def _try_apply_last_detection(self) -> None:
         det = self.last_detection
@@ -3325,6 +4339,11 @@ class ControlWindow(QWidget):
         try:
             self.item_bar.hide()
             self.item_bar.close()
+        except Exception:
+            pass
+        try:
+            self.toast.finish_now()
+            self.toast.close()
         except Exception:
             pass
         self._save_settings()

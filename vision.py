@@ -333,6 +333,46 @@ class ScreenGrabber:
             self._sct = None
 
 
+# Region (RGB pixels) cropped around the mouse cursor while Tab is held for
+# the scoreboard augment-tooltip OCR (§5).  A League item/augment tooltip is
+# roughly 320-420 px wide at 1080p, so a generous box around the cursor covers
+# it without reading the whole screen.
+TOOLTIP_CROP_HALF_W = 400
+TOOLTIP_CROP_HALF_H = 240
+
+
+def crop_around_point(
+    img_rgb: np.ndarray,
+    cx: float,
+    cy: float,
+    half_w: int = TOOLTIP_CROP_HALF_W,
+    half_h: int = TOOLTIP_CROP_HALF_H,
+) -> np.ndarray:
+    """Crop a rectangle around `(cx, cy)` (image-local pixels) from an RGB frame.
+
+    The rectangle is clamped to the image bounds.  Returns an RGB uint8 array;
+    an empty (tiny zero) crop is returned when the frame is unusable so OCR
+    callers never crash.
+    """
+    empty = np.zeros((8, 8, 3), dtype=np.uint8)
+    if img_rgb is None or getattr(img_rgb, "ndim", 0) != 3:
+        return empty
+    h, w = img_rgb.shape[:2]
+    if h < 8 or w < 8:
+        return empty
+    hw = max(8, int(half_w))
+    hh = max(8, int(half_h))
+    x0 = int(round(float(cx))) - hw
+    x1 = int(round(float(cx))) + hw
+    y0 = int(round(float(cy))) - hh
+    y1 = int(round(float(cy))) + hh
+    x0 = max(0, min(w - 8, x0))
+    y0 = max(0, min(h - 8, y0))
+    x1 = max(x0 + 8, min(w, x1))
+    y1 = max(y0 + 8, min(h, y1))
+    return np.ascontiguousarray(img_rgb[y0:y1, x0:x1])
+
+
 # ---------------------------------------------------------------------------
 # Card row detector (port of the site's g() function)
 # ---------------------------------------------------------------------------

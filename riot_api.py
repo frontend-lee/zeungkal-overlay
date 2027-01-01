@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
@@ -37,6 +38,7 @@ from typing import Any, Optional
 LIVE_CLIENT_HOST = "127.0.0.1"
 LIVE_CLIENT_PORT = 2999
 LIVE_CLIENT_URL = f"https://{LIVE_CLIENT_HOST}:{LIVE_CLIENT_PORT}/liveclientdata/allgamedata"
+LIVE_CLIENT_PLAYER_ITEMS_URL = f"https://{LIVE_CLIENT_HOST}:{LIVE_CLIENT_PORT}/liveclientdata/playeritems"
 
 # Our own item set markers (must match engine.ITEM_SET_UID / ITEM_SET_PREFIX).
 LCU_ITEM_SET_UID = "aram-mayhem-overlay"
@@ -232,6 +234,39 @@ def fetch_live_game(timeout: float = 0.8, store: Any = None) -> Optional[dict[st
         return parse_live_game(raw, store=store)
     except Exception:
         return None
+
+
+def parse_playeritems(data: Any) -> list[int]:
+    """Parse the Live Client `/liveclientdata/playeritems` payload.
+
+    The endpoint returns a list of owned item entries (or a dict with an
+    `items` list); only positive `itemID`s with `count > 0` are kept and
+    duplicates are removed in order.
+    """
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("playerItems") or []
+    if not isinstance(data, list):
+        return []
+    return _live_items({"items": data})
+
+
+def fetch_live_player_items(summoner_name: str = "", timeout: float = 0.8) -> list[int]:
+    """Read the active player's owned item IDs from `/liveclientdata/playeritems`.
+
+    Quiet fallback poll used when only the player's inventory is needed (the
+    main path already receives `owned_item_ids` from `parse_live_game`).
+    Returns [] when no game is running (never raises).
+    """
+    url = LIVE_CLIENT_PLAYER_ITEMS_URL
+    if summoner_name:
+        url += "?summonerName=" + urllib.parse.quote(str(summoner_name), safe="")
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_for(url)) as resp:
+            body = resp.read().decode("utf-8", "ignore")
+        return parse_playeritems(json.loads(body))
+    except Exception:
+        return []
 
 
 # ---------------------------------------------------------------------------

@@ -380,6 +380,502 @@ def analyze_enemies(store: Optional[Any], enemies: Iterable[dict[str, Any]]) -> 
 
 
 # ---------------------------------------------------------------------------
+# Build directions (#2, #4) + dynamic build from owned items (#8)
+# ---------------------------------------------------------------------------
+
+# Every direction button label is <= 6 characters and contains no spaces.
+MAX_DIRECTION_LABEL_LEN = 6
+
+DIRECTION_LABELS: dict[str, str] = {
+    "default": "기본추천",
+    "tank": "탱커대응",
+    "hp": "높은체력대응",
+    "ap": "AP대응",
+    "ad": "AD대응",
+    "crit": "치명타대응",
+    "nuker": "누커대응",
+    "heal": "치감대응",
+    "shield": "보호막대응",
+    "mr": "고마저대응",
+}
+
+DIRECTION_TITLES: dict[str, str] = {
+    "default": "기본 추천 빌드",
+    "tank": "탱커·방어력/체력 대응",
+    "hp": "높은 체력 대응",
+    "ap": "적 AP 위협 대응 (마법 방어)",
+    "ad": "적 AD 위협 대응 (방어·생존)",
+    "crit": "치명타 대응",
+    "nuker": "누커·암살자 대응 (생존)",
+    "heal": "치유 감소 대응",
+    "shield": "보호막 파괴 대응",
+    "mr": "적 고마법저항 대응 (마법 관통)",
+}
+
+# Which enemy-threat axes each direction answers (used to rank the buttons).
+DIRECTION_AXES: dict[str, tuple[str, ...]] = {
+    "tank": ("armor_tank", "hp_tank"),
+    "hp": ("hp_tank",),
+    "ap": ("ap_threat",),
+    "ad": ("ad_threat", "crit_threat"),
+    "crit": ("crit_threat",),
+    "nuker": ("ap_threat", "ad_threat"),
+    "heal": ("heal_threat",),
+    "shield": ("shield_threat",),
+    "mr": ("mr_stack",),
+}
+
+# Direction-specific core items per role (all IDs exist in data/mayhem_data.json
+# itemNames).  These are listed FIRST after the owned items / fixed augment
+# items, then the champion's default core build fills the remaining slots.
+DIRECTION_ITEM_POOLS: dict[str, dict[str, list[int]]] = {
+    "marksman": {
+        "tank": [3036, 3033, 3153, 6672],
+        "hp": [3153, 3036, 3033, 6672],
+        "ap": [3156, 3139, 6673],
+        "ad": [6673, 3072, 3031],
+        "crit": [6673, 3072, 3031],
+        "nuker": [6673, 3156, 3139],
+        "heal": [3033, 3165, 3075],
+        "shield": [6695, 3036],
+        "mr": [3156, 3139],
+    },
+    "ad_fighter": {
+        "tank": [3071, 6694, 3036, 6333],
+        "hp": [3153, 6692, 3071, 6333],
+        "ap": [3156, 3053, 3814],
+        "ad": [6333, 3053, 3814],
+        "crit": [6333, 3053, 6673],
+        "nuker": [3814, 3053, 3156],
+        "heal": [3033, 3165],
+        "shield": [6695, 6694],
+        "mr": [3156, 3053, 8020],
+    },
+    "ap_mage": {
+        "tank": [6653, 3135, 3137],
+        "hp": [6653, 3135, 3089],
+        "ap": [3102, 3157, 3116],
+        "ad": [3157, 3102, 6657],
+        "crit": [3157, 3102],
+        "nuker": [3157, 3102, 6657],
+        "heal": [3165, 123430],
+        "shield": [3165, 3135],
+        "mr": [3135, 3137, 3089],
+    },
+    "tank": {
+        "tank": [6665, 3068, 3084],
+        "hp": [6665, 3084, 3083],
+        "ap": [2504, 4401, 3065, 8020],
+        "ad": [3143, 3110, 3075, 3742],
+        "crit": [3143, 3110, 3075],
+        "nuker": [2504, 6665, 3110],
+        "heal": [3075, 3068],
+        "shield": [2504, 3110],
+        "mr": [2504, 4401, 3065, 8020],
+    },
+    "enchanter": {
+        "tank": [3165, 3107, 3222],
+        "hp": [3165, 3107],
+        "ap": [3222, 3190, 3102, 2065],
+        "ad": [3190, 3107, 3222],
+        "crit": [3190, 3107],
+        "nuker": [3222, 3190, 3102],
+        "heal": [3165, 3190],
+        "shield": [3190, 3222],
+        "mr": [3190, 3222, 3065],
+    },
+}
+
+# Directions always offered (in this order) when there is no enemy data yet.
+ROLE_DEFAULT_DIRECTIONS: dict[str, list[str]] = {
+    "marksman": ["tank", "hp", "nuker"],
+    "ad_fighter": ["tank", "hp", "ap"],
+    "ap_mage": ["mr", "hp", "tank"],
+    "tank": ["ap", "ad", "heal"],
+    "enchanter": ["ap", "heal", "shield"],
+}
+
+
+def direction_label(direction: str) -> str:
+    return DIRECTION_LABELS.get(str(direction), "기본추천")
+
+
+def direction_score(direction: str, an: dict[str, Any]) -> float:
+    """How strongly the enemy composition calls for one build direction."""
+    norm = (an or {}).get("norm") or {}
+    if direction == "nuker":
+        top = (an or {}).get("top_enemy")
+        total = float((an or {}).get("total_threat") or 0.0)
+        if top and total > 0 and str(top.get("role")) in ("ap_mage", "ad_fighter", "marksman"):
+            return round(float(top.get("threat", 0.0)) / total, 3)
+        return 0.0
+    axes = DIRECTION_AXES.get(direction, ())
+    if not axes:
+        return 0.0
+    vals = [float(norm.get(k, 0.0) or 0.0) for k in axes]
+    if direction in ("ad", "tank"):
+        return round(max(vals), 3)
+    return round((sum(vals) / len(vals)) + 0.5 * max(vals), 3)
+
+
+def infer_build_type(champion: Optional[dict[str, Any]], owned_items: Iterable[int]) -> Optional[str]:
+    """Choose the champion's build type that matches the items already bought (#8).
+
+    Example: Garen with two completed tank items and no explicitly chosen build
+    type resolves to his `tank` build so the remaining slots keep going tank.
+    Returns None when nothing owned points to a build type.
+    """
+    if not isinstance(champion, dict):
+        return None
+    builds = champion.get("builds") or []
+    types = [str(b.get("type")) for b in builds if b.get("type")]
+    if not types:
+        return None
+    scores: dict[str, float] = {t: 0.0 for t in types}
+    sets: dict[str, set[int]] = {
+        str(b.get("type")): {_to_int(x) for x in (b.get("items") or []) if _to_int(x) > 0}
+        for b in builds
+    }
+    for raw in owned_items or ():
+        i = _to_int(raw)
+        if i <= 0:
+            continue
+        for t in types:
+            if i in sets.get(t, set()):
+                scores[t] += 2.0
+        if i in CRIT_ITEMS and "crit" in scores:
+            scores["crit"] += 1.0
+        if i in TANK_ITEMS and "tank" in scores:
+            scores["tank"] += 1.0
+        if i in AP_ITEMS and "ap" in scores:
+            scores["ap"] += 1.0
+        if i in AD_ITEMS and "ad" in scores:
+            scores["ad"] += 0.5
+        if i in AD_FIGHTER_ITEMS and "lethality" in scores:
+            scores["lethality"] += 0.5
+    best = max(types, key=lambda t: (scores[t], -types.index(t)))
+    return best if scores[best] > 0 else None
+
+
+def _direction_specific_items(role: str, direction: str, an: dict[str, Any], has_enemy_data: bool) -> list[int]:
+    items = [int(x) for x in DIRECTION_ITEM_POOLS.get(role, {}).get(direction, ())]
+    if has_enemy_data:
+        axes = set(DIRECTION_AXES.get(direction, ()))
+        if direction == "crit":
+            axes.add("ad_threat")
+        if direction == "tank":
+            axes.add("mixed")
+        for rule in _rules_for_role(role, an):
+            if str(rule.get("axis")) in axes:
+                for it in rule.get("items", []):
+                    if int(it) not in items:
+                        items.append(int(it))
+    return items
+
+
+def build_direction_options(
+    store: Any,
+    *,
+    champion: Optional[dict[str, Any]],
+    picks: Iterable[int] = (),
+    owned_items: Iterable[int] = (),
+    enemies: Iterable[dict[str, Any]] = (),
+    role: Optional[str] = None,
+    build_type: Optional[str] = None,
+    selected: Optional[str] = None,
+    slot_count: int = 6,
+    max_options: int = 5,
+) -> dict[str, Any]:
+    """Multiple selectable build directions + the dynamic 6-slot item plan (#2/#4/#8).
+
+    * Always offers `기본추천` plus 3-4 enemy/role-relevant direction buttons
+      whose labels are <= 6 characters with no spaces (e.g. `탱커대응`,
+      `높은체력대응`, `누커대응`, `AP대응`, `치감대응`).
+    * `auto` is the auto-recommended direction (1순위) — the user's explicit
+      `selected` direction always wins and stays highlighted.
+    * Already owned completed items are pinned at the FRONT of the 6 slots as
+      보유 완료; they are never recommended again and any item sharing an
+      `EXCLUSIVE_GROUPS` group with an owned item is excluded everywhere.
+    * The champion's build type is inferred from owned items when no explicit
+      build type is set (e.g. tank items → tank build).
+    """
+    picks_l = [_to_int(p) for p in (picks or ()) if _to_int(p) > 0]
+    owned_all = [_to_int(x) for x in (owned_items or ()) if _to_int(x) > 0]
+    available = set(store.item_names.keys()) if store is not None else set()
+    owned_known: list[int] = []
+    for i in owned_all:
+        if i in available and i not in owned_known:
+            owned_known.append(i)
+
+    enemy_list = [e for e in (enemies or ()) if isinstance(e, dict)]
+    has_enemy_data = bool(enemy_list)
+    my_role = (
+        classify_role(store, champion, override=role)
+        if isinstance(champion, dict)
+        else (role if role in ROLE_LABELS else "ad_fighter")
+    )
+    an = analyze_enemies(store, enemy_list)
+    eff_build_type = build_type or infer_build_type(champion, owned_known)
+
+    base_ids: list[int] = []
+    builds_raw: list[dict[str, Any]] = []
+    weapon: Optional[dict[str, Any]] = None
+    if isinstance(champion, dict):
+        builds_raw = engine.build_for_picks(champion, picks_l, eff_build_type)
+        if builds_raw:
+            base_ids = [_to_int(x) for x in builds_raw[0].get("items", [])]
+            weapon = builds_raw[0].get("weapon")
+
+    fixed_ids: list[int] = []
+    for p in picks_l:
+        for it in engine.AUGMENT_ITEMS.get(p, []):
+            if int(it) not in fixed_ids:
+                fixed_ids.append(int(it))
+    if 3081 in picks_l and isinstance(champion, dict):
+        w = champion.get("weapon") or {}
+        for it in (w.get("items") or [])[:1]:
+            if _to_int(it) not in fixed_ids:
+                fixed_ids.append(_to_int(it))
+    fixed_ids = engine.filter_exclusive([], fixed_ids)
+
+    # ---- rank direction buttons ----
+    scores = {d: direction_score(d, an) for d in DIRECTION_AXES}
+    role_defaults = list(ROLE_DEFAULT_DIRECTIONS.get(my_role, ["tank", "hp", "ap"]))
+    if has_enemy_data:
+        ranked = sorted(
+            [d for d in DIRECTION_AXES if scores.get(d, 0.0) >= 0.20],
+            key=lambda d: (-scores[d], list(DIRECTION_AXES).index(d)),
+        )
+        chosen = ranked[: max(0, int(max_options) - 2)]
+        for d in role_defaults + list(DIRECTION_AXES):
+            if len(chosen) >= max(0, int(max_options) - 2):
+                break
+            if d not in chosen:
+                chosen.append(d)
+    else:
+        chosen = role_defaults[: max(0, int(max_options) - 2)]
+    if not chosen:
+        chosen = ["tank"]
+    option_ids = ["default"] + chosen
+    if selected and selected in DIRECTION_LABELS and selected not in option_ids:
+        if len(option_ids) < int(max_options):
+            option_ids.append(selected)
+        else:
+            option_ids[-1] = selected
+    default_score = 0.45 if has_enemy_data else 1.0
+    option_scores = {"default": default_score, **{d: float(scores.get(d, 0.0)) for d in option_ids if d != "default"}}
+    auto = max(option_ids, key=lambda d: (option_scores.get(d, 0.0), -option_ids.index(d)))
+    if selected in option_ids:
+        sel = str(selected)
+    elif not selected:
+        # No explicit choice yet → show the auto-recommended 1순위 direction.
+        sel = auto
+    else:
+        sel = "default"
+
+    fallback: list[int] = []
+    if isinstance(champion, dict):
+        for it in champion.get("items") or []:
+            fallback.append(_to_int(it))
+        for o in champion.get("orders") or []:
+            for it in o.get("ids") or []:
+                fallback.append(_to_int(it))
+        for p in champion.get("pool") or []:
+            fallback.append(_to_int(p.get("id", 0)))
+        for b in champion.get("builds") or []:
+            for it in b.get("items") or []:
+                fallback.append(_to_int(it))
+            for it in b.get("fill") or []:
+                fallback.append(_to_int(it))
+
+    def assemble(direction: str) -> list[dict[str, Any]]:
+        slots: list[dict[str, Any]] = []
+        seen: list[int] = []
+
+        def push(iid: int, is_owned: bool) -> None:
+            iid = _to_int(iid)
+            if iid <= 0 or len(slots) >= int(slot_count):
+                return
+            if store is not None and iid not in available:
+                return
+            if iid in seen:
+                return
+            if not is_owned:
+                for g in engine.EXCLUSIVE_GROUPS:
+                    if iid in g and any(y in g for y in seen):
+                        return
+            slots.append({"id": iid, "owned": bool(is_owned)})
+            seen.append(iid)
+
+        for iid in owned_known:
+            push(iid, True)
+        if direction == "default":
+            sources = [fixed_ids, base_ids]
+        else:
+            sources = [fixed_ids, _direction_specific_items(my_role, direction, an, has_enemy_data), base_ids]
+        sources.append(fallback)
+        for src in sources:
+            for iid in src:
+                push(iid, False)
+
+        order = 0
+        chips: list[dict[str, Any]] = []
+        for s in slots:
+            if not s["owned"]:
+                order += 1
+            chips.append({
+                "id": s["id"],
+                "name": store.item_name(s["id"]) if store is not None else str(s["id"]),
+                "owned": bool(s["owned"]),
+                "bought": bool(s["owned"]),
+                "order": None if s["owned"] else order,
+                "dim": False,
+            })
+        return chips
+
+    options: list[dict[str, Any]] = []
+    selected_chips: list[dict[str, Any]] = []
+    for did in option_ids:
+        chips = assemble(did)
+        rem = [c["id"] for c in chips if not c["owned"]]
+        if did == sel:
+            selected_chips = chips
+        options.append({
+            "id": did,
+            "label": DIRECTION_LABELS.get(did, did),
+            "title": DIRECTION_TITLES.get(did, did),
+            "score": round(float(option_scores.get(did, 0.0)), 3),
+            "auto": did == auto,
+            "items": rem,
+            "slots": [c["id"] for c in chips],
+            "steps": sum(1 for c in chips if not c["owned"]),
+            "reason": DIRECTION_TITLES.get(did, did),
+        })
+
+    remaining = [c["id"] for c in selected_chips if not c["owned"]]
+    steps = len(remaining)
+    weapon_hint = engine.weapon_hint(builds_raw, store.item_names) if (store is not None and builds_raw) else None
+    return {
+        "role": my_role,
+        "role_label": ROLE_LABELS.get(my_role, my_role),
+        "build_type": eff_build_type,
+        "auto": auto,
+        "selected": sel,
+        "options": options,
+        "slots": selected_chips,
+        "remaining": remaining,
+        "owned": owned_known,
+        "steps": steps,
+        "weapon": weapon,
+        "weapon_hint": weapon_hint,
+        "threats": an,
+        "labels": an["labels"],
+        "has_enemies": has_enemy_data,
+    }
+
+
+# ---------------------------------------------------------------------------
+# In-game view helpers (#7 page 2): enemy summary + short tips
+# ---------------------------------------------------------------------------
+
+
+def enemy_summary(an: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Compact enemy-composition summary for the in-game view page."""
+    an = an or {}
+    count = int(an.get("count") or 0)
+    if count <= 0:
+        return {
+            "has_data": False, "count": 0, "damage": "", "ap_share": 0.0, "ad_share": 0.0,
+            "traits": [], "threats": [], "top": None,
+            "lines": ["상대 팀 정보 대기 중 (게임 시작 시 자동 표시)"],
+        }
+    axes = an.get("axes") or {}
+    ap = float(axes.get("ap_threat") or 0.0)
+    ad = float(axes.get("ad_threat") or 0.0)
+    total = ap + ad
+    ap_share = (ap / total) if total > 0 else 0.0
+    ad_share = (ad / total) if total > 0 else 0.0
+    dom = an.get("dominant") or {}
+    damage = str(dom.get("damage") or (an.get("labels") or [""])[0] or "")
+    infos = sorted(
+        [e for e in (an.get("enemies") or []) if isinstance(e, dict)],
+        key=lambda e: -float(e.get("threat") or 0.0),
+    )
+    threat_rows = [
+        {
+            "name": str(e.get("name") or e.get("champion_id") or "?"),
+            "level": int(e.get("level") or 0),
+            "threat": float(e.get("threat") or 0.0),
+            "role_label": str(e.get("role_label") or ""),
+            "kda": f"{int(e.get('kills') or 0)}/{int(e.get('deaths') or 0)}/{int(e.get('assists') or 0)}",
+        }
+        for e in infos[:3]
+    ]
+    traits = [l for l in (an.get("labels") or []) if l]
+    lines: list[str] = []
+    if dom.get("damage"):
+        lines.append(f"피해 비중: AP {round(ap_share * 100)}% · AD {round(ad_share * 100)}% ({dom.get('damage')})")
+    if threat_rows:
+        t = threat_rows[0]
+        lines.append(f"잘 큰 위협: {t['name']} {t['level']}레벨 ({t['kda']}, 위협 {t['threat']:.1f})")
+    tanks = list(dom.get("tanks") or [])
+    trait_bits = [x for x in traits if x not in (dom.get("damage") or "")]
+    if tanks or trait_bits:
+        lines.append("적 특성: " + " · ".join((tanks + trait_bits)[:4]))
+    return {
+        "has_data": True,
+        "count": count,
+        "damage": damage,
+        "ap_share": round(ap_share, 3),
+        "ad_share": round(ad_share, 3),
+        "traits": traits,
+        "threats": threat_rows,
+        "top": threat_rows[0] if threat_rows else None,
+        "lines": lines,
+    }
+
+
+def ingame_tips(
+    store: Any,
+    *,
+    direction: Optional[dict[str, Any]] = None,
+    enemies_summary: Optional[dict[str, Any]] = None,
+    picks: Iterable[int] = (),
+    owned_items: Iterable[int] = (),
+) -> list[str]:
+    """Up to 3 short in-game tips for the always-on view page."""
+    es = enemies_summary or {}
+    d = direction or {}
+    traits = list(es.get("traits") or [])
+    enemy_tips: list[str] = []
+    if any("치유" in t for t in traits):
+        enemy_tips.append("적 치유가 강해요 — 치감대응 방향의 아이템을 먼저 올리세요")
+    if any("보호막" in t for t in traits):
+        enemy_tips.append("적 보호막이 있어요 — 보호막대응 방향을 고려하세요")
+    if any("치명타" in t for t in traits):
+        enemy_tips.append("적 치명타가 커요 — 방어력 위주로 버티세요")
+    elif float(es.get("ap_share") or 0.0) >= 0.62 and es.get("count"):
+        enemy_tips.append("적 AP 비중이 높아요 — 마저템으로 버티세요")
+    elif float(es.get("ad_share") or 0.0) >= 0.62 and es.get("count"):
+        enemy_tips.append("적 AD 비중이 높아요 — 방어력 위주로 버티세요")
+    if not enemy_tips and es.get("count"):
+        enemy_tips.append(f"적 조합: {es.get('damage') or '혼합'} — 방향 버튼으로 템트리를 바꿀 수 있어요")
+    if not es.get("count"):
+        enemy_tips.append("게임이 시작되면 적 조합에 맞춰 방향 버튼이 자동 정렬돼요")
+    other: list[str] = []
+    remaining = list(d.get("remaining") or [])
+    if remaining and store is not None:
+        other.append(f"다음 추천 아이템: {store.item_name(remaining[0])}")
+    elif owned_items:
+        other.append("추천 아이템을 모두 갖췄어요 — 방향을 바꿔 나머지 칸을 채우세요")
+    if not picks:
+        other.append("증강을 고르면 시너지에 맞춰 템트리가 자동으로 바뀝니다")
+    # 1 enemy-driven tip, then the actionable next-item tip, then the rest
+    out = enemy_tips[:1] + other + enemy_tips[1:]
+    return out[:3]
+
+
+# ---------------------------------------------------------------------------
 # Situational recommendations
 # ---------------------------------------------------------------------------
 

@@ -431,6 +431,46 @@ class DataStore:
                 out.append(a)
         return out
 
+    def search_augments_unified(
+        self,
+        query: str = "",
+        exclude: Iterable[int] = (),
+        limit: int = 10,
+    ) -> list[dict]:
+        """Rarity-agnostic instant search for the manual augment input UI.
+
+        Silver / gold / prismatic augments are searched in ONE pass (no tier
+        tabs, no clicking through hundreds of buttons). Results are ranked by
+        match quality — exact name, prefix, substring, then Korean 초성 — and
+        capped to `limit` rows (default 10).
+        """
+        q = (query or "").strip().lower().replace(" ", "")
+        if not q:
+            return []
+        ex = {int(x) for x in exclude}
+
+        def rank(a: dict) -> tuple[int, int, int]:
+            name = str(a.get("name", "")).lower()
+            plain = name.replace(" ", "")
+            if plain == q:
+                tier = 0
+            elif plain.startswith(q):
+                tier = 1
+            elif q in plain:
+                tier = 2
+            elif q in to_choseong(name):
+                tier = 3
+            else:
+                tier = 4
+            return (tier, len(plain), int(a["id"]))
+
+        rows = [
+            a for a in self.listed_augments
+            if int(a["id"]) not in ex and match_query(a["name"], query)
+        ]
+        rows.sort(key=rank)
+        return rows[: max(1, int(limit))]
+
 
 # ---------------------------------------------------------------------------
 # Tier scoring (function `D` on the site)
@@ -1052,6 +1092,45 @@ def card_reasons(
                 "text": f"지금 단독 효율은 낮지만, 다음 증강에서 {_quoted(names)} 같은 짝이 뜨면 최대 {risky.get('tier', 'S')}티어까지 노릴 수 있어요.",
             })
     return reasons
+
+
+def augment_synergy_summary(store: DataStore, picks: Iterable[int]) -> list[dict[str, Any]]:
+    """Short Korean lines describing synergies between the already picked augments.
+
+    A pair earns `시너지` when the second augment sits in one of the first's
+    tier-up synergy groups (group index 0 or 1 of `store.synergy`) and
+    `역시너지` when it sits in a tier-down group (index 2 or 3). Each pair is
+    reported once, ordered by discovery order of the picks.
+    """
+    ids: list[int] = []
+    for p in picks or ():
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            continue
+        if n not in ids:
+            ids.append(n)
+    out: list[dict[str, Any]] = []
+    for i, a in enumerate(ids):
+        groups = store.synergy.get(a, []) or []
+        for b in ids[i + 1:]:
+            idx = -1
+            for gi, g in enumerate(groups):
+                if b in g:
+                    idx = gi
+                    break
+            if idx == 0:
+                kind, text = "synergy", f"{store.augment_name(a)} + {store.augment_name(b)} → 시너지 (+2단계)"
+            elif idx == 1:
+                kind, text = "synergy", f"{store.augment_name(a)} + {store.augment_name(b)} → 시너지 (+1단계)"
+            elif idx == 2:
+                kind, text = "anti", f"{store.augment_name(a)} + {store.augment_name(b)} → 역시너지 (-1단계)"
+            elif idx == 3:
+                kind, text = "anti", f"{store.augment_name(a)} + {store.augment_name(b)} → 역시너지 (-2단계)"
+            else:
+                continue
+            out.append({"a": a, "b": b, "kind": kind, "text": text})
+    return out
 
 
 # ---------------------------------------------------------------------------

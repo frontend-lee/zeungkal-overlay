@@ -339,5 +339,233 @@ def mr_enemies(store):
     ]
 
 
+@unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
+class DirectionDynamicBuildTests(unittest.TestCase):
+    """#2/#4 build direction buttons (<= 6 char labels) and #8 dynamic build."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store = engine.DataStore.load()
+
+    def _opts(self, champ, **kw):
+        ch = self.store.champion(champ) if isinstance(champ, str) else champ
+        return situational.build_direction_options(self.store, champion=ch, **kw)
+
+    def _armor_tanks(self):
+        s = self.store
+        return [
+            _enemy(s, "Rammus", 15, [3110, 3075, 3143, 3742], 4, 2, 6),
+            _enemy(s, "Malphite", 14, [3110, 3075, 3143], 2, 3, 7),
+        ]
+
+    # ------------------------------------------------------------------
+    def test_direction_labels_are_short_and_options_are_few(self):
+        s = self.store
+        enemies = [
+            _enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),
+            _enemy(s, "DrMundo", 15, [3083, 3084, 3075, 3065], 5, 1, 5),
+        ]
+        for label in situational.DIRECTION_LABELS.values():
+            self.assertLessEqual(len(label), 6, label)
+            self.assertNotIn(" ", label)
+        # requested examples exist exactly as written by the user
+        self.assertEqual(situational.DIRECTION_LABELS["tank"], "탱커대응")
+        self.assertEqual(situational.DIRECTION_LABELS["hp"], "높은체력대응")
+        self.assertEqual(situational.DIRECTION_LABELS["nuker"], "누커대응")
+        self.assertEqual(len("높은체력대응"), 6)
+        for ch in s.champions:
+            for en in ([], enemies, self._armor_tanks()):
+                rec = situational.build_direction_options(s, champion=ch, enemies=en)
+                opts = rec["options"]
+                self.assertGreaterEqual(len(opts), 4, ch["id"])
+                self.assertLessEqual(len(opts), 5, ch["id"])
+                labels = [o["label"] for o in opts]
+                self.assertEqual(len(labels), len(set(labels)))
+                self.assertEqual(opts[0]["id"], "default")
+                for o in opts:
+                    self.assertLessEqual(len(o["label"]), 6, (ch["id"], o["label"]))
+                    self.assertNotIn(" ", o["label"])
+                self.assertIn(rec["selected"], [o["id"] for o in opts])
+                self.assertEqual(rec["selected"], rec["auto"])
+                self.assertEqual(len(rec["slots"]), 6)
+        # no champion → still valid buttons, no crash
+        rec = situational.build_direction_options(s, champion=None)
+        self.assertGreaterEqual(len(rec["options"]), 4)
+        self.assertEqual(rec["slots"], [])
+
+    def test_auto_ranking_and_manual_selection_persists(self):
+        s = self.store
+        aps = [
+            _enemy(s, "Lux", 15, [3089, 6655, 3135], 10, 1, 5),
+            _enemy(s, "Xerath", 14, [4645, 6655, 4646], 7, 2, 4),
+        ]
+        rec = self._opts("Jinx", enemies=aps)
+        self.assertEqual(rec["auto"], "ap")
+        self.assertEqual(rec["selected"], "ap")
+        self.assertEqual([o["id"] for o in rec["options"]].count("ap"), 1)
+        self.assertTrue(next(o for o in rec["options"] if o["id"] == "ap")["auto"])
+        # every non-auto option is NOT flagged auto
+        self.assertEqual(sum(1 for o in rec["options"] if o["auto"]), 1)
+        # user presses another direction → selection stays even though auto is different
+        rec2 = self._opts("Jinx", enemies=aps, selected="tank")
+        self.assertEqual(rec2["selected"], "tank")
+        self.assertEqual(rec2["auto"], "ap")
+        self.assertNotEqual(rec2["slots"], rec["slots"])
+        # explicit 기본추천 stays 기본추천
+        rec3 = self._opts("Jinx", enemies=aps, selected="default")
+        self.assertEqual(rec3["selected"], "default")
+        self.assertEqual(rec3["auto"], "ap")
+        # a direction outside the top buttons is still kept when the user chose it
+        rec4 = self._opts("Jinx", enemies=aps, selected="shield")
+        self.assertEqual(rec4["selected"], "shield")
+        self.assertIn("shield", [o["id"] for o in rec4["options"]])
+        self.assertLessEqual(len(rec4["options"]), 5)
+        # tank-heavy enemies push anti-tank directions to the top
+        rec5 = self._opts("Jinx", enemies=self._armor_tanks())
+        ids = [o["id"] for o in rec5["options"]]
+        self.assertTrue("tank" in ids or "hp" in ids, ids)
+        self.assertIn(rec5["auto"], ("tank", "hp"))
+
+    def test_owned_items_pinned_front_and_never_repeated(self):
+        s = self.store
+        rec = self._opts("Jinx", owned_items=[3031, 3036])
+        self.assertEqual(rec["owned"], [3031, 3036])
+        self.assertEqual([c["id"] for c in rec["slots"][:2]], [3031, 3036])
+        self.assertTrue(all(c["owned"] and c["bought"] for c in rec["slots"][:2]))
+        self.assertIsNone(rec["slots"][0]["order"])
+        # remaining items are numbered 1..N and contain no owned item
+        rest = rec["slots"][2:]
+        self.assertEqual([c["order"] for c in rest], list(range(1, len(rest) + 1)))
+        rem_ids = [c["id"] for c in rest]
+        self.assertNotIn(3031, rem_ids)
+        self.assertNotIn(3036, rem_ids)
+        for opt in rec["options"]:
+            self.assertNotIn(3031, opt["items"])
+            self.assertNotIn(3036, opt["items"])
+            self.assertLessEqual(len(opt["items"]), 4)
+            self.assertEqual(len(opt["slots"]), 6)
+        # owned item outside the champion plan still occupies a slot once (pinned front)
+        rec2 = self._opts("Jinx", owned_items=[3118, 3036])
+        self.assertEqual([c["id"] for c in rec2["slots"][:2]], [3118, 3036])
+        self.assertEqual([c["id"] for c in rec2["slots"]].count(3118), 1)
+        self.assertEqual([c["id"] for c in rec2["slots"]].count(3036), 1)
+        # owned items + recommendations never exceed 6 slots
+        self.assertEqual(len(rec2["slots"]), 6)
+
+    def test_exclusive_groups_respected_against_owned_items(self):
+        s = self.store
+        # Jinx owns Mortal Reminder (3033, Fatality) → LDR (3036) must disappear
+        # from EVERY direction's recommendation
+        rec = self._opts("Jinx", owned_items=[3033], enemies=self._armor_tanks())
+        self.assertEqual(rec["slots"][0]["id"], 3033)
+        for opt in rec["options"]:
+            self.assertNotIn(3036, opt["items"], opt["label"])
+            self.assertNotIn(3033, opt["items"], opt["label"])
+            self.assertFalse(engine.exclusive_conflict([3033] + list(opt["items"]), ignore_duplicates=True))
+        # tank owns Sunfire Aegis (3068, Immolate) → Hollow Radiance (6664) excluded
+        rec2 = self._opts("Leona", owned_items=[3068], selected="ap")
+        self.assertEqual(rec2["slots"][0]["id"], 3068)
+        for opt in rec2["options"]:
+            self.assertNotIn(6664, opt["items"], opt["label"])
+            self.assertNotIn(3068, opt["items"], opt["label"])
+        # owned Manaflow item (3004) blocks Archangel's (3003) / Winter's (3119)
+        rec3 = self._opts("Lux", owned_items=[3004], enemies=self._armor_tanks())
+        all_ids = [i for o in rec3["options"] for i in o["items"]]
+        self.assertNotIn(3003, all_ids)
+        self.assertNotIn(3119, all_ids)
+        self.assertNotIn(3004, all_ids)
+        # every option is internally exclusive-safe and duplicate-free
+        for opt in rec3["options"]:
+            ids = [opt["slots"][0]] + list(opt["items"])
+            self.assertEqual(len(opt["items"]), len(set(opt["items"])))
+            self.assertFalse(engine.exclusive_conflict(ids, ignore_duplicates=True))
+
+    def test_direction_switch_recalculates_only_remaining_slots(self):
+        s = self.store
+        enemies = [
+            _enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),
+            _enemy(s, "DrMundo", 15, [3083, 3084, 3075, 3065], 5, 1, 5),
+        ]
+        owned = [3036, 3046]
+        base = self._opts("Jinx", owned_items=owned, enemies=enemies)
+        for did in [o["id"] for o in base["options"] if o["id"] != base["selected"]]:
+            alt = self._opts("Jinx", owned_items=owned, enemies=enemies, selected=did)
+            self.assertEqual(alt["selected"], did)
+            # owned/pinned front slots identical
+            self.assertEqual([c["id"] for c in alt["slots"][:2]], owned)
+            self.assertTrue(all(c["owned"] for c in alt["slots"][:2]))
+            # remaining slots still 4, filled from the new direction with no duplicate
+            rest = [c["id"] for c in alt["slots"][2:]]
+            self.assertEqual(len(rest), 4)
+            self.assertEqual(len(rest), len(set(rest)))
+            self.assertFalse(engine.exclusive_conflict(owned + rest, ignore_duplicates=True))
+        # e.g. 탱커대응/기본추천 give different remaining slots
+        tank = self._opts("Jinx", owned_items=owned, enemies=enemies, selected="tank")
+        default = self._opts("Jinx", owned_items=owned, enemies=enemies, selected="default")
+        self.assertNotEqual([c["id"] for c in tank["slots"][2:]], [c["id"] for c in default["slots"][2:]])
+
+    def test_infer_build_type_from_already_bought_items(self):
+        s = self.store
+        self.assertEqual(situational.infer_build_type(s.champion("Garen"), [3084, 3083]), "tank")
+        self.assertEqual(situational.infer_build_type(s.champion("Garen"), [3046, 3031, 3036]), "crit")
+        self.assertIsNone(situational.infer_build_type(s.champion("Garen"), []))
+        self.assertIsNone(situational.infer_build_type(s.champion("Lux"), [3089]))  # no builds at all
+        self.assertIsNone(situational.infer_build_type(None, [3084]))
+        # the inferred build type feeds the dynamic build for an explicit default direction
+        rec = self._opts("Garen", owned_items=[3084, 3083], selected="default")
+        self.assertEqual(rec["build_type"], "tank")
+        self.assertEqual([c["id"] for c in rec["slots"][:2]], [3084, 3083])
+        # explicit build type (user pressed a build button) wins over inference
+        rec2 = self._opts("Garen", owned_items=[3084, 3083], build_type="crit", selected="default")
+        self.assertEqual(rec2["build_type"], "crit")
+
+    def test_unknown_owned_ids_and_components_are_ignored(self):
+        s = self.store
+        # 3006/1001 are real LoL item ids (boots/components) not in mayhem itemNames
+        self.assertNotIn(3006, s.item_names)
+        rec = self._opts("Jinx", owned_items=[3006, 1001, 3036])
+        self.assertEqual(rec["owned"], [3036])
+        self.assertEqual(rec["slots"][0]["id"], 3036)
+        ids = [c["id"] for c in rec["slots"]]
+        self.assertNotIn(3006, ids)
+        self.assertNotIn(1001, ids)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertTrue(all(i in s.item_names for i in ids))
+
+    def test_enemy_summary_and_ingame_tips(self):
+        s = self.store
+        enemies = [
+            _enemy(s, "Lux", 15, [3089, 6655, 3135], 9, 2, 4),
+            _enemy(s, "Xerath", 14, [4645, 6655], 6, 3, 5),
+            _enemy(s, "Leona", 14, [3110, 3075, 3143, 3068], 2, 2, 9),
+            _enemy(s, "DrMundo", 13, [3083, 3084, 3075, 3065], 3, 1, 6),
+        ]
+        rec = self._opts("Jinx", enemies=enemies, owned_items=[3036])
+        es = situational.enemy_summary(rec["threats"])
+        self.assertTrue(es["has_data"])
+        self.assertEqual(es["count"], 4)
+        self.assertGreater(es["ap_share"], es["ad_share"])
+        self.assertTrue(es["threats"])
+        self.assertEqual(es["top"]["name"], es["threats"][0]["name"])
+        text = "\n".join(es["lines"])
+        self.assertIn("피해 비중", text)
+        self.assertIn("잘 큰 위협", text)
+        self.assertIn("AP", text)
+        tips = situational.ingame_tips(
+            s, direction=rec, enemies_summary=es,
+            picks=[], owned_items=[3036],
+        )
+        self.assertTrue(1 <= len(tips) <= 3)
+        self.assertTrue(any("치감" in t or "보호막" in t or "AP" in t for t in tips))
+        self.assertTrue(any("다음 추천" in t for t in tips))
+        # no enemy data → waiting message, no crash
+        empty = situational.enemy_summary(None)
+        self.assertFalse(empty["has_data"])
+        self.assertIn("대기", empty["lines"][0])
+        tips2 = situational.ingame_tips(s, direction=rec, enemies_summary=empty, picks=[], owned_items=[])
+        self.assertTrue(tips2)
+        self.assertIn("게임이 시작되면", tips2[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
