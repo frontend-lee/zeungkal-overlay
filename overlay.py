@@ -267,6 +267,9 @@ ERROR_LOG_NAME = "overlay_error.log"
 _ERROR_LOG_MAX_BYTES = 512 * 1024
 STARTUP_LOG_NAME = "overlay_startup.log"
 _STARTUP_LOG_MAX_BYTES = 128 * 1024
+DETECT_LOG_NAME = "overlay_detect.log"
+_DETECT_LOG_MAX_BYTES = 256 * 1024
+_DETECT_LOG_MAX_LINES = 200
 DUPLICATE_NOTICE = "already running; activated existing instance"
 
 # Kept referenced for the whole process lifetime so faulthandler's file stays open.
@@ -298,6 +301,100 @@ def _startup_log(message: str) -> None:
             fh.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + message + "\n")
     except Exception:
         pass
+
+
+def _detect_log_path() -> Path:
+    return _app_dir() / DETECT_LOG_NAME
+
+
+def _detect_log(message: str) -> None:
+    """Append one concise recognition line to overlay_detect.log (rotated).
+
+    Only called when the recognition outcome changes (a card row appears,
+    rerolls, or a miss reason changes), so the file stays quiet during normal
+    play. Kept to the most recent ~200 lines / 256 KB. Never raises.
+    """
+    try:
+        path = _detect_log_path()
+        line = time.strftime("[%Y-%m-%d %H:%M:%S] ") + str(message).replace("\n", " ") + "\n"
+        try:
+            size = path.stat().st_size if path.exists() else 0
+        except OSError:
+            size = 0
+        if size + len(line.encode("utf-8")) > _DETECT_LOG_MAX_BYTES:
+            try:
+                old = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                path.write_text("\n".join(old[-100:]) + ("\n" if old else ""), encoding="utf-8")
+            except OSError:
+                pass
+        elif size > 32 * 1024:
+            try:
+                old = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if len(old) >= _DETECT_LOG_MAX_LINES:
+                    path.write_text(
+                        "\n".join(old[-(_DETECT_LOG_MAX_LINES - 1):]) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        pass
+
+
+def _detect_reason_text(diag: dict[str, Any]) -> str:
+    """Short Korean reason for the last missed recognition (diag stage)."""
+    stage = str(diag.get("stage") or "")
+    if stage == "no_row":
+        return "카드 줄 없음"
+    if stage == "icon_low":
+        weak = diag.get("weak") or []
+        scores = diag.get("scores") or []
+        if weak and scores:
+            try:
+                i = int(weak[0])
+                return f"아이콘 점수 미달 ({i + 1}/{len(scores)}장 {float(scores[i]):.2f})"
+            except (TypeError, ValueError, IndexError):
+                pass
+        return "아이콘 점수 미달"
+    if stage == "anvil":
+        kind = str(diag.get("anvil_kind") or "")
+        if kind == "no_reroll":
+            return "모루 필터(리롤 없음)"
+        if kind == "text":
+            return "모루/능력치 화면"
+        return "모루 필터"
+    if stage == "row_mismatch":
+        return "카드 위치 불일치"
+    if stage == "too_small":
+        return "화면 크기 부족"
+    if stage == "no_frame":
+        return "화면 없음"
+    if stage == "error":
+        return "인식 오류"
+    return "대기 중"
+
+
+def _detect_status_text(engine_short: str, diag: dict[str, Any]) -> str:
+    """One-line recent recognition status shown ONLY on the ⚙ 설정 page.
+
+    Examples: `OCR · 마지막 감지: 3장` / `OCR · 미감지: 모루 필터`.
+    Avoids wording the slim main view bans (Windows OCR / 인식 엔진 …).
+    """
+    eng = str(engine_short or "OCR")
+    stage = str(diag.get("stage") or "")
+    if stage == "ok":
+        n = int(diag.get("count") or 0)
+        extra = ""
+        try:
+            scores = [float(x) for x in (diag.get("scores") or [])]
+            if scores and min(scores) < 0.80:
+                extra = f" · 아이콘 {min(scores):.2f}"
+        except (TypeError, ValueError):
+            extra = ""
+        return f"{eng} · 마지막 감지: {n}장{extra}"
+    if not stage:
+        return f"{eng} · 대기 중"
+    return f"{eng} · 미감지: {_detect_reason_text(diag)}"
 
 
 def _print_duplicate_notice(headless: bool) -> None:
@@ -1563,6 +1660,7 @@ class CaptureWorker(QThread):
     picked = Signal(int)            # augment id inferred from clicking a card before close
     tooltip_detected = Signal(int)  # augment id recognised from the Tab-hold tooltip (#5)
     status = Signal(str)
+    detect_status = Signal(str)     # one-line recent recognition status (⚙ 설정 page only)
     monitor_info = Signal(dict)     # mss monitor rect (physical px)
 
     # Flicker protection: brief misses / single-frame partial matches never hide
@@ -1598,6 +1696,11 @@ class CaptureWorker(QThread):
         self._streak = 0
         self._miss_streak = 0
         self._miss_since: Optional[float] = None
+        # recognition diagnostics (overlay_detect.log + ⚙ 설정 status)
+        self._engine_short = "OCR"
+        self._status_text = ""
+        self._diag_log_key: Any = None
+        self._last_diag: dict[str, Any] = {}
 
     def stop(self) -> None:
         self._stop.set()
@@ -1744,6 +1847,68 @@ class CaptureWorker(QThread):
             return True
         return riot_api.is_game_process_running()
 
+    # -- recognition diagnostics ----------------------------------------------
+    def _emit_detect_status(self, text: str) -> None:
+        text = str(text or "")
+        if not text or text == self._status_text:
+            return
+        self._status_text = text
+        try:
+            self.detect_status.emit(text)
+        except Exception:
+            pass
+
+    def _diag_log_line(self, diag: dict[str, Any]) -> str:
+        stage = str(diag.get("stage") or "?")
+        try:
+            scores = [float(x) for x in (diag.get("scores") or [])]
+        except (TypeError, ValueError):
+            scores = []
+        sc = "/".join(f"{x:.2f}" for x in scores) if scores else "-"
+        ocr = [str(t or "-") for t in (diag.get("ocr_texts") or [])]
+        ocr_s = " | ".join(ocr) if ocr else "-"
+        if stage == "ok":
+            ids = diag.get("ids") or []
+            names: list[str] = []
+            for i in ids:
+                try:
+                    names.append(self.store.augment_name(int(i)) if i is not None else "?")
+                except Exception:
+                    names.append("?")
+            extra = ""
+            if diag.get("rescued"):
+                extra = f" · 아이콘 구조 {len(diag['rescued'])}장"
+            return (f"감지 {int(diag.get('count') or len(ids))}장 · {diag.get('method', '?')} · "
+                    f"점수 {sc} · {', '.join(names)}{extra} · ocr[{ocr_s}]")
+        extra = ""
+        if diag.get("weak"):
+            extra += f" weak={list(diag['weak'])}"
+        if diag.get("anvil_kind"):
+            extra += f" anvil={diag['anvil_kind']}"
+        if diag.get("error"):
+            extra += f" error={diag['error']}"
+        return f"미감지 · {stage} ({_detect_reason_text(diag)}) · 점수 {sc}{extra} · ocr[{ocr_s}]"
+
+    def _record_diag(self, diag: dict[str, Any], det: Optional[vision.Detection] = None) -> None:
+        """Record one frame's recognition outcome (status line + detect log)."""
+        diag = dict(diag or {})
+        self._last_diag = diag
+        self._emit_detect_status(_detect_status_text(self._engine_short, diag))
+        stage = str(diag.get("stage") or "")
+        try:
+            ids_key = tuple(diag.get("ids") or ())
+        except TypeError:
+            ids_key = ()
+        key = (
+            stage, diag.get("count"), ids_key,
+            tuple(diag.get("weak") or ()), str(diag.get("anvil_kind") or ""),
+            str(diag.get("error") or ""),
+        )
+        if key == self._diag_log_key:
+            return
+        self._diag_log_key = key
+        _detect_log(self._diag_log_line(diag))
+
     def _poll_card_click(self) -> None:
         if not self._last_rects:
             self._prev_lbutton = False
@@ -1774,11 +1939,14 @@ class CaptureWorker(QThread):
                 ocr_reason = "" if ocr.is_available() else ocr.status_reason()
             if ocr is not None and ocr.is_available():
                 self._ocr_label = "Windows OCR + 아이콘 보조"
+                self._engine_short = "OCR"
             else:
                 self._ocr_label = "아이콘 매칭 (Windows OCR 미지원)"
+                self._engine_short = "아이콘"
                 if ocr_reason:
                     self._ocr_reason = ocr_reason
             self.status.emit(f"인식 엔진: {self._ocr_label}")
+            self._emit_detect_status(_detect_status_text(self._engine_short, {}))
             grabber = vision.ScreenGrabber(self.monitor, self.roi)
             mons = grabber.monitors()
             idx = self.monitor if (0 < self.monitor < len(mons)) else (1 if len(mons) > 1 else 0)
@@ -1807,8 +1975,11 @@ class CaptureWorker(QThread):
                 if last_none != "no_game":
                     last_none = "no_game"
                     self.status.emit(f"LoL 게임 대기 중 (게임 시작 시 자동 동작) · {self._ocr_label}")
+                    self._emit_detect_status(f"{self._engine_short} · 대기 중")
+                    self._diag_log_key = None
                 self._sleep(1.0, poll_click=False)
                 continue
+            diag: dict[str, Any] = {}
             try:
                 reg = grabber.region()
                 img = grabber.grab()
@@ -1817,11 +1988,17 @@ class CaptureWorker(QThread):
                     origin=(int(reg["left"]), int(reg["top"])),
                     ocr_engine=ocr, augment_names=all_names,
                     in_offer_round=bool(self._had_cards),
+                    diag=diag,
                 )
             except Exception as e:
+                self._record_diag({"stage": "error", "error": str(e)}, None)
                 self.status.emit(f"캡처 오류: {e}")
                 self._sleep(1.5, poll_click=False)
                 continue
+            try:
+                self._record_diag(diag, det)
+            except Exception:
+                pass
             try:
                 self._poll_tab_tooltip(img, reg, ocr, all_names)
             except Exception:
@@ -1915,6 +2092,7 @@ class LiveGameWorker(QThread):
         last_pushed_sig: Any = None
         last_attempt = 0.0
         last_fail_emit = 0.0
+        last_in_game = False
         self._started_once = True
         while not self._stop.is_set():
             info: Optional[dict[str, Any]] = None
@@ -1922,13 +2100,23 @@ class LiveGameWorker(QThread):
                 info = riot_api.fetch_live_game(store=self._store)
             except Exception:
                 info = None
+            if info is None and last_in_game:
+                # one transient Live Client timeout (lag spike / loading) must
+                # not look like game end and reset the round: retry once first
+                time.sleep(0.35)
+                try:
+                    info = riot_api.fetch_live_game(store=self._store)
+                except Exception:
+                    info = None
             if info:
+                last_in_game = True
                 try:
                     self.live.emit(info)
                 except Exception:
                     pass
                 poll = 2.0
             else:
+                last_in_game = False
                 payload: dict[str, Any] = {"in_game": False, "lcu": False, "champ_select_champion": None}
                 linfo = None
                 try:
@@ -5442,6 +5630,12 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         st_title = QLabel("설정")
         st_title.setObjectName("sectionTitle")
         stl.addWidget(st_title)
+        # tiny 1-line recent recognition status — lives ONLY on this hidden
+        # ⚙ 설정 page (never added to the in-game view)
+        self.detect_status_label = QLabel("최근 인식: 대기 중")
+        self.detect_status_label.setObjectName("ingameDim")
+        self.detect_status_label.setToolTip("최근 화면 인식 결과 (자세한 기록: overlay_detect.log)")
+        stl.addWidget(self.detect_status_label)
 
         # --- 조우자 (2컬럼 선택, 기본은 자동) ---
         enc_card = QFrame()
@@ -6624,6 +6818,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.capture_worker.picked.connect(self._on_auto_picked)
         self.capture_worker.tooltip_detected.connect(self._on_tooltip_picked)
         self.capture_worker.status.connect(self.on_capture_status)
+        self.capture_worker.detect_status.connect(self.on_detect_status)
         self.capture_worker.monitor_info.connect(self.apply_monitor)
         self.capture_worker.set_picked(self.state.get("picks") or [])
         self.capture_worker.set_summoner_name(str((self.live_info or {}).get("summoner_name") or ""))
@@ -6648,6 +6843,15 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         if str(text).startswith("인식 엔진:"):
             self.ocr_status = str(text).split(":", 1)[1].strip() or self.ocr_status
             self._render_header()
+
+    def on_detect_status(self, text: str) -> None:
+        """CaptureWorker's recent recognition status → the ⚙ 설정 1-line label."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        lbl = getattr(self, "detect_status_label", None)
+        if lbl is not None:
+            lbl.setText(text)
 
     # -- detection handling ---------------------------------------------------
     def _resolve_detection(self, det: vision.Detection) -> tuple[list[int], list[vision.CardMatch]]:

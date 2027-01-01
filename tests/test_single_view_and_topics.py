@@ -8,7 +8,9 @@ on game start/end (and F10), and the 4 grouped enemy-composition topics.
 from __future__ import annotations
 
 import os
+import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -636,6 +638,164 @@ class SingleViewAndTopicTests(unittest.TestCase):
         joined = "\n".join(labels + texts)
         for bad in filler:
             self.assertNotIn(bad, joined)
+
+    # ------------------------------------------- compact synergy chips (+n)/(-n)
+    BANNED_CHIP = ("시너지", "역시너지", "단계", "→", "↗", "↘", "↑", "↓", "▲", "▼", "↔")
+
+    def _synergy_pairs(self):
+        s = self.store
+        syn = anti = None
+        for a in s.listed_augments:
+            aid = int(a["id"])
+            groups = s.synergy.get(aid) or []
+            if syn is None and groups and groups[0]:
+                b = next((int(x) for x in groups[0] if int(x) != aid and int(x) in s.augment_by_id), None)
+                if b is not None:
+                    syn = (aid, b)
+            if anti is None:
+                for gi in (2, 3):
+                    if gi < len(groups) and groups[gi]:
+                        b = next((int(x) for x in groups[gi] if int(x) != aid and int(x) in s.augment_by_id), None)
+                        if b is not None:
+                            anti = (aid, b, gi)
+                            break
+            if syn and anti:
+                break
+        return syn, anti
+
+    def test_synergy_chips_are_compact_with_green_red_badges_only(self):
+        syn, anti = self._synergy_pairs()
+        self.assertIsNotNone(syn, "no synergy pair in data")
+        w = self._window()
+        self._start_game(w, champion="Garen")
+        ing = w.ingame_view
+
+        # green synergy chip: `A · B (+2)` — colour alone says 시너지
+        aid, bid = syn
+        w.add_pick(aid, notify=False)
+        w.add_pick(bid, notify=False)
+        self._pump()
+        chips = ing.synergy_row.findChildren(QLabel)
+        self.assertTrue(chips)
+        syn_chips = [c for c in chips if c.objectName() == "synergyChip"]
+        self.assertTrue(syn_chips, [(c.objectName(), c.text()) for c in chips])
+        expected = f"{self.store.augment_name(aid)} · {self.store.augment_name(bid)} (+2)"
+        self.assertIn(expected, [c.text() for c in syn_chips])
+        for c in chips:
+            self.assertRegex(c.text(), r"^.+ · .+ \((\+|-)\d\)$", c.text())
+            for banned in self.BANNED_CHIP:
+                self.assertNotIn(banned, c.text(), c.text())
+
+        # red anti-synergy chip: `A · B (-1|-2)`
+        if anti is not None:
+            w.clear_picks()
+            self._pump()
+            aid2, bid2, gi = anti
+            w.add_pick(aid2, notify=False)
+            w.add_pick(bid2, notify=False)
+            self._pump()
+            chips2 = ing.synergy_row.findChildren(QLabel)
+            anti_chips = [c for c in chips2 if c.objectName() == "antiChip"]
+            self.assertTrue(anti_chips, [(c.objectName(), c.text()) for c in chips2])
+            steps = "(-1)" if gi == 2 else "(-2)"
+            self.assertIn(f"{self.store.augment_name(aid2)} · {self.store.augment_name(bid2)} {steps}",
+                          [c.text() for c in anti_chips])
+            for c in chips2:
+                self.assertRegex(c.text(), r"^.+ · .+ \((\+|-)\d\)$", c.text())
+                for banned in self.BANNED_CHIP:
+                    self.assertNotIn(banned, c.text(), c.text())
+
+        # the in-game view never spells out 시너지/역시너지 or arrows anywhere
+        joined = "\n".join(l.text() + "\n" + l.toolTip() for l in ing.findChildren(QLabel))
+        for banned in ("시너지", "역시너지", "↗", "↘", "↑", "↓", "▲", "▼"):
+            self.assertNotIn(banned, joined, banned)
+
+    # ------------------------------------- ⚙ 설정-only recognition status line
+    def test_detect_status_line_lives_only_on_settings_page(self):
+        w = self._window()
+        self.assertTrue(hasattr(w, "detect_status_label"))
+        ing = w.ingame_view
+        settings = w.page_stack.widget(1).widget()
+        self.assertIn(w.detect_status_label, settings.findChildren(QLabel))
+        self.assertNotIn(w.detect_status_label, ing.findChildren(QLabel))
+        w.on_detect_status("OCR · 마지막 감지: 3장")
+        self._pump()
+        self.assertEqual(w.detect_status_label.text(), "OCR · 마지막 감지: 3장")
+        main_texts = [l.text() for l in ing.findChildren(QLabel)]
+        self.assertNotIn("OCR · 마지막 감지: 3장", main_texts)
+        w.on_detect_status("")
+        self.assertEqual(w.detect_status_label.text(), "OCR · 마지막 감지: 3장")
+
+    def test_capture_worker_records_status_and_rotated_detect_log(self):
+        w = self._window()
+        worker = overlay.CaptureWorker(self.store)
+        worker._engine_short = "OCR"
+        got = []
+        worker.detect_status.connect(lambda t: got.append(t))
+        pool = [int(x) for x in self.store.pool_for_rarity(2)[:3]]
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "overlay_detect.log"
+            with mock.patch.object(overlay, "_detect_log_path", lambda: log_path):
+                # success frame → status line + one log line
+                ok_diag = {"stage": "ok", "count": 3, "method": "win_ocr+icon",
+                           "scores": [0.95, 0.91, 0.88], "ids": pool,
+                           "ocr_texts": [self.store.augment_name(pool[0]), "", ""]}
+                worker._record_diag(ok_diag)
+                self.assertEqual(got[-1], "OCR · 마지막 감지: 3장")
+                # same outcome again → no duplicate status/log signal
+                n_lines = len(log_path.read_text(encoding="utf-8").splitlines())
+                worker._record_diag(dict(ok_diag))
+                self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), n_lines)
+                # miss reasons update the same 1-line status + log
+                worker._record_diag({"stage": "anvil", "anvil_kind": "text", "scores": [0.9, 0.9, 0.9]})
+                self.assertEqual(got[-1], "OCR · 미감지: 모루/능력치 화면")
+                worker._record_diag({"stage": "icon_low", "weak": [1], "scores": [0.93, 0.31, 0.9]})
+                self.assertEqual(got[-1], "OCR · 미감지: 아이콘 점수 미달 (2/3장 0.31)")
+                worker._record_diag({"stage": "no_row"})
+                self.assertEqual(got[-1], "OCR · 미감지: 카드 줄 없음")
+                worker._record_diag({"stage": "error", "error": "boom"})
+                self.assertEqual(got[-1], "OCR · 미감지: 인식 오류")
+                text = log_path.read_text(encoding="utf-8")
+                self.assertIn("감지 3장", text)
+                self.assertIn("anvil=text", text)
+                self.assertIn("weak=[1]", text)
+                self.assertIn("no_row", text)
+                self.assertIn("error=boom", text)
+                self.assertLessEqual(len(text.splitlines()), 10)
+                # rotation keeps only the most recent ~200 lines
+                for i in range(260):
+                    overlay._detect_log(f"line-{i:03d} " + "x" * 180)
+                lines = log_path.read_text(encoding="utf-8").splitlines()
+                self.assertLessEqual(len(lines), 200)
+                self.assertIn("line-259", lines[-1])
+            # no mock target → CaptureWorker still never raises on a bad path
+            with mock.patch.object(overlay, "_detect_log_path", lambda: Path(td) / "no" / "dir" / "x.log"):
+                worker._record_diag({"stage": "no_row"})
+        # settings label reacts to the signal through the ControlWindow slot
+        w.on_detect_status(got[-1])
+        self.assertEqual(w.detect_status_label.text(), got[-1])
+
+    def test_unresolved_minus_one_card_still_shows_card_overlay_fallback(self):
+        from tests.test_overlay_smoke import _fake_detection
+        w = self._window()
+        w.choose_encounter("none")
+        w.choose_champion("Garen")
+        self._pump()
+        pool = [int(x) for x in self.store.pool_for_rarity(2)]
+        picked = pool[0]
+        w.add_pick(picked, notify=False)
+        det = _fake_detection(pool[1:4], store=self.store)
+        # card 0 unresolved: only candidate is already picked → id -1
+        det.cards[0].augment_id = None
+        det.cards[0].candidates = [picked]
+        ids, unresolved = w._resolve_detection(det)
+        self.assertEqual(ids[0], -1)
+        self.assertTrue(unresolved)
+        w.on_detected(det)
+        self._pump()
+        # CardOverlayWindow fallback badges must still appear for every card
+        self.assertEqual(len(w.card_overlay.entries), 3)
+        self.assertEqual(len(w.card_overlay.layout_records), 3)
 
 
 if __name__ == "__main__":

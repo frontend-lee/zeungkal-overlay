@@ -421,15 +421,19 @@ class ReasonAndItemSetTests(unittest.TestCase):
         )
         self.assertEqual(len(rs), 1)
         self.assertEqual(rs[0]["kind"], engine.REASON_SYNERGY)
-        self.assertEqual(rs[0]["text"], "이미 고른 '증강셋', '증강넷' 증강과 시너지가 좋아요.")
+        self.assertEqual(rs[0]["text"], "이미 고른 '증강셋', '증강넷' 증강 (+3)")
         rs = engine.card_reasons(s, aug_id=5, tier="C", pick_deltas=[(7, 1)])
         self.assertEqual(rs[0]["kind"], engine.REASON_ANTI)
-        self.assertEqual(rs[0]["text"], "이미 고른 '증강칠' 증강과 시너지가 안 좋아요.")
+        self.assertEqual(rs[0]["text"], "이미 고른 '증강칠' 증강 (-1)")
         # both directions together
         rs = engine.card_reasons(s, aug_id=5, tier="B", pick_deltas=[(3, -2), (7, 1)])
         self.assertEqual([r["kind"] for r in rs], [engine.REASON_SYNERGY, engine.REASON_ANTI])
-        self.assertIn("시너지가 좋아요", rs[0]["text"])
-        self.assertIn("시너지가 안 좋아요", rs[1]["text"])
+        self.assertIn("(+2)", rs[0]["text"])
+        self.assertIn("(-1)", rs[1]["text"])
+        # colour badge already says synergy/anti: no word / arrow / '단계' left
+        for r in rs:
+            for banned in ("시너지", "역시너지", "단계", "→", "↗", "↘", "↑", "↓", "▲", "▼"):
+                self.assertNotIn(banned, r["text"], r["text"])
 
     def test_build_fit_reason_lines(self):
         s = self._FakeStore()
@@ -968,7 +972,7 @@ class RealDataTests(unittest.TestCase):
         card = next(c for c in view["cards"] if c["id"] == a_id)
         syn = [r for r in card["reasons"] if r["kind"] == engine.REASON_SYNERGY]
         self.assertEqual(len(syn), 1, card["reasons"])
-        self.assertEqual(syn[0]["text"], f"이미 고른 '{s.augment_name(p_id)}' 증강과 시너지가 좋아요.")
+        self.assertEqual(syn[0]["text"], f"이미 고른 '{s.augment_name(p_id)}' 증강 (+2)")
         # per-pick deltas exposed with the real bucket value
         self.assertIn([int(p_id), -2], card["pick_deltas"])
 

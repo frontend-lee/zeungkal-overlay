@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 import engine  # noqa: E402
 import vision  # noqa: E402
+import win_ocr  # noqa: E402
 
 DATA_PATH = ROOT / "data" / "mayhem_data.json"
 
@@ -363,6 +364,166 @@ class VisionTests(unittest.TestCase):
         self.assertIsNotNone(det2)
         self.assertEqual(det2.ids(), ids)
         self.assertFalse(vision.has_reroll_buttons(det2.cards))
+
+    # -- recognition-rate regressions --------------------------------------
+    def test_bright_card_interior_still_finds_the_row(self):
+        """A bright/busy card interior (prism glow, artwork) must not hide the border."""
+        ids = self.unique[:3]
+        width, height = 1920, 1080
+        unit = height / 720.0
+        arr = vision.make_synthetic_screen(self.store, ids, width=width, height=height)
+        bright = arr.copy()
+        for i in range(3):
+            cx = width / 2.0 + (i - 1) * 236.4 * unit
+            x0 = int(cx - 90 * unit)
+            y0 = int(height * 0.57 - 140 * unit)
+            region = bright[y0:y0 + int(280 * unit), x0:x0 + int(180 * unit)].astype(np.int16)
+            bright[y0:y0 + int(280 * unit), x0:x0 + int(180 * unit)] = np.clip(region + 90, 0, 255).astype(np.uint8)
+        det = self.detect(bright)
+        self.assertIsNotNone(det, "bright card interior must still detect")
+        self.assertEqual(det.ids(), ids)
+
+    def test_one_hovered_scaled_card_does_not_drop_the_row(self):
+        """One card scaled/shifted (hover/animation) must not lose the other cards."""
+        from PIL import Image
+
+        ids = self.unique[:3]
+        width, height = 1920, 1080
+        unit = height / 720.0
+        arr = vision.make_synthetic_screen(self.store, ids, width=width, height=height)
+        img = Image.fromarray(arr)
+        cx = width / 2.0 - 236.4 * unit
+        cy = height * 0.57
+        w, h = int(200 * unit), int(338 * unit)
+        crop = img.crop((int(cx - w / 2), int(cy - h / 2), int(cx + w / 2), int(cy + h / 2)))
+        crop = crop.resize((int(w * 1.08), int(h * 1.08)), Image.BILINEAR)
+        img.paste(crop, (int(cx - w * 1.08 / 2), int(cy - h * 1.08 / 2 - 12)))
+        det = self.detect(np.asarray(img))
+        self.assertIsNotNone(det, "one deviating card must not drop the whole row")
+        self.assertEqual(det.count, 3)
+        # the two untouched cards resolve exactly
+        self.assertEqual(det.ids()[1:], ids[1:])
+
+    def test_ultrawide_and_dpi_scaled_resolutions(self):
+        for (w, h, n, sc) in (
+            (3440, 1440, 3, 1.0), (3440, 1440, 4, 1.0),
+            (3840, 2160, 3, 1.0), (2560, 1440, 4, 1.0),
+            (2400, 1350, 3, 1.0),   # 1920x1080 @ 125% DPI capture
+            (1536, 864, 3, 1.0),    # 1920x1080 @ 150% effective
+            (1920, 1080, 3, 0.85), (1920, 1080, 4, 1.15),
+        ):
+            ids = self.unique[:n]
+            arr = vision.make_synthetic_screen(self.store, ids, width=w, height=h, scale=sc)
+            diag = {}
+            det = vision.detect_cards(arr, self.bank, text_matcher=None, diag=diag)
+            self.assertIsNotNone(det, f"{w}x{h} n={n} sc={sc} diag={diag}")
+            self.assertEqual(det.ids(), ids, f"{w}x{h} n={n} sc={sc}")
+            self.assertEqual(det.count, n)
+
+    def test_occluded_icon_is_rescued_by_ocr_name_instead_of_dropping_row(self):
+        ids = self.unique[3:7]
+        width, height = 2560, 1440
+        unit = height / 720.0
+        arr = vision.make_synthetic_screen(self.store, ids, width=width, height=height).copy()
+        # wipe card index 2's icon art (glow / animation frame)
+        cx = width / 2.0 + (2 - 1.5) * 236.4 * unit
+        cy = height * 0.57 - vision.ICON_CENTER_ABOVE_NAME * unit
+        art = int(vision.ICON_ART_REF * unit)
+        x0, y0 = int(cx - art / 2), int(cy - art / 2)
+        arr[y0:y0 + art, x0:x0 + art] = 200
+
+        class _Ocr:
+            def __init__(self, texts):
+                self.texts = list(texts)
+
+            def is_available(self):
+                return True
+
+            def recognize_name_crops(self, crops):
+                return list(self.texts)
+
+        # no OCR text → the weak card fails the icon bar with a clear reason
+        diag = {}
+        det = vision.detect_cards(arr, self.bank, augment_names=self._candidate_names(),
+                                  ocr_engine=_Ocr([""] * 4), diag=diag)
+        self.assertIsNone(det)
+        self.assertEqual(diag.get("stage"), "icon_low")
+        self.assertEqual(diag.get("weak"), [2])
+        self.assertLess(diag["scores"][2], 0.55)
+
+        # a typo'd OCR title for the occluded card rescues the whole 4-card row
+        name = self.store.augment_name(ids[2])
+        typo = name[:-1] + "궁"
+        diag2 = {}
+        det2 = vision.detect_cards(
+            arr, self.bank, augment_names=self._candidate_names(),
+            ocr_engine=_Ocr(["", "", typo, ""]), diag=diag2,
+        )
+        self.assertIsNotNone(det2, diag2)
+        self.assertEqual(det2.ids(), ids)
+        self.assertEqual(diag2.get("stage"), "ok")
+        self.assertEqual(diag2.get("rescued"), [2])
+        self.assertEqual(det2.cards[2].method, "win_ocr")
+
+    def test_single_weak_stat_misread_is_not_an_anvil_screen(self):
+        names = self._candidate_names()
+        ids = self.unique[:3]
+        # one card reads a bare stat word (OCR typo), the other two read real names
+        cards = [
+            self._fake_card(ids[0], ocr_text="방어력", has_reroll=False, augment_id=ids[0]),
+            self._fake_card(ids[1], ocr_text=self.store.augment_name(ids[1]), has_reroll=False, augment_id=ids[1]),
+            self._fake_card(ids[2], ocr_text=self.store.augment_name(ids[2]), has_reroll=False, augment_id=ids[2]),
+        ]
+        kept = vision.filter_anvil_cards(cards, names)
+        self.assertEqual([c.augment_id for c in kept], ids)
+        # all three bare stat words → real anvil row
+        weak = [self._fake_card(a, ocr_text="방어력", has_reroll=False, augment_id=a) for a in ids]
+        self.assertEqual(vision.filter_anvil_cards(weak, names), [])
+        # a real stat-word augment name with a 1-syllable OCR typo must stay
+        stat_aug = next((a for a in self.store.listed_augments
+                         if "능력치" in str(a["name"]) and len(win_ocr.normalize_name(a["name"])) >= 5), None)
+        if stat_aug is not None:
+            norm = win_ocr.normalize_name(str(stat_aug["name"]))
+            typo = norm[:-1] + ("허" if norm[-1] != "허" else "하")
+            card = self._fake_card(int(stat_aug["id"]), ocr_text=typo, has_reroll=False,
+                                   augment_id=int(stat_aug["id"]))
+            self.assertTrue(vision.is_anvil_text(typo), typo)
+            self.assertFalse(vision.is_anvil_card(card, vision._candidate_name_norms(names)),
+                             (stat_aug["name"], typo))
+            kept_stat = vision.filter_anvil_cards([card], names)
+            self.assertEqual([c.augment_id for c in kept_stat], [int(stat_aug["id"])])
+
+    def test_detect_diag_reports_stage_for_misses_and_success(self):
+        diag = {}
+        self.assertIsNone(vision.detect_cards(np.full((1080, 1920, 3), 20, dtype=np.uint8),
+                                              self.bank, diag=diag))
+        self.assertEqual(diag.get("stage"), "no_row")
+
+        class _Ocr:
+            def __init__(self, texts):
+                self.texts = list(texts)
+
+            def is_available(self):
+                return True
+
+            def recognize_name_crops(self, crops):
+                return list(self.texts)
+
+        ids = self.unique[:3]
+        arr = vision.make_synthetic_screen(self.store, ids, width=1920, height=1080)
+        diag2 = {}
+        det = vision.detect_cards(arr, self.bank, augment_names=self._candidate_names(),
+                                  ocr_engine=_Ocr(["공격력 +4", "체력 +50", "능력치 모루"]), diag=diag2)
+        self.assertIsNone(det)
+        self.assertEqual(diag2.get("stage"), "anvil")
+        self.assertEqual(diag2.get("anvil_kind"), "text")
+
+        diag3 = {}
+        det3 = vision.detect_cards(arr, self.bank, text_matcher=None, diag=diag3)
+        self.assertIsNotNone(det3)
+        self.assertEqual(diag3.get("stage"), "ok")
+        self.assertEqual(diag3.get("count"), 3)
+        self.assertEqual(diag3.get("ids"), ids)
 
 
 if __name__ == "__main__":

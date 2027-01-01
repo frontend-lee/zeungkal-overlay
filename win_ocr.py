@@ -32,6 +32,9 @@ from PIL import Image, ImageFilter, ImageOps
 ICON_BONUS = 0.15
 # Minimum name similarity accepted by `match_augment_name`.
 DEFAULT_MIN_SCORE = 0.52
+# Per-crop OCR call timeout (seconds): a hung WinRT call must never freeze the
+# capture thread; the crop just returns "" and the icon/text fallback runs.
+RECOGNIZE_TIMEOUT_SEC = 2.0
 
 KOREAN_LANG = "ko"
 KOREAN_OCR_HINT = (
@@ -42,28 +45,39 @@ KOREAN_OCR_HINT = (
 # Keep Hangul syllables, ASCII letters and digits; drop spaces/punctuation
 # (·, :, !, ?, quotes, commas, newlines ...) that OCR may add or miss.
 _NON_WORD_RE = re.compile(r"[^0-9a-z\uac00-\ud7a3]+")
+# Glyphs OCR regularly swaps inside Latin/digit fragments (RISE → R1SE, 0 ↔ O,
+# I ↔ l). Folding both the OCR text and the candidate name keeps them equal.
+_CONFUSABLE_TRANS = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l"})
 
 
-# ---------------------------------------------------------------------------
-# Text normalisation + fuzzy matching
-# ---------------------------------------------------------------------------
+def _hangul_jamo(norm: str) -> str:
+    """Split Hangul syllables into conjoining jamo (NFD) for finer comparison."""
+    return unicodedata.normalize("NFD", norm)
 
 
 def normalize_name(text: str) -> str:
     """Normalise a Korean/English augment name for tolerant comparison."""
     if not text:
         return ""
-    s = unicodedata.normalize("NFKC", str(text)).lower()
+    s = unicodedata.normalize("NFKC", str(text)).lower().translate(_CONFUSABLE_TRANS)
     return _NON_WORD_RE.sub("", s)
 
 
 def name_similarity(norm_text: str, norm_name: str) -> float:
-    """Similarity 0..1 between two already-normalised names."""
+    """Similarity 0..1 between two already-normalised names.
+
+    Combines syllable-level SequenceMatcher with a Hangul jamo-level ratio so
+    one misread syllable (어↔여, a dropped 받침) still scores high instead of
+    counting as a completely different character, plus substring containment
+    for truncated OCR text.
+    """
     if not norm_text or not norm_name:
         return 0.0
     if norm_text == norm_name:
         return 1.0
-    ratio = SequenceMatcher(None, norm_text, norm_name).ratio()
+    syl_ratio = SequenceMatcher(None, norm_text, norm_name).ratio()
+    jamo_ratio = SequenceMatcher(None, _hangul_jamo(norm_text), _hangul_jamo(norm_name)).ratio()
+    ratio = max(syl_ratio, 0.5 * syl_ratio + 0.5 * jamo_ratio)
     if norm_text in norm_name or norm_name in norm_text:
         short, long = sorted((len(norm_text), len(norm_name)))
         # Substring containment: strong signal, scaled by how much of the
@@ -450,7 +464,15 @@ class WinOcrEngine:
                 continue
             try:
                 bitmap = await self._software_bitmap(img)
-                result = await self._engine.recognize_async(bitmap)
+                timeout = float(RECOGNIZE_TIMEOUT_SEC or 0.0)
+
+                async def _call(bm=bitmap):
+                    return await self._engine.recognize_async(bm)
+
+                if timeout > 0:
+                    result = await asyncio.wait_for(_call(), timeout=timeout)
+                else:
+                    result = await _call()
                 out.append(_ocr_result_text(result))
             except Exception:
                 out.append("")

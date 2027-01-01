@@ -1160,8 +1160,8 @@ def _build_view(store: DataStore, builds: list[dict[str, Any]]) -> dict[str, Any
 # Human-readable reason lines (shown below each augment card)
 # ---------------------------------------------------------------------------
 
-REASON_SYNERGY = "synergy"        # 'A'와 시너지가 좋아요
-REASON_ANTI = "anti"              # 'B'와 시너지가 안 좋아요
+REASON_SYNERGY = "synergy"        # 이미 고른 'A' 증강 (+2) — 초록 배지가 시너지를 뜻함
+REASON_ANTI = "anti"              # 이미 고른 'B' 증강 (-1) — 빨강 배지가 역시너지를 뜻함
 REASON_FIT = "fit"                # 빌드에 잘 맞아요
 REASON_FIT_BAD = "fit_bad"        # 빌드와 안 맞아요
 REASON_ITEM = "item"              # 고정템: 강철심장
@@ -1212,8 +1212,8 @@ def card_reasons(
     """Short Korean reason lines for one offered augment card.
 
     One concise sentence per reason, with no tier-shift arithmetic tails:
-    * positive synergy: `이미 고른 'A', 'B' 증강과 시너지가 좋아요.`
-    * negative synergy: `이미 고른 'C' 증강과 시너지가 안 좋아요.`
+    * positive synergy: `이미 고른 'A', 'B' 증강 (+2)` (green badge = synergy)
+    * negative synergy: `이미 고른 'C' 증강 (-1)` (red badge = anti-synergy)
     * selected build type: `선택한 탱커 빌드에 잘 맞아요.` / `...와 안 맞아요.`
     * fixed items: `이 증강을 고르면 아이템명 아이템을 함께 올려요.`
     * risky high-roll pick: `다음 증강에서 'A', 'B' 같은 짝이 뜨면 최대 S티어예요.`
@@ -1249,15 +1249,17 @@ def card_reasons(
     bad = [(p, d) for p, d in deltas if d > 0]
     if good:
         names = [store.augment_name(p) for p, _ in good]
+        shift = sum(-d for _, d in good)
         reasons.append({
             "kind": REASON_SYNERGY,
-            "text": f"이미 고른 {_quoted(names)} 증강과 시너지가 좋아요.",
+            "text": f"이미 고른 {_quoted(names)} 증강 (+{shift})",
         })
     if bad:
         names = [store.augment_name(p) for p, _ in bad]
+        shift = sum(d for _, d in bad)
         reasons.append({
             "kind": REASON_ANTI,
-            "text": f"이미 고른 {_quoted(names)} 증강과 시너지가 안 좋아요.",
+            "text": f"이미 고른 {_quoted(names)} 증강 (-{shift})",
         })
 
     if build_type and build_fit:
@@ -1308,11 +1310,13 @@ def card_reasons(
 
 
 def augment_synergy_summary(store: DataStore, picks: Iterable[int]) -> list[dict[str, Any]]:
-    """Short Korean lines describing synergies between the already picked augments.
+    """Short chip labels for synergies between the already picked augments.
 
-    A pair earns `시너지` when the second augment sits in one of the first's
-    tier-up synergy groups (group index 0 or 1 of `store.synergy`) and
-    `역시너지` when it sits in a tier-down group (index 2 or 3). Each pair is
+    A pair is a `synergy` (green chip) when the second augment sits in one of
+    the first's tier-up groups (group index 0 or 1 of `store.synergy`) and an
+    `anti` (red chip) when it sits in a tier-down group (index 2 or 3). The
+    chip text carries only the pair and the compact step badge — the colour
+    already says synergy/anti: `A · B (+2)` / `A · B (-1)`. Each pair is
     reported once, ordered by discovery order of the picks.
     """
     ids: list[int] = []
@@ -1333,15 +1337,16 @@ def augment_synergy_summary(store: DataStore, picks: Iterable[int]) -> list[dict
                     idx = gi
                     break
             if idx == 0:
-                kind, text = "synergy", f"{store.augment_name(a)} + {store.augment_name(b)} → 시너지 (+2단계)"
+                kind, steps = "synergy", "(+2)"
             elif idx == 1:
-                kind, text = "synergy", f"{store.augment_name(a)} + {store.augment_name(b)} → 시너지 (+1단계)"
+                kind, steps = "synergy", "(+1)"
             elif idx == 2:
-                kind, text = "anti", f"{store.augment_name(a)} + {store.augment_name(b)} → 역시너지 (-1단계)"
+                kind, steps = "anti", "(-1)"
             elif idx == 3:
-                kind, text = "anti", f"{store.augment_name(a)} + {store.augment_name(b)} → 역시너지 (-2단계)"
+                kind, steps = "anti", "(-2)"
             else:
                 continue
+            text = f"{store.augment_name(a)} · {store.augment_name(b)} {steps}"
             out.append({"a": a, "b": b, "kind": kind, "text": text})
     return out
 

@@ -69,6 +69,10 @@ OCR_NAME_PAD_TOP = 12.0
 OCR_NAME_PAD_BOTTOM = 24.0
 OCR_OVERRIDE_MIN_SCORE = 0.70     # non-icon candidate (OCR overrules icon match)
 OCR_OVERRIDE_MIN_MARGIN = 0.06
+# When the icon match itself is below the accept bar (occluded / mid-animation
+# card), the name text is the only signal left, so a slightly lower text score
+# is enough to rescue the card instead of dropping the whole row.
+OCR_WEAK_ICON_OVERRIDE_MIN_SCORE = 0.60
 
 REROLL_BOX_DY = 293.0            # 97 + 196 below the icon centre
 REROLL_BOX_W = 36.0
@@ -93,6 +97,12 @@ CONFIDENT_ICON_SCORE = 0.85       # legacy confident-icon bar (kept for referenc
 # is rejected then. A row already showing on screen (in_offer_round) is kept
 # whenever at least one card matched an augment icon.
 ANVIL_NO_REROLL_ICON_MIN = 0.65
+# Bare stat wording without a number ('방어력', '강인함') only counts as an
+# anvil card when it barely resembles any real augment name. A real augment
+# whose name contains a stat word (e.g. '능력치 더하기') read with a small OCR
+# typo has similarity well above this and must not be rejected as an anvil
+# screen (previously 0.85 dropped the whole augment row).
+ANVIL_BARE_TEXT_SIM = 0.72
 
 MATCH_VEC = 24
 CARD_STEPS = (245.3, 236.4)      # card centre spacing at scale 1.0
@@ -422,10 +432,27 @@ def _range_mean(pref: np.ndarray, x0, x1):
 
 
 def _edge_curve(pref: np.ndarray, cx, s: float):
+    """Bright card-border strength at `cx` (higher = stronger card edge).
+
+    Three complementary border contrasts are combined with max() so a busy or
+    bright card interior (prismatic glow, artwork) or a bright backdrop never
+    hides the card border:
+      * border vs the wide card interior (original heuristic)
+      * border vs the narrow strips just inside the border
+      * border vs the backdrop just outside the card
+    """
     left = _range_mean(pref, cx - 106.0 * s, cx - 94.0 * s)
     right = _range_mean(pref, cx + 94.0 * s, cx + 106.0 * s)
+    border = np.minimum(left, right)
     inner = _range_mean(pref, cx - 72.0 * s, cx + 72.0 * s)
-    return np.minimum(left, right) - 1.5 * inner
+    near_l = _range_mean(pref, cx - 90.0 * s, cx - 78.0 * s)
+    near_r = _range_mean(pref, cx + 78.0 * s, cx + 90.0 * s)
+    out_l = _range_mean(pref, cx - 124.0 * s, cx - 110.0 * s)
+    out_r = _range_mean(pref, cx + 110.0 * s, cx + 124.0 * s)
+    wide = border - 1.5 * inner
+    near = border - 1.0 * np.minimum(near_l, near_r)
+    outer = border - 0.8 * np.maximum(out_l, out_r)
+    return np.maximum.reduce([wide, near, outer])
 
 
 def find_card_row(lum360: np.ndarray) -> Optional[dict[str, float]]:
@@ -447,33 +474,47 @@ def find_card_row(lum360: np.ndarray) -> Optional[dict[str, float]]:
         shifts = np.zeros(1)
     base_x = w / 2.0 + shifts                             # (S,)
 
-    best = None
-    for count in (3, 4):
-        idx = np.arange(count, dtype=np.float64) - (count - 1) / 2.0
-        for step in CARD_STEPS:
-            for sc in np.arange(0.6, 1.4 + 1e-9, 0.02):
-                s = sc * l
-                if (step * (count - 1) + 200.0) * s > w:
-                    continue
-                centers = base_x[:, None] + (idx * step * s)[None, :]      # (S, count)
-                per_band = [_edge_curve(pref, centers, s) for pref in bands]
-                o = np.maximum.reduce(per_band)                            # (S, count)
-                d = o.min(axis=1)                                          # (S,)
-                m = o.mean(axis=1)
-                score = d + m
-                ok = d > 18.0
-                if not np.any(ok):
-                    continue
-                masked = np.where(ok, score, -1e9)
-                k = int(np.argmax(masked))
-                if best is None or masked[k] > best["score"]:
-                    best = {
-                        "score": float(masked[k]),
-                        "count": int(count),
-                        "step": float(step),
-                        "scale": float(sc),
-                        "x": float(base_x[k]),
-                    }
+    def _search(relaxed: bool = False):
+        best = None
+        for count in (3, 4):
+            idx = np.arange(count, dtype=np.float64) - (count - 1) / 2.0
+            for step in CARD_STEPS:
+                for sc in np.arange(0.6, 1.4 + 1e-9, 0.02):
+                    s = sc * l
+                    if (step * (count - 1) + 200.0) * s > w:
+                        continue
+                    centers = base_x[:, None] + (idx * step * s)[None, :]      # (S, count)
+                    per_band = [_edge_curve(pref, centers, s) for pref in bands]
+                    o = np.maximum.reduce(per_band)                            # (S, count)
+                    if relaxed and count > 2:
+                        # tolerate ONE deviating card (hover/scale/glow animation)
+                        # by scoring with the strongest count-1 borders
+                        vals = np.sort(o, axis=1)[:, 1:]
+                    else:
+                        vals = o
+                    d = vals.min(axis=1)                                       # (S,)
+                    m = vals.mean(axis=1)
+                    score = d + m
+                    ok = d > 18.0
+                    if not np.any(ok):
+                        continue
+                    masked = np.where(ok, score, -1e9)
+                    k = int(np.argmax(masked))
+                    if best is None or masked[k] > best["score"]:
+                        best = {
+                            "score": float(masked[k]),
+                            "count": int(count),
+                            "step": float(step),
+                            "scale": float(sc),
+                            "x": float(base_x[k]),
+                        }
+        return best
+
+    best = _search(False)
+    if best is None:
+        # fallback: one card may be mid-animation / hovered / brighter than
+        # the rest — accept a row when count-1 cards fit the card grid.
+        best = _search(True)
     if best is None:
         return None
 
@@ -552,7 +593,13 @@ def find_card_row(lum360: np.ndarray) -> Optional[dict[str, float]]:
         e_grid = np.tile(es, count)
         v_top = box_mean(cxs, e_grid - CARD_HALF_H * p) - box_mean(cxs, e_grid - 0.86 * CARD_HALF_H * p)
         v_bot = box_mean(cxs, e_grid + CARD_HALF_H * p) - box_mean(cxs, e_grid + 0.86 * CARD_HALF_H * p)
-        v = np.minimum(v_top, v_bot).reshape(count, len(es)).max(axis=0)
+        vc = np.minimum(v_top, v_bot).reshape(count, len(es))
+        if count > 2:
+            # mean of the strongest count-1 cards at each y: one hovered /
+            # vertically shifted card must not move or hide the row centre
+            v = (vc.sum(axis=0) - vc.min(axis=0)) / float(count - 1)
+        else:
+            v = vc.max(axis=0)
         wmax = float(v.max())
         if wmax <= 20.0:
             return None
@@ -872,6 +919,7 @@ def _apply_win_ocr(
     candidates: list[tuple[int, str]],
     min_score: float = win_ocr.DEFAULT_MIN_SCORE,
     min_margin: float = 0.06,
+    min_icon_score: float = 0.55,
 ) -> bool:
     """Recognise card names with Windows OCR and override confident cards.
 
@@ -906,11 +954,15 @@ def _apply_win_ocr(
         if res is None:
             continue
         aid, score, margin = res
-        if aid not in card.candidates and (
-            score < OCR_OVERRIDE_MIN_SCORE or margin < OCR_OVERRIDE_MIN_MARGIN
-        ):
-            # OCR disagrees with the icon cell -> require strong text evidence.
-            continue
+        if aid not in card.candidates:
+            # OCR disagrees with the icon cell -> require strong text evidence;
+            # when the icon match itself is unusable the bar is lower because
+            # the text is the only remaining signal.
+            required = (OCR_WEAK_ICON_OVERRIDE_MIN_SCORE
+                        if float(getattr(card, "icon_score", 1.0)) < float(min_icon_score)
+                        else OCR_OVERRIDE_MIN_SCORE)
+            if score < required or margin < OCR_OVERRIDE_MIN_MARGIN:
+                continue
         if len(candidates) > 1 and margin < min_margin:
             continue
         card.augment_id = int(aid)
@@ -995,28 +1047,45 @@ def _best_name_similarity(text: str, names_norm: list[str]) -> float:
     return best
 
 
-def is_anvil_card(card: CardMatch, names_norm: list[str]) -> bool:
-    """True when one OCR-read card is a stat-anvil option, not an augment card."""
+def _anvil_card_kind(card: CardMatch, names_norm: list[str]) -> Optional[str]:
+    """Classify one OCR-read card as a stat-anvil option: 'strong'/'weak'/None.
+
+    * 'strong' — explicit anvil wording (`모루`, `파편`) or a stat value like
+      `공격력 +4` / `치명타 확률 20%`: never an augment name.
+    * 'weak' — only a bare stat wording (`방어력`, `강인함`) that barely
+      resembles any real augment name. A real augment whose name contains a
+      stat word (e.g. `능력치 더하기`) read with a small OCR typo stays above
+      `ANVIL_BARE_TEXT_SIM` and is not an anvil card.
+    """
     text = str(getattr(card, "ocr_text", "") or "").strip()
     if not text or not is_anvil_text(text):
-        return False
+        return None
     sim = _best_name_similarity(text, names_norm)
     if sim >= 0.999:
-        return False          # exact augment name (e.g. '체력 회복 광선', '능력치!')
+        return None          # exact augment name (e.g. '체력 회복 광선', '능력치!')
     norm = win_ocr.normalize_name(text)
     compact = re.sub(r"\s+", "", text)
     if any(w in norm for w in ANVIL_WORDS) or _STAT_NUMBER_RE.search(compact):
-        return True           # '능력치 모루', '공격력 +4', '치명타 확률 20%' …
-    return sim < 0.85         # bare stat wording only counts as anvil when weakly matched
+        return "strong"       # '능력치 모루', '공격력 +4', '치명타 확률 20%' …
+    return "weak" if sim < ANVIL_BARE_TEXT_SIM else None
+
+
+def is_anvil_card(card: CardMatch, names_norm: list[str]) -> bool:
+    """True when one OCR-read card looks like a stat-anvil option."""
+    return _anvil_card_kind(card, names_norm) is not None
 
 
 def filter_anvil_cards(
     cards: list[CardMatch], candidates: Any = (), *, in_offer_round: bool = False,
+    diag: Optional[dict[str, Any]] = None,
 ) -> list[CardMatch]:
     """Reject stat-anvil screens so they never reach the overlay / pick state.
 
-    * any card whose OCR text is a stat/anvil option (and not an augment name)
-      marks the whole frame as an anvil screen → []
+    * a card reading as a strong stat/anvil option (`공격력 +4`, `능력치 모루`)
+      marks the whole frame as an anvil screen → []. Bare stat wording that
+      barely resembles an augment name only rejects the frame when at least two
+      cards read that way (an actual anvil row) — one weak misread alongside
+      real augment names is an OCR typo, not an anvil screen.
     * no reroll button on any card is NOT enough to reject a frame: once every
       slot has used its reroll the augment row itself shows no reroll buttons.
       Without any OCR name text the row is kept when at least one card matched
@@ -1028,7 +1097,15 @@ def filter_anvil_cards(
     if not cards:
         return []
     names_norm = _candidate_name_norms(candidates)
-    if any(is_anvil_card(c, names_norm) for c in cards):
+    kinds = [_anvil_card_kind(c, names_norm) for c in cards]
+    strong = sum(1 for k in kinds if k == "strong")
+    weak = sum(1 for k in kinds if k == "weak")
+    weak_reject = weak >= (1 if len(cards) == 1 else 2)
+    if strong > 0 or weak_reject:
+        if isinstance(diag, dict):
+            diag["anvil"] = True
+            diag["anvil_kind"] = "text"
+            diag["anvil_cards"] = int(strong + weak)
         return []
     if all(getattr(c, "has_reroll", None) is False for c in cards):
         has_text = any(str(getattr(c, "ocr_text", "") or "").strip() for c in cards)
@@ -1039,6 +1116,9 @@ def filter_anvil_cards(
                 for c in cards
             )
             if not matched:
+                if isinstance(diag, dict):
+                    diag["anvil"] = True
+                    diag["anvil_kind"] = "no_reroll"
                 return []
     return list(cards)
 
@@ -1058,6 +1138,7 @@ def detect_cards(
     ocr_min_score: float = win_ocr.DEFAULT_MIN_SCORE,
     ocr_min_margin: float = 0.06,
     in_offer_round: bool = False,
+    diag: Optional[dict[str, Any]] = None,
 ) -> Optional[Detection]:
     """Find the 3-4 augment cards on a screenshot and recognise their icons.
 
@@ -1074,10 +1155,20 @@ def detect_cards(
     `in_offer_round` : True when the overlay is already showing this offer
                 (a reroll in progress); a no-reroll-button row is then kept as
                 long as an icon matched, never mistaken for an anvil screen.
+    `diag` : optional dict filled with the outcome stage / per-card scores / OCR
+                texts for `overlay_detect.log` and the 설정 status line. The
+                returned `Detection` is unchanged.
     Returns a `Detection` or None when no card row / icon match is found.
     """
     t0 = time.perf_counter()
+    dd = diag if isinstance(diag, dict) else None
+
+    def _d(key: str, value: Any) -> None:
+        if dd is not None:
+            dd[key] = value
+
     if img_rgb is None or getattr(img_rgb, "ndim", 0) != 3:
+        _d("stage", "no_frame")
         return None
     h0, w0 = img_rgb.shape[:2]
     roi_used = None
@@ -1091,6 +1182,7 @@ def detect_cards(
         roi_used = (rx, ry, rw, rh)
     h, w = img_rgb.shape[:2]
     if h < 120 or w < 200:
+        _d("stage", "too_small")
         return None
 
     gray_img = Image.fromarray(img_rgb).convert("L")
@@ -1101,6 +1193,7 @@ def detect_cards(
     lum360 = np.asarray(gray_img.resize((w360, int(ANALYSIS_HEIGHT)), Image.BILINEAR), dtype=np.float32)
     row = find_card_row(lum360)
     if row is None:
+        _d("stage", "no_row")
         return None
 
     count = int(row["count"])
@@ -1129,11 +1222,13 @@ def detect_cards(
 
     matches = bank.match_sample_sets(samples)
     if len(matches) != count:
+        _d("stage", "row_mismatch")
         return None
 
+    # Keep every detected card even when its icon score is below the bar: OCR /
+    # the name-template matcher can still identify it by name (a damaged,
+    # animated or hovered icon no longer throws away the whole 3-4 card row).
     for (xu, yu, sc), (cell, score, margin) in zip(card_centers, matches):
-        if score < min_icon_score:
-            return None
         cards.append(
             CardMatch(
                 x=xu,
@@ -1152,6 +1247,7 @@ def detect_cards(
     ocr_ran = _apply_win_ocr(
         ocr_engine, img_rgb, cards, unit, ocr_candidates,
         min_score=ocr_min_score, min_margin=ocr_min_margin,
+        min_icon_score=min_icon_score,
     )
     unresolved_ocr = [c for c in cards if c.method != "win_ocr"] if ocr_ran else cards
     if unresolved_ocr:
@@ -1159,6 +1255,31 @@ def detect_cards(
             text_matcher.refine(gray, unit, unresolved_ocr, all_listed_ids)
         else:
             TextMatcher._icon_only(unresolved_ocr)
+
+    _d("count", int(count))
+    _d("row", {k: round(float(v), 3) for k, v in row.items()})
+    _d("scores", [round(float(c.icon_score), 3) for c in cards])
+    _d("ocr_texts", [str(c.ocr_text or "") for c in cards])
+    _d("ocr_ran", bool(ocr_ran))
+    _d("methods", [str(c.method) for c in cards])
+    _d("ids", [c.augment_id for c in cards])
+
+    def _text_resolved(c: CardMatch) -> bool:
+        return bool(
+            c.augment_id is not None
+            and c.name_score > 0.0
+            and c.method in ("win_ocr", "text", "icon+text")
+        )
+
+    weak = [
+        i for i, c in enumerate(cards)
+        if c.icon_score < min_icon_score and not _text_resolved(c)
+    ]
+    if weak:
+        _d("stage", "icon_low")
+        _d("weak", weak)
+        return None
+    _d("rescued", [i for i, c in enumerate(cards) if c.icon_score < min_icon_score])
 
     if read_reroll_badge:
         try:
@@ -1169,15 +1290,19 @@ def detect_cards(
             pass
 
     # stat-anvil (능력치 모루) screens are not augment picks → reject the frame
-    cards = filter_anvil_cards(cards, ocr_candidates, in_offer_round=in_offer_round)
+    cards = filter_anvil_cards(cards, ocr_candidates, in_offer_round=in_offer_round, diag=dd)
     if not cards:
+        if dd is not None and not dd.get("anvil"):
+            dd["anvil"] = True
+            dd["anvil_kind"] = "unknown"
+        _d("stage", "anvil")
         return None
 
     if ocr_ran:
         method = "win_ocr+icon"
     else:
         method = "icon+text" if (text_matcher is not None and text_matcher.enabled) else "icon"
-    return Detection(
+    det = Detection(
         cards=cards,
         method=method,
         screen_size=(w, h),
@@ -1187,6 +1312,10 @@ def detect_cards(
         origin=(int(origin[0]), int(origin[1])),
         unit=float(unit),
     )
+    _d("stage", "ok")
+    _d("method", method)
+    _d("took_ms", round(float(det.took_ms), 1))
+    return det
 
 
 # ---------------------------------------------------------------------------

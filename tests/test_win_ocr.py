@@ -195,6 +195,54 @@ class MatchTests(unittest.TestCase):
         # min_score threshold is honoured
         self.assertIsNone(win_ocr.match_augment_name("가속 추궁", self.candidates, min_score=0.999))
 
+    def test_jamo_level_typo_and_short_name_recovery(self):
+        # 어↔여 vowel error and a dropped 받침 are one-jamo errors: syllable-level
+        # similarity alone rejects short names, jamo similarity must recover them.
+        if "돌진" in self.by_name:
+            res = win_ocr.match_augment_name("돌징", self.candidates)
+            self.assertIsNotNone(res, "2-syllable name with 1-jamo typo must match")
+            self.assertEqual(res[0], self.by_name["돌진"])
+        if "보강" in self.by_name:
+            res = win_ocr.match_augment_name("보갓", self.candidates)
+            self.assertIsNotNone(res)
+            self.assertEqual(res[0], self.by_name["보강"])
+        # 받침 탈락: final consonant lost
+        target = "가속 추구" if "가속 추구" in self.by_name else None
+        if target is not None:
+            res = win_ocr.match_augment_name("가속 추궁", self.candidates)
+            self.assertIsNotNone(res)
+            self.assertEqual(res[0], self.by_name[target])
+            res2 = win_ocr.match_augment_name("가속 추구", self.candidates)
+            self.assertEqual(res2[0], self.by_name[target])
+
+    def test_long_typod_title_still_matches(self):
+        # longest augment name with a 1-syllable OCR substitution
+        long_aug = max(self.store.listed_augments, key=lambda a: len(win_ocr.normalize_name(a["name"])))
+        name = str(long_aug["name"])
+        aid = int(long_aug["id"])
+        typo = name[:-1] + "궁"
+        res = win_ocr.match_augment_name(typo, self.candidates)
+        self.assertIsNotNone(res, (name, typo))
+        self.assertEqual(res[0], aid)
+        self.assertGreaterEqual(res[1], win_ocr.DEFAULT_MIN_SCORE)
+
+    def test_confusable_latin_digit_glyphs(self):
+        if "RISE" not in self.by_name:
+            self.skipTest("RISE augment not in this data patch")
+        rid = self.by_name["RISE"]
+        for text in ("RISE", "R1SE", "RI5E", "RlSE", "rlse"):
+            res = win_ocr.match_augment_name(text, [(rid, "RISE"), (1, "다른 증강")])
+            self.assertIsNotNone(res, text)
+            self.assertEqual(res[0], rid, text)
+
+    def test_bare_stat_anvil_words_stay_low_similarity(self):
+        # anvil wording must not be pulled up by the jamo similarity into
+        # looking like a real augment name (that would keep an anvil screen)
+        for text in ("방어력", "강인함", "마나 재생", "체력", "관통력"):
+            nt = win_ocr.normalize_name(text)
+            best = max(win_ocr.name_similarity(nt, win_ocr.normalize_name(n)) for _, n in self.candidates)
+            self.assertLess(best, vision.ANVIL_BARE_TEXT_SIM, (text, best))
+
 
 # ---------------------------------------------------------------------------
 # WinOcrEngine status / graceful fallback / fake WinRT API
@@ -379,6 +427,21 @@ class WinOcrEngineTests(unittest.TestCase):
         texts = eng.recognize_name_crops([self._crop()])
         self.assertEqual(texts, [""])
 
+    def test_hanging_ocr_call_times_out_to_empty_text(self):
+        api, _ = _make_fake_api(["지연"])
+
+        async def slow_recognize(self, bitmap):
+            await asyncio.sleep(0.5)
+            return _FakeResult("지연")
+
+        api.OcrEngine.recognize_async = slow_recognize
+        eng = self._engine(api=api)
+        with mock.patch.object(win_ocr, "RECOGNIZE_TIMEOUT_SEC", 0.05):
+            texts = eng.recognize_name_crops([self._crop(), self._crop()])
+        self.assertEqual(texts, ["", ""])
+        # engine still usable afterwards
+        self.assertTrue(eng.is_available())
+
 
 # ---------------------------------------------------------------------------
 # vision.detect_cards integration with a fake OCR engine
@@ -545,6 +608,25 @@ class VisionOcrIntegrationTests(unittest.TestCase):
             self.assertEqual(c0.method, "icon")
             self.assertFalse(c0.ambiguous)
             self.assertEqual(c0.ocr_text, text)
+
+    def test_ocr_engine_exception_falls_back_to_icon_matching(self):
+        class _BrokenOcr:
+            def is_available(self):
+                return True
+
+            def recognize_name_crops(self, crops):
+                raise RuntimeError("winrt broke")
+
+        ids = self.unique[:3]
+        arr = vision.make_synthetic_screen(self.store, ids)
+        det = vision.detect_cards(
+            arr, self.bank, text_matcher=None, all_listed_ids=self.listed,
+            ocr_engine=_BrokenOcr(), augment_names=self.names,
+        )
+        self.assertIsNotNone(det)
+        self.assertEqual(det.count, 3)
+        self.assertEqual(det.ids(), ids)
+        self.assertEqual(det.method, "icon")
 
     def test_ambiguous_partial_ocr_text_is_rejected_for_shared_icon(self):
         # find the 빵과 family (several augments starting with 빵과 on one cell)

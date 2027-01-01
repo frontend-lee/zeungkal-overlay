@@ -360,7 +360,10 @@ class OverlaySmokeTests(unittest.TestCase):
         rec = next(r for r, c in zip(ov.layout_records, view_cards) if c["id"] == syn_cards[0]["id"])
         syn = next(r for r in rec["reasons"] if r["kind"] == "synergy")
         self.assertIn(store.augment_name(p_id), syn["text"])
-        self.assertIn("시너지가 좋아요", syn["text"])
+        # colour badge already says synergy: compact (+n) form, no word / arrow
+        self.assertRegex(syn["text"], r"\(\+\d+\)$")
+        for banned in ("시너지", "역시너지", "단계", "→", "↗", "↘", "↑", "↓", "▲", "▼"):
+            self.assertNotIn(banned, syn["text"], syn["text"])
         risky_cards = [c for c in view_cards if any(r["kind"] == "risky" for r in c["reasons"])]
         if risky_cards:
             rec = next(r for r, c in zip(ov.layout_records, view_cards) if c["id"] == risky_cards[0]["id"])

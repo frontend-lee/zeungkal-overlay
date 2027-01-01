@@ -108,10 +108,41 @@ class SynergySummaryTests(unittest.TestCase):
         lines = engine.augment_synergy_summary(s, [aid, bid])
         self.assertTrue(lines)
         self.assertTrue(any(l["kind"] == "synergy" for l in lines))
-        self.assertTrue(any("시너지" in l["text"] for l in lines))
+        syn = next(l for l in lines if l["kind"] == "synergy")
+        # ultra-compact chip: `A · B (+2)` — colour already says synergy, so no
+        # arrow / 시너지 / 역시너지 / '단계' wording at all
+        self.assertEqual(syn["text"], f"{s.augment_name(aid)} · {s.augment_name(bid)} (+2)")
+        for banned in ("시너지", "역시너지", "단계", "→", "↗", "↘", "↑", "↓", "▲", "▼", "↔"):
+            self.assertNotIn(banned, syn["text"], syn["text"])
         # single / empty picks → nothing
         self.assertEqual(engine.augment_synergy_summary(s, []), [])
         self.assertEqual(engine.augment_synergy_summary(s, [aid]), [])
+
+    def test_anti_synergy_chip_uses_minus_steps_and_bucket_value(self):
+        s = self.store
+        # find a pair where b sits in a's tier-down group (index 2 or 3)
+        pair = None
+        for a in s.listed_augments:
+            aid = int(a["id"])
+            groups = s.synergy.get(aid) or []
+            for gi in (2, 3):
+                if gi < len(groups) and groups[gi]:
+                    b = next((int(x) for x in groups[gi] if int(x) != aid and int(x) in s.augment_by_id), None)
+                    if b is not None:
+                        pair = (aid, b, gi)
+                        break
+            if pair:
+                break
+        if pair is None:
+            self.skipTest("no anti-synergy pair in this data patch")
+        aid, bid, gi = pair
+        lines = engine.augment_synergy_summary(s, [aid, bid])
+        anti = [l for l in lines if l["kind"] == "anti"]
+        self.assertTrue(anti, lines)
+        steps = "(-1)" if gi == 2 else "(-2)"
+        self.assertEqual(anti[0]["text"], f"{s.augment_name(aid)} · {s.augment_name(bid)} {steps}")
+        for banned in ("시너지", "단계", "→", "↗", "↘"):
+            self.assertNotIn(banned, anti[0]["text"], anti[0]["text"])
 
 
 class TooltipOcrTests(unittest.TestCase):
