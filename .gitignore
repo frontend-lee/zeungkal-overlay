@@ -9,6 +9,12 @@ dist/
 .pytest_cache/
 .DS_Store
 
+# auto_update.py state (local only)
+.last_update_sha
+run.bat.new
+run.bat.old
+*.tmp
+
 # personal local runtime files
 data/settings.json
 data/item_icons/

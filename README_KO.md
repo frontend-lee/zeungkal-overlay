@@ -38,22 +38,51 @@
 2. Actions 탭 → `build-windows-exe` → **Run workflow** → Artifacts `ARAMMayhemOverlay-exe` 다운로드
 
 ### B. 파이썬으로 바로 실행 (빌드 없이)
-`run.bat` 더블 클릭 → 첫 실행 때 `.venv` 생성 + 패키지 설치 + 데이터 1회 동기화 후 실행.
+`run.bat` 더블 클릭 → ① Python 3.10+ 찾기(없으면 winget으로 Python 3.12 자동 설치) → ② 자동 업데이트(최신 버전이면 그냥 통과) → ③ 첫 실행 때 `.venv` 생성 + 패키지 설치 → ④ 데이터 1회 동기화 → ⑤ `overlay.py` 실행.
 ```bat
 pip install -r requirements.txt
 python sync_data.py
 python overlay.py
 ```
 
-### C. GitHub 공개 저장소에서 클론 (자동 최신화)
+**Python 자동 설치 (`run.bat` Step 0)**
+- `python` → `py -3` → `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` → `C:\Program Files\Python312\python.exe` 순으로 Python 3.10 이상을 찾습니다(3.10 미만이면 없는 것으로 취급).
+- 없으면 `where winget`으로 winget을 확인한 뒤 아래를 실행합니다. Python 3.12는 `PySide6`/`winrt` 휠이 안정적이라 3.12를 설치합니다.
 ```bat
-git clone https://github.com/frontend-lee/aram-mayhem-overlay.git
-cd aram-mayhem-overlay
+winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
+```
+- 설치 직후 같은 CMD 창에서 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`, `C:\Program Files\Python312\python.exe`, `py -3.12`를 다시 찾아 **재시작 없이** 이어서 진행합니다(창을 닫았다 열 필요 없음).
+- winget이 없거나 설치가 실패하면 `https://www.python.org/downloads/` 안내를 보여주고 멈춥니다(`pause`).
+
+### C. 자동 업데이트 (git 없이 · 표준 라이브러리만)
+`auto_update.py`는 표준 라이브러리(`urllib`, `json`, `zipfile`, `io`, `pathlib`, `os`, `sys`, `shutil`, `tempfile`, `hashlib`)만 쓰므로 **별도 패키지 설치가 필요 없고**, `.venv`가 만들어지기 전에도 시스템 Python만 있으면 바로 동작합니다. git이 없어도(또는 zip 배포판이어도) 자동으로 최신 코드를 받습니다.
+- `run.bat`은 `.git` 폴더와 `git` 명령이 있으면 `git pull --ff-only`, 없으면 `python auto_update.py`를 실행합니다.
+- `auto_update.py` 동작:
+  1. `https://api.github.com/repos/frontend-lee/zeungkal-overlay/commits/main`에서 최신 커밋 SHA를 확인합니다 (User-Agent `ARAMMayhemOverlay-Updater/1.0`, 타임아웃 8초 · 로그인 불필요). 오프라인/레이트리밋/HTTP 오류면 경고 한 줄만 남기고 조용히 건너뜁니다(현재 버전 그대로 실행).
+  2. 마지막으로 적용한 SHA를 `.last_update_sha`에 저장해 두고, 원격 SHA와 같으면 다운로드하지 않고 끝냅니다.
+  3. 새 SHA면 `https://codeload.github.com/frontend-lee/zeungkal-overlay/zip/refs/heads/main`을 메모리로 받아 최상위 `zeungkal-overlay-main/` 폴더를 벗겨 **코드 파일만** 원자적으로(temp 파일 → `os.replace`) 덮어씁니다. 지우는 동작은 하지 않습니다.
+  4. **보호 경로는 절대 덮어쓰거나 지우지 않습니다**: `data/`, `.venv/`, `.git/`, `settings.json`, `*.log`, `downloads/`, `dist/`, `build/`, `.last_update_sha`. zip 안에 `../` 경로 탈출·절대경로·드라이브 경로·역슬래시·심볼릭 링크 항목이 있으면 거부합니다.
+  5. `requirements.txt`가 바뀐 경우에만 종료 코드 `2`를 돌려주고, `run.bat`이 기존 `.venv`에 `pip install -r requirements.txt`를 다시 실행합니다.
+  6. `run.bat`이 바뀌면 갱신 뒤 한 줄로 안내합니다(실행 중이라 바로 교체가 막히면 `run.bat.new`로 저장해 두고 다음 실행 때 자동 전환).
+- 직접 실행 / 옵션:
+```bat
+python auto_update.py            :: 최신이면 그대로, 새 버전이면 갱신
+python auto_update.py --check    :: 업데이트가 있는지만 확인 (파일 수정 없음)
+python auto_update.py --force    :: 같은 커밋이어도 코드 파일을 다시 받아 덮어씀
+python auto_update.py --repo owner/repo --branch main
+```
+- 저장소/브랜치는 환경변수 `ARAM_OVERLAY_REPO`, `ARAM_OVERLAY_BRANCH`로도 바꿀 수 있습니다.
+- 종료 코드: `0` = 최신 / 갱신 완료 / 오프라인으로 깔끔히 건너뜀, `2` = 갱신 완료 + `requirements.txt` 변경.
+
+### D. GitHub 공개 저장소에서 클론 (자동 최신화)
+```bat
+git clone https://github.com/frontend-lee/zeungkal-overlay.git
+cd zeungkal-overlay
 run.bat
 ```
 - 공개 저장소라 **로그인 없이** 클론됩니다. `run.bat`은 실행할 때마다 `.git` 폴더와 `git` 명령이 있으면 `git pull --ff-only`로 최신 버전을 자동으로 받아옵니다(오프라인·수정본 충돌 등으로 실패하면 경고만 띄우고 현재 버전을 그대로 실행).
 - `data/`(onnj.gg 캐시)는 공개 저장소에 포함되지 않으므로, 처음 한 번은 `run.bat`이 `sync_data.py`로 데이터를 자동으로 받아 `data/`에 캐시합니다(이후에는 네트워크를 쓰지 않음).
-- 배포 zip(`aram-mayhem-overlay.zip`)에는 `data/` 캐시가 들어 있어 받자마자 바로 실행됩니다.
+- 배포 zip(`aram-mayhem-overlay.zip`)에는 `data/` 캐시가 들어 있고, git이 없어도 `auto_update.py`로 자동 최신화됩니다.
 
 ---
 
@@ -174,17 +203,18 @@ aram-mayhem-overlay/
 ├─ vision.py             # 화면 캡처(mss) + 카드/아이콘/이름 인식 + 카드 화면 좌표
 ├─ win_ocr.py            # Windows 내장 OCR(Windows.Media.Ocr) 래퍼 + 한글 이름 퍼지 매칭 (winrt는 Windows에서만 설치)
 ├─ sync_data.py          # 패치당 1회 데이터 동기화
+├─ auto_update.py        # 무의존(GitHub) 자동 업데이터 — 표준 라이브러리만, git/로그인 불필요
 ├─ requirements.txt
-├─ run.bat               # 소스에서 바로 실행 (git 저장소면 자동 git pull --ff-only + 최초 데이터 1회 동기화)
+├─ run.bat               # 소스에서 바로 실행 (Python 자동 설치 → 자동 업데이트: git pull 또는 auto_update.py → .venv/데이터 준비 → 실행)
 ├─ build_exe.bat         # PyInstaller 원클릭 exe 빌드
 ├─ assets/app.ico
 ├─ .github/workflows/build-windows.yml   # GitHub Actions exe 빌드
 ├─ data/                 # 동기화된 캐시 (패치 16.24.1 기준 · 공개 저장소에는 미포함, zip에는 포함)
-├─ tests/                # 엔진·상황추천·인식·동기화·riot_api·UI 스모크 테스트
+├─ tests/                # 엔진·상황추천·인식·동기화·riot_api·자동업데이트·UI 스모크 테스트
 └─ README_KO.md
 ```
 
-테스트: `python -m unittest discover -s tests -v` (총 137개 — 엔진 41 · 상황추천 9 · 인식 35(vision 11 + win_ocr 24) · 동기화 7 · riot_api 35 · UI 스모크 10, PySide6가 없으면 UI 스모크는 자동 건너뜀)
+테스트: `python -m unittest discover -s tests -v` (총 153개 — 엔진 41 · 상황추천 9 · 인식 35(vision 11 + win_ocr 24) · 동기화 7 · riot_api 35 · 자동업데이트 16 · UI 스모크 10, PySide6가 없으면 UI 스모크는 자동 건너뜀)
 `python vision.py --selftest` 로 합성 화면 인식 자가 테스트도 가능합니다.
 
 ---
