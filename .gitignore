@@ -18,6 +18,7 @@ run.bat.old
 # personal local runtime files
 data/settings.json
 data/item_icons/
+data/champion_icons/
 data/*.part
 
 # ONNJ.gg cached data — NOT committed to the public repo (downloaded locally on first run

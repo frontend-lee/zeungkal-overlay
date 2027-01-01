@@ -81,9 +81,11 @@ class OverlaySmokeTests(unittest.TestCase):
         # never touch the user's real data/settings.json from tests
         cls._save_patch = mock.patch.object(overlay, "save_settings", lambda s: None)
         cls._save_patch.start()
-        # keep tests offline: no Data Dragon item icon downloads
+        # keep tests offline: no Data Dragon item/champion icon downloads
         cls._icon_patch = mock.patch.object(overlay.ItemIconStore, "request", lambda self, iid: None)
         cls._icon_patch.start()
+        cls._champ_icon_patch = mock.patch.object(overlay.ChampionIconStore, "request", lambda self, cid: None)
+        cls._champ_icon_patch.start()
         cls.app = QApplication.instance() or QApplication([])
         cls.app.setStyleSheet(overlay.QSS)
         cls.win = overlay.ControlWindow(
@@ -103,6 +105,10 @@ class OverlaySmokeTests(unittest.TestCase):
             pass
         try:
             cls._icon_patch.stop()
+        except Exception:
+            pass
+        try:
+            cls._champ_icon_patch.stop()
         except Exception:
             pass
 
@@ -146,7 +152,9 @@ class OverlaySmokeTests(unittest.TestCase):
         w.choose_encounter("none")
         self.assertEqual(w.view["step"], "champion")
         w.choose_champion("Garen")
-        self.assertEqual(w.view["step"], "rarity")
+        # 등급 step removed → the champion goes straight to the 증강 (offers) page
+        self.assertEqual(w.view["step"], "offers")
+        self.assertEqual(w.panel.stack.currentIndex(), w.panel.page_index["offers"])
         w.choose_rarity(2)
         self.assertEqual(w.view["step"], "offers")
         w.random_draw()
@@ -767,8 +775,8 @@ class OverlaySmokeTests(unittest.TestCase):
         })
         self._pump()
         self.assertEqual(w.state["champion"], "Garen")
-        self.assertIn("가렌", w.live_chip.text())
-        self.assertIn("12레벨", w.live_chip.text())
+        self.assertIn("가렌", w._live_chip)
+        self.assertIn("12레벨", w._live_chip)
         self.assertEqual(w.owned_item_ids, {3046})
         # owned items are pinned at the FRONT of the 6 slots as bought (#8)
         slot0 = w.item_bar.items_state()[0]
@@ -791,10 +799,10 @@ class OverlaySmokeTests(unittest.TestCase):
         w.apply_live_update({"in_game": False, "lcu": True, "champ_select_champion": 86})
         self._pump()
         self.assertEqual(w.state["champion"], "Garen")
-        self.assertIn("챔피언 선택", w.live_chip.text())
+        self.assertIn("챔피언 선택", w._live_chip)
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
         self._pump()
-        self.assertEqual(w.live_chip.text(), "LoL 대기 중")
+        self.assertEqual(w._live_chip, "LoL 대기 중")
         self.assertEqual(w.owned_item_ids, set())
 
         # a new game starting (idle → in game) resets stale picks of the previous game
@@ -884,16 +892,20 @@ class OverlaySmokeTests(unittest.TestCase):
         w.push_item_set_now()
         self.assertEqual(w.lcu_status, "pending")
         self.assertIn("LCU", w._note or "")
-        self.assertIn("대기", w.lcu_label.text())
-        # worker results drive the setup-page status label (the small bar no longer shows it)
+        # ...and now surfaces as a toast instead of the removed footer
+        self.assertIn("LCU", w.toast.toast_text())
+        # worker results drive the internal status (the UI no longer shows a status line)
         w._on_push_result(True, "LCU 상점 세트 반영됨")
         self.assertEqual(w.lcu_status, "ok")
-        self.assertIn("반영됨", w.lcu_label.text())
+        self.assertIn("반영됨", w._note or "")
+        self.assertIn("반영됨", w.toast.toast_text())
         w._on_push_result(False, "LoL 클라이언트를 찾지 못했습니다")
         self.assertEqual(w.lcu_status, "idle")
         w._on_push_result(False, "상점 세트 쓰기 실패 (HTTP 500)")
         self.assertEqual(w.lcu_status, "fail")
-        self.assertIn("실패", w.lcu_label.text())
+        self.assertIn("실패", w._note or "")
+        self.assertFalse(hasattr(w, "lcu_label"))
+        self.assertFalse(hasattr(w, "footer"))
         # no champion → no item set
         w.reset_all()
         self.assertEqual(w._current_item_set(), (None, None))
@@ -904,11 +916,11 @@ class OverlaySmokeTests(unittest.TestCase):
         w = self.win
         w.reset_all()
         self._pump()
-        # #7: width halved compared to the old 416-460 (424 default) panel
-        self.assertLessEqual(w.width(), 260)
-        self.assertLessEqual(w.maximumWidth(), 260)
-        self.assertLessEqual(w.minimumWidth(), 230)
+        # freely resizable now: the old 260px maximum is gone, only a sane minimum stays
+        self.assertGreater(w.maximumWidth(), 1000)
         self.assertGreaterEqual(w.minimumWidth(), 180)
+        self.assertLessEqual(w.minimumWidth(), 230)
+        self.assertLessEqual(w.minimumHeight(), 400)
         self.assertLess(w.width(), 424)
         # two pages: 초기 세팅 (page 0) and 인게임 뷰 (page 1)
         self.assertEqual(w.page_stack.count(), 2)
@@ -930,8 +942,11 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIsNotNone(w.btn_click)
         self.assertIsNotNone(w.btn_sync)
         self.assertIsNotNone(w.btn_push)
-        self.assertIn("F6", w.hotkey_label.text())
-        self.assertIn("OCR", w.ocr_label.text())
+        # the old bottom texts (hotkey hint / OCR / LCU status, footer) are gone
+        for gone in ("hotkey_label", "ocr_label", "lcu_label", "footer", "live_chip"):
+            self.assertFalse(hasattr(w, gone), gone)
+        self.assertIn("숨기기", w.btn_min.toolTip())
+        self.assertIn("종료", w.btn_quit.toolTip())
 
         # switch to page 2 with the tab button
         w.btn_tab_ingame.click()

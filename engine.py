@@ -924,6 +924,29 @@ def encounter_rules(encounter: dict[str, Any]) -> tuple[int, int, bool]:
     return int(encounter.get("offers", 3)), int(encounter.get("rounds", 4)), bool(encounter.get("hacked"))
 
 
+def state_rarity(store: DataStore, state: dict[str, Any]) -> int:
+    """Rarity of the current offer round (0 = unknown).
+
+    There is no separate `등급` step any more: `state['rarity']` is set from the
+    first augment picked (or by a screen detection), and when it is missing we
+    derive it from the offered slots (most common rarity, ties → higher).
+    """
+    r = int(state.get("rarity", 0) or 0)
+    if r:
+        return r
+    counts: dict[int, int] = {}
+    for s in state.get("slots", []) or []:
+        try:
+            rr = store.rarity_of(int(s["id"]))
+        except Exception:
+            rr = 0
+        if rr:
+            counts[rr] = counts.get(rr, 0) + 1
+    if not counts:
+        return 0
+    return sorted(counts.items(), key=lambda kv: (kv[1], kv[0]))[-1][0]
+
+
 def current_step(store: DataStore, state: dict[str, Any]) -> str:
     enc = encounter_by_id(state.get("encounter"))
     X, Z, _ = encounter_rules(enc)
@@ -936,8 +959,7 @@ def current_step(store: DataStore, state: dict[str, Any]) -> str:
         return "have"
     if len(state.get("picks", [])) >= Z:
         return "done"
-    if not state.get("rarity"):
-        return "rarity"
+    # no rarity gate: a missing grade goes straight to the unified 증강 offers
     if state.get("replacing") is not None or len(state.get("slots", [])) < X:
         return "offers"
     return "verdict"
@@ -1229,7 +1251,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
     ch = store.champion(state.get("champion"))
     picks = [int(p) for p in state.get("picks", [])]
     slots = state.get("slots", []) or []
-    rarity = int(state.get("rarity", 0) or 0)
+    rarity = state_rarity(store, state)
     rerolls = int(state.get("rerolls", 0) or 0)
     build_type = state.get("build")
     upgrade = hacked and rerolls == 0
@@ -1255,7 +1277,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             }
             for p in picks
         ],
-        "round_text": f"{len(picks) + 1}번째 증강" if step in ("rarity", "offers", "verdict") else "",
+        "round_text": f"{len(picks) + 1}번째 증강" if step in ("offers", "verdict") else "",
         "headline": "",
         "subline": None,
         "cards": [],
@@ -1286,10 +1308,6 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
     if step == "champion":
         view["headline"] = enc["name"]
         view["subline"] = "내 챔피언은?"
-        return view
-    if step == "rarity":
-        view["headline"] = "무슨 등급이 떴나요?"
-        view["show_have_button"] = len(picks) < Z - 1
         return view
     if step == "have":
         view["headline"] = "이미 고른 증강은?"
@@ -1322,7 +1340,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             view["headline"] = f"나온 증강 {X}개를 눌러 주세요"
         else:
             view["headline"] = "리롤해서 뭐가 나왔나요?"
-        view["subline"] = f"{view['round_text']} · {rarity_label(rarity)}"
+        view["subline"] = f"{view['round_text']} · {rarity_label(rarity)}" if rarity else view["round_text"]
         view["offers_rarity"] = eff
         view["offers_rarity_label"] = rarity_label(eff)
         view["show_have_button"] = len(picks) < Z - 1

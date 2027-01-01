@@ -675,7 +675,8 @@ class RealDataTests(unittest.TestCase):
         st["encounter"] = "none"
         self.assertEqual(engine.current_step(s, st), "champion")
         st["champion"] = "Garen"
-        self.assertEqual(engine.current_step(s, st), "rarity")
+        # 등급 step removed: the champion leads straight to the unified 증강 offers
+        self.assertEqual(engine.current_step(s, st), "offers")
         st["rarity"] = 2
         self.assertEqual(engine.current_step(s, st), "offers")
         pool = s.pool_for_rarity(2)
@@ -699,12 +700,34 @@ class RealDataTests(unittest.TestCase):
         st2 = engine.take_card(s, st, st["slots"][0]["id"])
         self.assertEqual(st2["picks"], [st["slots"][0]["id"]])
         self.assertEqual(st2["slots"], [])
-        self.assertEqual(engine.current_step(s, st2), "rarity")
+        self.assertEqual(engine.current_step(s, st2), "offers")
         # each card has a 6-slot build with names
         for card in view["cards"]:
             self.assertTrue(card["build"])
             self.assertLessEqual(len(card["build"][0]["items"]), 6)
             self.assertTrue(all(it["name"] for it in card["build"][0]["items"]))
+
+    def test_rarity_is_derived_without_a_grade_step(self):
+        """No 등급 step: rarity 0 + offered slots → rarity from the slots themselves."""
+        s = self.store
+        pool = s.pool_for_rarity(2)
+        st = engine.empty_state(encounter="none", champion="Garen")
+        for aid in pool[:3]:
+            st = engine.pick_offer_augment(s, st, aid)
+        self.assertEqual(st["rarity"], 0)
+        self.assertEqual(engine.state_rarity(s, st), 2)
+        view = engine.compute_view(s, st)
+        self.assertEqual(view["step"], "verdict")
+        self.assertEqual(view["offers_rarity"], 2)
+        self.assertEqual(len(view["cards"]), 3)
+        # mixed rarities: the most common one wins
+        pooled = list(s.pool_for_rarity(2)[:2]) + list(s.pool_for_rarity(3)[:1])
+        st2 = engine.empty_state(encounter="none", champion="Garen")
+        for aid in pooled:
+            st2 = engine.pick_offer_augment(s, st2, aid)
+        self.assertEqual(engine.state_rarity(s, st2), 2)
+        # no slots and no rarity → still 0 (offers page, nothing to judge yet)
+        self.assertEqual(engine.state_rarity(s, engine.empty_state(encounter="none", champion="Garen")), 0)
 
     def test_reroll_flow(self):
         s = self.store
@@ -735,9 +758,10 @@ class RealDataTests(unittest.TestCase):
         self.assertTrue(view["upgrade"])
         self.assertEqual(view["offers_rarity"], 3)  # 첫 리롤은 다음 등급(프리즘)
         self.assertIn("첫 리롤은 프리즘", view["subline"] or "")
-        # rarity step hides prism for PROJECT
+        # no 등급 gate: even without a rarity chosen the next step is offers
         st2 = engine.empty_state(encounter="commandline", champion="Garen")
-        self.assertEqual(engine.current_step(s, st2), "rarity")
+        self.assertEqual(engine.current_step(s, st2), "offers")
+        self.assertEqual(engine.compute_view(s, st2)["step"], "offers")
 
     def test_random_draw_and_detection_apply(self):
         s = self.store
