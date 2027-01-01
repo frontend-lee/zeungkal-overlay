@@ -910,6 +910,7 @@ def empty_state(**kw: Any) -> dict[str, Any]:
         "picks": [],
         "rarity": 0,
         "slots": [],          # [{id, left, bonus}]
+        "rerolled_slots": [], # [bool] per slot: this slot was already rerolled
         "replacing": None,    # slot index being rerolled
         "rerolls": 0,
         "having": False,      # "이미 고른 증강 넣기" mode
@@ -945,6 +946,23 @@ def state_rarity(store: DataStore, state: dict[str, Any]) -> int:
     if not counts:
         return 0
     return sorted(counts.items(), key=lambda kv: (kv[1], kv[0]))[-1][0]
+
+
+def slot_reroll_flags(state: dict[str, Any]) -> list[bool]:
+    """Per-slot `already rerolled` flags aligned with `state['slots']`.
+
+    Older states without `rerolled_slots` fall back to `left <= 0` (a slot with
+    no reroll left was already rerolled).
+    """
+    slots = state.get("slots", []) or []
+    raw = state.get("rerolled_slots") or []
+    out: list[bool] = []
+    for i, s in enumerate(slots):
+        if i < len(raw):
+            out.append(bool(raw[i]))
+        else:
+            out.append(int(s.get("left", 0)) <= 0)
+    return out
 
 
 def current_step(store: DataStore, state: dict[str, Any]) -> str:
@@ -1021,12 +1039,13 @@ def _build_view(store: DataStore, builds: list[dict[str, Any]]) -> dict[str, Any
 # Human-readable reason lines (shown below each augment card)
 # ---------------------------------------------------------------------------
 
-REASON_SYNERGY = "synergy"        # ✓ 'A'와 시너지 (+2단계)
-REASON_ANTI = "anti"              # ⚠ 'B'와 역시너지 (-1단계)
-REASON_FIT = "fit"                # 빌드 궁합 +1단계
-REASON_FIT_BAD = "fit_bad"        # 빌드 궁합 -1단계
+REASON_SYNERGY = "synergy"        # 'A'와 시너지가 좋아요
+REASON_ANTI = "anti"              # 'B'와 시너지가 안 좋아요
+REASON_FIT = "fit"                # 빌드에 잘 맞아요
+REASON_FIT_BAD = "fit_bad"        # 빌드와 안 맞아요
 REASON_ITEM = "item"              # 고정템: 강철심장
 REASON_RISKY = "risky"            # 고점: 'A', 'B' 뜨면 S티어
+REASON_TIER = "tier"              # 일반 한 줄 요약 (핵심/무난/우선순위 낮음)
 REASON_NO_DATA = "nodata"         # 표본 부족 · 추천 데이터 없음
 
 
@@ -1044,23 +1063,24 @@ def card_reasons(
     build_fit: int = 0,
     champion: Optional[dict[str, Any]] = None,
     risky: Optional[dict[str, Any]] = None,
+    must: bool = False,
 ) -> list[dict[str, str]]:
-    """Concise Korean reason lines for one offered augment card.
+    """Short Korean reason lines for one offered augment card.
 
-    * positive synergy: `✓ 'A', 'B'와 시너지 (+2단계)` (shift = sum of |delta|
-      from the real SYNERGY_DELTA bucket of every synergy pick)
-    * negative synergy: `⚠ 'C'와 역시너지 (-1단계)`
-    * selected build type: `빌드 궁합 +N단계` / `빌드 궁합 -N단계`
-    * fixed items for this augment (`B` map, or the Weapon of Destiny item):
-      `고정템: 아이템명`
-    * risky high-roll pick: `고점: 'A', 'B' 뜨면 S티어`
-    * no tier data: `표본 부족 · 추천 데이터 없음`
+    One concise sentence per reason, with no tier-shift arithmetic tails:
+    * positive synergy: `이미 고른 'A', 'B' 증강과 시너지가 좋아요.`
+    * negative synergy: `이미 고른 'C' 증강과 시너지가 안 좋아요.`
+    * selected build type: `선택한 탱커 빌드에 잘 맞아요.` / `...와 안 맞아요.`
+    * fixed items: `이 증강을 고르면 아이템명 아이템을 함께 올려요.`
+    * risky high-roll pick: `다음 증강에서 'A', 'B' 같은 짝이 뜨면 최대 S티어예요.`
+    * no tier data: `아직 통계 표본이 부족해 판단하기 어려워요.`
+    * otherwise one short summary line (must / tier based).
     """
     reasons: list[dict[str, str]] = []
     if tier is None:
         reasons.append({
             "kind": REASON_NO_DATA,
-            "text": "아직 통계 표본이 충분하지 않아 티어와 시너지를 판단하기 어려워요.",
+            "text": "아직 통계 표본이 부족해 판단하기 어려워요.",
         })
         return reasons
 
@@ -1069,17 +1089,15 @@ def card_reasons(
     bad = [(p, d) for p, d in deltas if d > 0]
     if good:
         names = [store.augment_name(p) for p, _ in good]
-        shift = sum(-d for _, d in good)
         reasons.append({
             "kind": REASON_SYNERGY,
-            "text": f"✓ 이미 고른 {_quoted(names)} 증강과 잘 맞아 기본 티어보다 {shift}단계 올라가요.",
+            "text": f"이미 고른 {_quoted(names)} 증강과 시너지가 좋아요.",
         })
     if bad:
         names = [store.augment_name(p) for p, _ in bad]
-        shift = sum(d for _, d in bad)
         reasons.append({
             "kind": REASON_ANTI,
-            "text": f"⚠ 이미 고른 {_quoted(names)} 증강과 궁합이 맞지 않아 기본 티어보다 {shift}단계 내려가요.",
+            "text": f"이미 고른 {_quoted(names)} 증강과 시너지가 안 좋아요.",
         })
 
     if build_type and build_fit:
@@ -1087,12 +1105,12 @@ def card_reasons(
         if build_fit < 0:
             reasons.append({
                 "kind": REASON_FIT,
-                "text": f"선택한 {label} 빌드 방향에 잘 어울려 {-build_fit}단계 더 높게 평가돼요.",
+                "text": f"선택한 {label} 빌드에 잘 맞아요.",
             })
         else:
             reasons.append({
                 "kind": REASON_FIT_BAD,
-                "text": f"선택한 {label} 빌드 방향과 잘 맞지 않아 {build_fit}단계 낮게 평가돼요.",
+                "text": f"선택한 {label} 빌드와 안 맞아요.",
             })
 
     fixed = [int(x) for x in AUGMENT_ITEMS.get(int(aug_id), [])]
@@ -1103,7 +1121,7 @@ def card_reasons(
         item_names = ", ".join(store.item_name(i) for i in fixed)
         reasons.append({
             "kind": REASON_ITEM,
-            "text": f"이 증강을 고르면 {item_names} 아이템을 함께 올리는 구성이 핵심이에요.",
+            "text": f"이 증강을 고르면 {item_names} 아이템을 함께 올려요.",
         })
 
     if risky:
@@ -1111,8 +1129,19 @@ def card_reasons(
         if names:
             reasons.append({
                 "kind": REASON_RISKY,
-                "text": f"지금 단독 효율은 낮지만, 다음 증강에서 {_quoted(names)} 같은 짝이 뜨면 최대 {risky.get('tier', 'S')}티어까지 노릴 수 있어요.",
+                "text": f"다음 증강에서 {_quoted(names)} 같은 짝이 뜨면 최대 {risky.get('tier', 'S')}티어예요.",
             })
+
+    if not reasons:
+        if must:
+            text = "현재 챔피언 핵심 증강이에요."
+        elif tier in ("S", "A"):
+            text = "지금 가장 좋은 선택이에요."
+        elif tier in ("B", "C"):
+            text = "무난하게 고르기 좋은 증강이에요."
+        else:
+            text = "우선순위가 낮은 증강이에요."
+        reasons.append({"kind": REASON_TIER, "text": text})
     return reasons
 
 
@@ -1373,6 +1402,8 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
     pool_rarity = rarity + 1 if upgrade else rarity
     pool = store.pool_for_rarity(pool_rarity)
     v = verdict(slot_objs, picks, tiers, synergy, pool, upgrade=upgrade)
+    reroll_flags = slot_reroll_flags(state)
+    no_rerolls_left = not any(s["left"] > 0 for s in slot_objs)
     view["offers_rarity"] = pool_rarity
     view["offers_rarity_label"] = rarity_label(pool_rarity)
     view["verdict"] = {
@@ -1402,6 +1433,10 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             view["subline"] = f"첫 리롤은 {eff_label} 증강이 나와요"
         else:
             view["subline"] = f"티어가 더 높은 {eff_label} 증강: {v['total']}개 중 {v['better']}개"
+    elif no_rerolls_left:
+        view["subline"] = "더 이상 리롤할 수 없어요"
+    else:
+        view["subline"] = None
 
     rounds_left = Z - len(picks) - 1
     bonus_labels = enc.get("bonus") or []
@@ -1412,14 +1447,26 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
         entry = ranked_by_id.get(sid)
         if not aug or not entry:
             continue
-        if sid == take:
+        if no_rerolls_left:
+            # every slot used its reroll (or has none left) → choose instead of reroll
+            action = "pick"
+        elif sid == take:
             action = "take"
         elif sid in reroll:
             action = "reroll"
         elif sid == top_id:
             action = "keep"
+        elif (idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0:
+            # already rerolled while other slots still can reroll → never say 리롤
+            action = "keep"
         else:
             action = None
+        if action == "pick":
+            action_label = "★ 추천 · 고르세요" if sid == top_id else "고르세요"
+        elif action == "keep" and ((idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0) and sid != top_id:
+            action_label = "유지"
+        else:
+            action_label = {"take": "★ 선택", "reroll": "↻ 리롤", "keep": "남기기"}.get(action)
 
         risky = risky_pick(entry, picks, tiers, synergy, rounds_left)
         risky_view = None
@@ -1462,6 +1509,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             build_fit=fit,
             champion=ch,
             risky=risky_view,
+            must=bool(sid in (ch.get("must") or [])),
         )
 
         cards.append(
@@ -1485,7 +1533,8 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
                 "fit": fit_view,
                 "risky": risky_view,
                 "action": action,
-                "action_label": {"take": "★ 선택", "reroll": "↻ 리롤", "keep": "남기기"}.get(action),
+                "action_label": action_label,
+                "rerolled": bool((idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0),
                 "left": s["left"],
                 "bonus": s["bonus"],
                 "bonus_label": bonus_labels[s["bonus"] - 1] if bonus_labels and 0 < s["bonus"] <= len(bonus_labels) else None,
@@ -1532,17 +1581,25 @@ def pick_offer_augment(store: DataStore, state: dict[str, Any], aug_id: int) -> 
     """User selected an augment in the offer/reroll picker."""
     enc = encounter_by_id(state.get("encounter"))
     X, Z, _ = encounter_rules(enc)
-    st = {**state, "picks": list(state.get("picks", [])), "slots": [dict(s) for s in state.get("slots", [])]}
+    st = {
+        **state,
+        "picks": list(state.get("picks", [])),
+        "slots": [dict(s) for s in state.get("slots", [])],
+        "rerolled_slots": slot_reroll_flags(state),
+    }
     aug_id = int(aug_id)
     if st.get("replacing") is None:
         if len(st["slots"]) >= X:
             return st
         st["slots"].append({"id": aug_id, "left": default_slot_left(st["picks"]), "bonus": 0})
+        st["rerolled_slots"].append(False)
     else:
         idx = int(st["replacing"])
         if 0 <= idx < len(st["slots"]):
             old = st["slots"][idx]
             st["slots"][idx] = {"id": aug_id, "left": max(0, int(old.get("left", 0)) - 1), "bonus": 0}
+            if idx < len(st["rerolled_slots"]):
+                st["rerolled_slots"][idx] = True
         st["replacing"] = None
         st["rerolls"] = int(st.get("rerolls", 0)) + 1
     st["golden"] = False
@@ -1577,6 +1634,12 @@ def start_reroll(state: dict[str, Any], slot_index: int) -> dict[str, Any]:
 def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]) -> Optional[dict[str, Any]]:
     """Apply a screen-read set of 3-4 augment ids (ONNJ live-read behaviour).
 
+    Also detects per-slot rerolls from the screen diff:
+    * same set re-read/reordered → keep every slot's state (idempotent)
+    * some slots changed, at least one card kept → those changed slots were
+      rerolled in place: `rerolled_slots[k] = True` and `left` drops by 1
+    * all cards are new (no overlap) → new offer round: flags and left reset
+
     Returns the new state or None when the detection does not fit the current
     state (e.g. containing an augment that was already picked).
     """
@@ -1593,25 +1656,56 @@ def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]
         return None
     if len(ids) < X and all(any(i == int(s["id"]) for s in state.get("slots", [])) for i in ids):
         return None
-    old_slots = state.get("slots", [])
+    old_slots = state.get("slots", []) or []
+    old_ids = [int(s["id"]) for s in old_slots]
     old_by_id = {int(s["id"]): s for s in old_slots}
+    old_flags = slot_reroll_flags(state)
+    flag_by_id = {old_ids[k]: old_flags[k] for k in range(len(old_ids))}
     rarity = min((store.rarity_of(i) or 3) for i in ids)
-    new_slots = []
-    for i in ids:
+    # same offer round when slot count matches and at least one card overlaps
+    partial = bool(old_slots) and len(old_ids) == len(ids) and any(i in old_by_id for i in ids)
+    same_set = partial and set(old_ids) == set(ids) and len(set(old_ids)) == len(old_ids)
+
+    new_slots: list[dict[str, Any]] = []
+    new_flags: list[bool] = []
+    for k, i in enumerate(ids):
         prev = old_by_id.get(i)
-        left = int(prev["left"]) if prev else default_slot_left(picks)
-        bonus = int(prev.get("bonus", 0)) if prev else 0
-        new_slots.append({"id": i, "left": left, "bonus": bonus})
-    rerolled = any(int(s["id"]) in ids for s in old_slots)
+        if prev is not None:
+            new_slots.append({
+                "id": i,
+                "left": int(prev.get("left", 0)),
+                "bonus": int(prev.get("bonus", 0)),
+            })
+            new_flags.append(bool(flag_by_id.get(i, False)))
+            continue
+        if partial:
+            base = old_slots[k] if k < len(old_slots) else None
+            if base is not None and int(base["id"]) in ids:
+                # the old card at this position just moved: no reroll consumed
+                left = int(base.get("left", 0))
+                flag = bool(old_flags[k]) if k < len(old_flags) else False
+            else:
+                prev_left = int(base.get("left", 0)) if base is not None else default_slot_left(picks)
+                left = max(0, prev_left - 1)
+                flag = True
+            new_slots.append({"id": i, "left": left, "bonus": 0})
+            new_flags.append(flag)
+        else:
+            # first offer of this round (or a completely new round)
+            new_slots.append({"id": i, "left": default_slot_left(picks), "bonus": 0})
+            new_flags.append(False)
+
+    reroll_event = partial and not same_set and any(o != n for o, n in zip(old_ids, ids))
     new_state = {
         **state,
         "encounter": state.get("encounter") or "none",
         "picks": picks,
         "rarity": rarity,
         "slots": new_slots,
+        "rerolled_slots": new_flags,
         "replacing": None,
         "having": False,
-        "rerolls": int(state.get("rerolls", 0)) + (1 if rerolled else 0),
+        "rerolls": int(state.get("rerolls", 0)) + (1 if reroll_event else 0),
         "golden": False,
     }
     return new_state

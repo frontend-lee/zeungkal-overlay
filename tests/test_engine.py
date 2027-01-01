@@ -421,27 +421,27 @@ class ReasonAndItemSetTests(unittest.TestCase):
         )
         self.assertEqual(len(rs), 1)
         self.assertEqual(rs[0]["kind"], engine.REASON_SYNERGY)
-        self.assertEqual(rs[0]["text"], "✓ 이미 고른 '증강셋', '증강넷' 증강과 잘 맞아 기본 티어보다 3단계 올라가요.")
+        self.assertEqual(rs[0]["text"], "이미 고른 '증강셋', '증강넷' 증강과 시너지가 좋아요.")
         rs = engine.card_reasons(s, aug_id=5, tier="C", pick_deltas=[(7, 1)])
         self.assertEqual(rs[0]["kind"], engine.REASON_ANTI)
-        self.assertEqual(rs[0]["text"], "⚠ 이미 고른 '증강칠' 증강과 궁합이 맞지 않아 기본 티어보다 1단계 내려가요.")
+        self.assertEqual(rs[0]["text"], "이미 고른 '증강칠' 증강과 시너지가 안 좋아요.")
         # both directions together
         rs = engine.card_reasons(s, aug_id=5, tier="B", pick_deltas=[(3, -2), (7, 1)])
         self.assertEqual([r["kind"] for r in rs], [engine.REASON_SYNERGY, engine.REASON_ANTI])
-        self.assertIn("2단계 올라가요", rs[0]["text"])
-        self.assertIn("1단계 내려가요", rs[1]["text"])
+        self.assertIn("시너지가 좋아요", rs[0]["text"])
+        self.assertIn("시너지가 안 좋아요", rs[1]["text"])
 
     def test_build_fit_reason_lines(self):
         s = self._FakeStore()
         rs = engine.card_reasons(s, aug_id=5, tier="A", build_type="tank", build_fit=-1)
         self.assertEqual(rs[0]["kind"], engine.REASON_FIT)
-        self.assertEqual(rs[0]["text"], "선택한 탱커 빌드 방향에 잘 어울려 1단계 더 높게 평가돼요.")
+        self.assertEqual(rs[0]["text"], "선택한 탱커 빌드에 잘 맞아요.")
         rs = engine.card_reasons(s, aug_id=5, tier="C", build_type="crit", build_fit=2)
         self.assertEqual(rs[0]["kind"], engine.REASON_FIT_BAD)
-        self.assertEqual(rs[0]["text"], "선택한 치명타 빌드 방향과 잘 맞지 않아 2단계 낮게 평가돼요.")
-        # neutral fit produces no line
+        self.assertEqual(rs[0]["text"], "선택한 치명타 빌드와 안 맞아요.")
+        # neutral fit produces no fit line (only the short tier summary)
         rs = engine.card_reasons(s, aug_id=5, tier="A", build_type="tank", build_fit=0)
-        self.assertEqual(rs, [])
+        self.assertEqual([r["kind"] for r in rs], [engine.REASON_TIER])
 
     def test_fixed_item_reason_line(self):
         s = self._FakeStore()
@@ -449,24 +449,55 @@ class ReasonAndItemSetTests(unittest.TestCase):
         rs = engine.card_reasons(s, aug_id=2141, tier="A")
         self.assertEqual(len(rs), 1)
         self.assertEqual(rs[0]["kind"], engine.REASON_ITEM)
-        self.assertEqual(rs[0]["text"], "이 증강을 고르면 선체 파괴자, 거대한 아홉이, 죽음의 춤 아이템을 함께 올리는 구성이 핵심이에요.")
+        self.assertEqual(rs[0]["text"], "이 증강을 고르면 선체 파괴자, 거대한 아홉이, 죽음의 춤 아이템을 함께 올려요.")
         # 3081 (운명의 무기) -> champion's weapon item
         champ = {"weapon": {"items": [2517], "strong": False}}
         rs = engine.card_reasons(s, aug_id=3081, tier="B", champion=champ)
-        self.assertEqual(rs[0]["text"], "이 증강을 고르면 운명템 아이템을 함께 올리는 구성이 핵심이에요.")
-        # plain augment -> no item line
-        self.assertEqual(engine.card_reasons(s, aug_id=5, tier="A"), [])
+        self.assertEqual(rs[0]["text"], "이 증강을 고르면 운명템 아이템을 함께 올려요.")
+        # plain augment -> one short tier summary line
+        plain = engine.card_reasons(s, aug_id=5, tier="A")
+        self.assertEqual(plain, [{"kind": engine.REASON_TIER, "text": "지금 가장 좋은 선택이에요."}])
 
     def test_risky_and_no_data_reason_lines(self):
         s = self._FakeStore()
         rs = engine.card_reasons(s, aug_id=5, tier="C", risky={"tier": "S", "partners": ["X", "Y"]})
         self.assertEqual(rs[0]["kind"], engine.REASON_RISKY)
-        self.assertEqual(rs[0]["text"], "지금 단독 효율은 낮지만, 다음 증강에서 'X', 'Y' 같은 짝이 뜨면 최대 S티어까지 노릴 수 있어요.")
+        self.assertEqual(rs[0]["text"], "다음 증강에서 'X', 'Y' 같은 짝이 뜨면 최대 S티어예요.")
         # partners capped at 3
         rs = engine.card_reasons(s, aug_id=5, tier="C", risky={"tier": "A", "partners": ["a", "b", "c", "d"]})
-        self.assertEqual(rs[0]["text"], "지금 단독 효율은 낮지만, 다음 증강에서 'a', 'b', 'c' 같은 짝이 뜨면 최대 A티어까지 노릴 수 있어요.")
+        self.assertEqual(rs[0]["text"], "다음 증강에서 'a', 'b', 'c' 같은 짝이 뜨면 최대 A티어예요.")
         rs = engine.card_reasons(s, aug_id=5, tier=None)
-        self.assertEqual(rs, [{"kind": engine.REASON_NO_DATA, "text": "아직 통계 표본이 충분하지 않아 티어와 시너지를 판단하기 어려워요."}])
+        self.assertEqual(rs, [{"kind": engine.REASON_NO_DATA, "text": "아직 통계 표본이 부족해 판단하기 어려워요."}])
+
+    def test_card_reasons_are_short_without_tier_shift_phrases(self):
+        """Every reason line is one concise sentence — no 'tier up/down' arithmetic tails."""
+        s = self._FakeStore()
+        banned = [
+            "한 티어", "티어 올라", "티어 내려", "티어 상승", "티어 하락",
+            "평가가 올라", "평가가 내려", "단계 올라", "단계 내려", "단계 더",
+            "단계 낮게", "기본 티어보다",
+        ]
+        cases = [
+            dict(aug_id=5, tier=None),
+            dict(aug_id=5, tier="S"),
+            dict(aug_id=5, tier="B", must=True),
+            dict(aug_id=5, tier="A", pick_deltas=[(3, -2), (4, -1)]),
+            dict(aug_id=5, tier="C", pick_deltas=[(7, 1)]),
+            dict(aug_id=5, tier="B", pick_deltas=[(3, -2), (7, 1)]),
+            dict(aug_id=5, tier="A", build_type="tank", build_fit=-1),
+            dict(aug_id=5, tier="C", build_type="crit", build_fit=2),
+            dict(aug_id=2141, tier="A"),
+            dict(aug_id=3081, tier="B", champion={"weapon": {"items": [2517]}}),
+            dict(aug_id=5, tier="C", risky={"tier": "S", "partners": ["X", "Y"]}),
+            dict(aug_id=5, tier="D"),
+        ]
+        for kw in cases:
+            rs = engine.card_reasons(s, **kw)
+            self.assertTrue(rs, kw)
+            for r in rs:
+                for bad in banned:
+                    self.assertNotIn(bad, r["text"], (kw, r["text"]))
+                self.assertLessEqual(len(r["text"]), 70, (kw, r["text"]))
 
     def test_build_shop_item_set_structure(self):
         class _S:
@@ -816,8 +847,8 @@ class RealDataTests(unittest.TestCase):
         kinds = [r["kind"] for r in card["reasons"]]
         self.assertIn(engine.REASON_RISKY, kinds)
         risky_line = next(r["text"] for r in card["reasons"] if r["kind"] == engine.REASON_RISKY)
-        self.assertTrue(risky_line.startswith("지금 단독 효율은 낮지만, 다음 증강에서 '"))
-        self.assertIn("최대 S티어까지 노릴 수 있어요.", risky_line)
+        self.assertTrue(risky_line.startswith("다음 증강에서 '"))
+        self.assertIn("최대 S티어예요.", risky_line)
         self.assertEqual(card["reasons_text"], [r["text"] for r in card["reasons"]])
 
     def test_view_reasons_synergy_lines_real_data(self):
@@ -849,7 +880,7 @@ class RealDataTests(unittest.TestCase):
         card = next(c for c in view["cards"] if c["id"] == a_id)
         syn = [r for r in card["reasons"] if r["kind"] == engine.REASON_SYNERGY]
         self.assertEqual(len(syn), 1, card["reasons"])
-        self.assertEqual(syn[0]["text"], f"✓ 이미 고른 '{s.augment_name(p_id)}' 증강과 잘 맞아 기본 티어보다 2단계 올라가요.")
+        self.assertEqual(syn[0]["text"], f"이미 고른 '{s.augment_name(p_id)}' 증강과 시너지가 좋아요.")
         # per-pick deltas exposed with the real bucket value
         self.assertIn([int(p_id), -2], card["pick_deltas"])
 
@@ -887,9 +918,9 @@ class RealDataTests(unittest.TestCase):
         self.assertEqual(len(fit_lines), 1, card["reasons"])
         label = engine.BUILD_TYPE_LABELS[btype]
         if delta < 0:
-            self.assertEqual(fit_lines[0], f"선택한 {label} 빌드 방향에 잘 어울려 {abs(delta)}단계 더 높게 평가돼요.")
+            self.assertEqual(fit_lines[0], f"선택한 {label} 빌드에 잘 맞아요.")
         else:
-            self.assertEqual(fit_lines[0], f"선택한 {label} 빌드 방향과 잘 맞지 않아 {abs(delta)}단계 낮게 평가돼요.")
+            self.assertEqual(fit_lines[0], f"선택한 {label} 빌드와 안 맞아요.")
 
         # fixed item line from the B map (2141 -> 3074, 3748, 6698) on a card
         garen = s.champion("Garen")
@@ -919,7 +950,7 @@ class RealDataTests(unittest.TestCase):
         card = next(c for c in view["cards"] if c["id"] == unknown)
         self.assertIsNone(card["tier"])
         self.assertEqual(card["reasons"], [
-            {"kind": engine.REASON_NO_DATA, "text": "아직 통계 표본이 충분하지 않아 티어와 시너지를 판단하기 어려워요."}
+            {"kind": engine.REASON_NO_DATA, "text": "아직 통계 표본이 부족해 판단하기 어려워요."}
         ])
 
     def test_recommended_and_item_set_real_data(self):
@@ -952,6 +983,93 @@ class RealDataTests(unittest.TestCase):
         self.assertNotIn("6664", ids2)
         # weapon block is not duplicated when the weapon item is already in the core list
         self.assertNotIn("운명의 무기", [b["type"] for b in item_set2["blocks"]])
+
+
+@unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
+class RerollDetectionTests(unittest.TestCase):
+    """Auto-detect per-slot rerolls from the screen diff and stop offering rerolls."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store = engine.DataStore.load()
+
+    def _garen_state(self):
+        s = self.store
+        pool = s.pool_for_rarity(2)
+        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        for i in (0, 10, 20):
+            st = engine.pick_offer_augment(s, st, pool[i])
+        return st, pool
+
+    def test_single_slot_reroll_is_detected_and_never_gets_reroll_badge(self):
+        s = self.store
+        st, pool = self._garen_state()
+        self.assertEqual(st["rerolled_slots"], [False, False, False])
+        new_ids = [pool[0], pool[11], pool[20]]
+        st2 = engine.apply_detected_cards(s, st, new_ids)
+        self.assertIsNotNone(st2)
+        self.assertEqual([x["id"] for x in st2["slots"]], new_ids)
+        self.assertEqual(st2["rerolled_slots"], [False, True, False])
+        self.assertEqual([x["left"] for x in st2["slots"]], [1, 0, 1])
+        self.assertEqual(st2["rerolls"], 1)
+        # re-detecting the same cards is idempotent (no extra reroll counted)
+        st2b = engine.apply_detected_cards(s, st2, new_ids)
+        self.assertEqual(st2b["rerolls"], 1)
+        self.assertEqual(st2b["rerolled_slots"], [False, True, False])
+        view = engine.compute_view(s, st2)
+        card1 = next(c for c in view["cards"] if c["id"] == pool[11])
+        self.assertTrue(card1["rerolled"])
+        self.assertEqual(card1["left"], 0)
+        self.assertNotEqual(card1["action"], "reroll")
+        self.assertNotIn("리롤", card1["action_label"] or "")
+        reroll_cards = [c for c in view["cards"] if c["action"] == "reroll"]
+        self.assertNotIn(pool[11], [c["id"] for c in reroll_cards])
+
+    def test_all_slots_rerolled_switches_to_pick_and_resets_on_new_round(self):
+        s = self.store
+        st, pool = self._garen_state()
+        ids = [pool[0], pool[10], pool[20]]
+        # reroll one slot at a time, each detected as a single-slot screen diff
+        for k, new_aug in ((0, pool[11]), (1, pool[12]), (2, pool[13])):
+            ids[k] = new_aug
+            st2 = engine.apply_detected_cards(s, st, list(ids))
+            self.assertIsNotNone(st2)
+            st = st2
+        self.assertEqual(st["rerolled_slots"], [True, True, True])
+        self.assertEqual([int(x["left"]) for x in st["slots"]], [0, 0, 0])
+        view = engine.compute_view(s, st)
+        self.assertEqual(view["verdict"]["reroll"], [])
+        self.assertEqual([c["action"] for c in view["cards"]], ["pick", "pick", "pick"])
+        self.assertEqual(sum(1 for c in view["cards"] if c["action"] == "reroll"), 0)
+        self.assertEqual(sum(1 for c in view["cards"] if "리롤" in (c["action_label"] or "")), 0)
+        labels = [c["action_label"] for c in view["cards"]]
+        self.assertEqual(sum(1 for l in labels if "고르세요" in (l or "")), 3)
+        self.assertTrue(any("추천" in l and "고르세요" in l for l in labels))
+        self.assertIn("고르세요", view["headline"])
+        self.assertIn("더 이상 리롤할 수 없어요", view["subline"] or "")
+        # all 3 cards replaced (no overlap) → new round: flags and left reset
+        fresh = [pool[30], pool[31], pool[32]]
+        st_new = engine.apply_detected_cards(s, st, fresh)
+        self.assertIsNotNone(st_new)
+        self.assertEqual(st_new["rerolled_slots"], [False, False, False])
+        self.assertEqual([int(x["left"]) for x in st_new["slots"]], [1, 1, 1])
+        self.assertEqual(st_new["rerolls"], st["rerolls"])  # new round is not a reroll
+        view_new = engine.compute_view(s, st_new)
+        self.assertIn(view_new["step"], ("verdict",))
+        self.assertTrue(all(not c["rerolled"] for c in view_new["cards"]))
+        # confirming a pick resets the offer round state as well
+        picked = engine.take_card(s, st, pool[13])
+        self.assertEqual(picked["rerolled_slots"], [])
+        self.assertEqual(picked["slots"], [])
+        self.assertEqual(len(picked["picks"]), 1)
+
+    def test_manual_reroll_marks_slot_and_full_reroll_resets_every_slot(self):
+        s = self.store
+        st, pool = self._garen_state()
+        st = engine.start_reroll(st, 1)
+        st = engine.pick_offer_augment(s, st, pool[11])
+        self.assertEqual(st["rerolled_slots"], [False, True, False])
+        self.assertEqual(st["slots"][1]["left"], 0)
 
 
 if __name__ == "__main__":

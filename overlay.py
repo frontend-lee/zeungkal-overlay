@@ -6,8 +6,8 @@
 
   A. CardOverlayWindow  — 증강 3~4장이 화면에 뜬 순간에만 나타나는 투명 클릭통과
                           오버레이. 실제 게임 카드 바로 위의 통합 패널 하나에 티어·
-                          판정(★ 선택/↻ 리롤/남기기)·필수 배지와 이유 전문(시너지·
-                          역시너지·빌드 궁합·고정템·고점)을 전부 그립니다. 카드 아래
+                          판정(★ 선택/↻ 리롤/남기기/고르세요)·필수 배지와 짧은 이유
+                          한 줄(시너지·역시너지·빌드 궁합·고정템·고점)을 전부 그립니다. 카드 아래
                           (카드 하단·리롤 버튼·Blitz.gg 영역)에는 아무것도 그리지 않으며
                           증강 화면이 없으면 완전히 사라집니다.
   B. ItemBarWindow      — 인게임 아이템 창 위에 붙는 6칸 미니 추천 빌드 바.
@@ -69,6 +69,127 @@ APP_NAME = "ARAM Mayhem Overlay"
 APP_VERSION = "2.0"
 
 ROOT = Path(__file__).resolve().parent
+
+SINGLE_INSTANCE_NAME = "zeungkal-overlay-single-instance"
+TRAY_HIDE_TITLE = "아수라장 오버레이"
+TRAY_HIDE_MESSAGE = "트레이로 숨겨졌어요. F7 또는 트레이 아이콘으로 다시 열 수 있어요."
+
+
+class SingleInstanceGuard:
+    """Prevent duplicate overlay processes.
+
+    Uses only QtNetwork (QLocalServer / QLocalSocket, no extra dependency).
+    The first instance listens on a fixed server name; a second launch sends
+    `activate` to it (which brings the existing window to the foreground) and
+    exits with code 0. A stale socket left by a crash is removed before listen.
+    """
+
+    MESSAGE = b"activate\n"
+
+    def __init__(self, name: str = SINGLE_INSTANCE_NAME):
+        self.name = str(name)
+        self._server: Any = None
+        self._on_activate: Any = None
+        self._primary = False
+
+    def notify_existing(self) -> bool:
+        """Send `activate` to a running primary instance; True if one answered."""
+        try:
+            from PySide6.QtNetwork import QLocalSocket
+            sock = QLocalSocket()
+            sock.connectToServer(self.name)
+            if not sock.waitForConnected(300):
+                return False
+            sock.write(self.MESSAGE)
+            sock.flush()
+            sock.waitForBytesWritten(300)
+            sock.disconnectFromServer()
+            try:
+                sock.waitForDisconnected(200)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def listen(self, on_activate=None) -> bool:
+        """Start listening as the primary instance. Returns True on success."""
+        self._on_activate = on_activate
+        try:
+            from PySide6.QtNetwork import QLocalServer
+        except Exception:
+            return False
+        try:
+            # clean a leftover socket from a previous crash before binding
+            QLocalServer.removeServer(self.name)
+            server = QLocalServer()
+            if not server.listen(self.name):
+                return False
+            server.newConnection.connect(self._on_new_connection)
+            self._server = server
+            self._primary = True
+            return True
+        except Exception:
+            self._server = None
+            return False
+
+    def acquire(self, on_activate=None) -> bool:
+        """True when this process becomes the primary instance.
+
+        Otherwise the running instance was asked to activate and the caller
+        should exit immediately.
+        """
+        if self.notify_existing():
+            return False
+        return self.listen(on_activate)
+
+    def _on_new_connection(self) -> None:
+        server = self._server
+        if server is None:
+            return
+        try:
+            while server.hasPendingConnections():
+                sock = server.nextPendingConnection()
+                if sock is None:
+                    break
+                try:
+                    if sock.waitForReadyRead(200):
+                        data = bytes(sock.readAll()).decode("utf-8", "ignore")
+                        if "activate" in data:
+                            self._fire_activate()
+                except Exception:
+                    pass
+                try:
+                    sock.disconnectFromServer()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _fire_activate(self) -> None:
+        cb = self._on_activate
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not self._primary:
+            return
+        self._primary = False
+        if self._server is not None:
+            try:
+                self._server.close()
+            except Exception:
+                pass
+            self._server = None
+        try:
+            from PySide6.QtNetwork import QLocalServer
+            QLocalServer.removeServer(self.name)
+        except Exception:
+            pass
 
 
 def _app_dir() -> Path:
@@ -1665,6 +1786,7 @@ TIER_STYLE: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]
 TIER_NONE_STYLE = ((30, 41, 59, 235), (100, 116, 139, 230), (203, 213, 225))
 ACTION_STYLE: dict[str, tuple[str, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int]]] = {
     "take": ("★ 선택", (242, 209, 58, 250), (255, 238, 150, 255), (20, 16, 2)),
+    "pick": ("고르세요", (242, 209, 58, 250), (255, 238, 150, 255), (20, 16, 2)),
     "reroll": ("↻ 리롤", (56, 211, 232, 242), (150, 235, 245, 255), (4, 33, 42)),
     "keep": ("남기기", (52, 211, 153, 242), (140, 240, 200, 255), (4, 36, 26)),
 }
@@ -1676,6 +1798,7 @@ REASON_STYLE: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, in
     "fit_bad": ((58, 16, 26, 232), (251, 113, 133, 235), (254, 205, 211)),
     "item": ((14, 34, 62, 232), (96, 165, 250, 235), (191, 219, 254)),
     "risky": ((58, 42, 8, 235), (252, 211, 77, 238), (253, 230, 138)),
+    "tier": ((14, 28, 52, 232), (125, 170, 250, 235), (219, 234, 254)),
     "nodata": ((26, 32, 46, 228), (100, 116, 139, 225), (203, 213, 225)),
 }
 
@@ -3678,7 +3801,7 @@ class ManualPanel(QFrame):
             brow = QHBoxLayout()
             brow.setSpacing(4)
             b_take = QPushButton("골랐어요")
-            b_take.setObjectName("primary" if card.get("action") == "take" else "ghost")
+            b_take.setObjectName("primary" if card.get("action") in ("take", "pick") else "ghost")
             b_take.clicked.connect(lambda checked=False, aid=card["id"]: self.owner.take(aid))
             brow.addWidget(b_take, 1)
             if card.get("left", 0) > 0:
@@ -3821,6 +3944,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._screen_geo: Optional[QRect] = None
         self._dpr: float = 1.0
         self._monitor_rect: Optional[dict[str, int]] = None
+        self._quitting = False
 
         # layers (top-level transient windows, no parent so hiding the panel
         # does not hide them)
@@ -3970,13 +4094,13 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.btn_min.setObjectName("headerBtn")
         self.btn_min.setFixedWidth(26)
         self.btn_min.setToolTip("숨기기 (F7로 다시 열기)")
-        self.btn_min.clicked.connect(lambda: self.toggle_manual(False))
+        self.btn_min.clicked.connect(self.hide_to_tray)
         head_l.addWidget(self.btn_min)
         self.btn_quit = QPushButton("✕")
         self.btn_quit.setObjectName("headerBtn")
         self.btn_quit.setFixedWidth(26)
-        self.btn_quit.setToolTip("종료 (Ctrl+Q)")
-        self.btn_quit.clicked.connect(self.close)
+        self.btn_quit.setToolTip("트레이로 숨기기 (종료: Ctrl+Q)")
+        self.btn_quit.clicked.connect(self.hide_to_tray)
         head_l.addWidget(self.btn_quit)
         root.addWidget(head)
 
@@ -4179,7 +4303,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
         bind("F7", lambda: self.toggle_manual())
         bind("F10", lambda: self.new_game())
-        bind("Ctrl+Q", lambda: self.close())
+        bind("Ctrl+Q", lambda: self.quit_app())
 
     def _setup_tray(self) -> None:
         self.tray = None
@@ -4201,7 +4325,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             a_reset.triggered.connect(lambda: self.new_game())
             menu.addSeparator()
             a_quit = menu.addAction("종료 (Ctrl+Q)")
-            a_quit.triggered.connect(lambda: self.close())
+            a_quit.triggered.connect(lambda: self.quit_app())
             tray.setContextMenu(menu)
             tray.activated.connect(self._on_tray_activated)
             tray.show()
@@ -4217,6 +4341,62 @@ class ControlWindow(FramelessResizeMixin, QWidget):
                 self.toggle_manual()
         except Exception:
             pass
+
+    def _notify_tray_hidden(self) -> None:
+        """Windows native tray toast: the panel was hidden to the tray."""
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            return
+        try:
+            if hasattr(tray, "supportsMessages") and not tray.supportsMessages():
+                return
+            from PySide6.QtWidgets import QSystemTrayIcon
+            icon = QSystemTrayIcon.MessageIcon.Information
+            tray.showMessage(TRAY_HIDE_TITLE, TRAY_HIDE_MESSAGE, icon, 3000)
+        except Exception:
+            pass
+
+    def hide_to_tray(self) -> None:
+        """Hide the control panel to the system tray and show a toast."""
+        was_open = bool(self.manual_open) or self.isVisible()
+        self.manual_open = False
+        self.hide()
+        if was_open:
+            self._notify_tray_hidden()
+
+    def quit_app(self) -> None:
+        """Truly exit the app (Ctrl+Q / tray 종료) — never shows the tray toast."""
+        self._quitting = True
+        self.close()
+
+    def _bring_to_front(self) -> None:
+        """Show the control window and bring it to the foreground."""
+        try:
+            if self.isMinimized():
+                self.showNormal()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                hwnd = int(self.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+
+    def activate_from_second_instance(self) -> None:
+        """Another launch asked this running instance to come to the front."""
+        self.manual_open = True
+        self._panel_user_opened = True
+        try:
+            self.panel.refresh(self.view)
+        except Exception:
+            pass
+        self._bring_to_front()
 
     # -- painting / dragging -------------------------------------------------
     def paintEvent(self, e):  # noqa: N802
@@ -4275,7 +4455,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         elif name == "F10":
             self.new_game()
         elif name == "Ctrl+Q":
-            self.close()
+            self.quit_app()
 
     # -- state helpers ------------------------------------------------------
     def set_state(self, st: dict[str, Any], panel_step: Optional[str] = None) -> None:
@@ -4807,7 +4987,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.refresh()
 
     def choose_rarity(self, r: int) -> None:
-        self.state = {**self.state, "rarity": int(r), "slots": [], "replacing": None, "golden": False}
+        self.state = {**self.state, "rarity": int(r), "slots": [], "rerolled_slots": [], "replacing": None, "golden": False}
         self.panel_step = None
         self.refresh()
         self._try_apply_last_detection()
@@ -4827,8 +5007,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
     def remove_slot(self, index: int) -> None:
         slots = list(self.state.get("slots", []))
         if 0 <= index < len(slots):
+            flags = engine.slot_reroll_flags(self.state)
             slots.pop(index)
-            self.state = {**self.state, "slots": slots, "replacing": None}
+            if 0 <= index < len(flags):
+                flags.pop(index)
+            self.state = {**self.state, "slots": slots, "rerolled_slots": flags, "replacing": None}
             self.panel_step = "offers"
             self.refresh()
 
@@ -4954,6 +5137,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
     def toggle_manual(self, force: Optional[bool] = None) -> None:
         on = (not self.manual_open) if force is None else bool(force)
+        was_open = bool(self.manual_open) or self.isVisible()
         self.manual_open = on
         if on:
             self._panel_user_opened = True
@@ -4962,6 +5146,8 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self.raise_()
         else:
             self.hide()
+            if was_open:
+                self._notify_tray_hidden()
 
     def start_capture(self) -> None:
         if self.capture_worker is not None:
@@ -5047,6 +5233,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
                 **st,
                 "picks": [*picks, int(aug_id)],
                 "slots": [],
+                "rerolled_slots": [],
                 "rarity": 0,
                 "replacing": None,
                 "rerolls": 0,
@@ -5157,6 +5344,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         save_settings(out)
 
     def closeEvent(self, e):  # noqa: N802
+        self._quitting = True
         try:
             if self.capture_worker is not None:
                 self.capture_worker.stop()
@@ -5217,6 +5405,18 @@ OverlayWindow = ControlWindow
 # ---------------------------------------------------------------------------
 
 
+def _ensure_qt_app() -> QApplication:
+    monkey = os.environ.get("ARAM_MAYHEM_QT_PLATFORM")
+    if monkey:
+        os.environ.setdefault("QT_QPA_PLATFORM", monkey)
+    _configure_high_dpi()
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName(APP_NAME)
+    _apply_app_font(app)
+    app.setStyleSheet(QSS)
+    return app
+
+
 def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlWindow]:
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--monitor", type=int, default=None, help="mss 모니터 번호 (1=주 모니터)")
@@ -5236,14 +5436,7 @@ def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlW
         _report_startup_error("인터넷이 되는 상태에서 `python sync_data.py` 를 한 번 실행해 데이터를 받아 주세요.")
         raise SystemExit(2)
 
-    monkey = os.environ.get("ARAM_MAYHEM_QT_PLATFORM")
-    if monkey:
-        os.environ.setdefault("QT_QPA_PLATFORM", monkey)
-    _configure_high_dpi()
-    app = QApplication.instance() or QApplication(sys.argv[:1])
-    app.setApplicationName(APP_NAME)
-    _apply_app_font(app)
-    app.setStyleSheet(QSS)
+    app = _ensure_qt_app()
 
     monitor = args.monitor if args.monitor is not None else int(settings.get("monitor", 1) or 1)
     roi = tuple(args.roi) if args.roi else (tuple(settings["roi"]) if settings.get("roi") else None)
@@ -5261,13 +5454,34 @@ def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlW
 
 def main(argv: Optional[list[str]] = None) -> int:
     headless = _setup_standard_streams()
+    guard: Optional[SingleInstanceGuard] = None
     try:
+        _app = _ensure_qt_app()
+        guard = SingleInstanceGuard()
+        holder: dict[str, Any] = {"win": None}
+
+        def _activate() -> None:
+            w = holder.get("win")
+            if w is not None:
+                w.activate_from_second_instance()
+
+        if not guard.acquire(on_activate=_activate):
+            # another instance is already running → it was asked to come forward
+            return 0
         app, win = create_app(argv)
+        holder["win"] = win
+        win._instance_guard = guard
         win.show_panel()   # shown briefly at startup so the user sees it's alive
-        return app.exec()
+        code = app.exec()
+        guard.close()
+        return code
     except SystemExit:
+        if guard is not None:
+            guard.close()
         raise
     except Exception as exc:
+        if guard is not None:
+            guard.close()
         if headless:
             _log_fatal_error(exc)
         else:
