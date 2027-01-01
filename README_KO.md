@@ -44,7 +44,8 @@
 - ①~④(업데이트·설치·데이터 동기화) 동안에는 콘솔창이 보이고, ⑤에서 오버레이를 `.venv\Scripts\pythonw.exe`로 백그라운드 실행한 뒤 `run.bat`이 바로 끝나 **콘솔창이 자동으로 닫힙니다**.
 - 콘솔을 유지한 채 디버그하고 싶으면 `run.bat --console`으로 실행합니다(이때는 기존처럼 `python.exe`로 실행되고 콘솔창이 남아 있습니다).
 - `.venv\Scripts\pythonw.exe`가 없으면 자동으로 기존 방식(`python.exe`, 콘솔 유지)으로 폴백합니다.
-- `pythonw` 실행 중 시작 단계에서 치명적 오류가 나면 콘솔이 없으므로 실행 폴더의 `overlay_error.log`에 기록됩니다(512KB를 넘으면 시작 시 비움).
+- `pythonw` 실행 중 시작 단계에서 치명적 오류가 나면 콘솔이 없으므로 실행 폴더의 `overlay_error.log`에 기록됩니다(512KB를 넘으면 시작 시 비움). Python 예외로 잡히지 않는 Qt/C++ 크래시(세그폴트 등)도 `faulthandler`가 같은 파일에 스택을 append로 남깁니다.
+- 실행 진입·단일 인스턴스 결과·이벤트 루프 종료 코드는 가벼운 `overlay_startup.log`에 append로 남습니다(`overlay_error.log`는 오류 전용 유지). 이미 실행 중인 인스턴스가 있으면 그 창을 앞으로 가져오고 조용히 종료하며(콘솔 실행이면 `already running; activated existing instance` 한 줄), 단일 인스턴스 서버를 열지 못하면 경고만 남기고 그대로 실행합니다(fail-open).
 ```bat
 pip install -r requirements.txt
 python sync_data.py

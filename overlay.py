@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import http.client
 import json
 import os
@@ -82,6 +83,11 @@ class SingleInstanceGuard:
     The first instance listens on a fixed server name; a second launch sends
     `activate` to it (which brings the existing window to the foreground) and
     exits with code 0. A stale socket left by a crash is removed before listen.
+
+    Fail-open: the process exits as a duplicate ONLY when `activate` was
+    actually delivered to a running instance. If listening fails (Named Pipe,
+    permissions, QtNetwork trouble) the reason is logged as a warning and the
+    app still starts — it never closes silently with exit code 0.
     """
 
     MESSAGE = b"activate\n"
@@ -91,53 +97,104 @@ class SingleInstanceGuard:
         self._server: Any = None
         self._on_activate: Any = None
         self._primary = False
+        self.last_error = ""
+
+    @property
+    def listening(self) -> bool:
+        """True only when the local server is actually bound and listening."""
+        return bool(self._primary)
 
     def notify_existing(self) -> bool:
-        """Send `activate` to a running primary instance; True if one answered."""
+        """Send `activate` to a running primary instance; True only if it was delivered."""
         try:
             from PySide6.QtNetwork import QLocalSocket
             sock = QLocalSocket()
             sock.connectToServer(self.name)
             if not sock.waitForConnected(300):
                 return False
-            sock.write(self.MESSAGE)
+            if sock.write(self.MESSAGE) <= 0:
+                return False
             sock.flush()
             sock.waitForBytesWritten(300)
             sock.disconnectFromServer()
             try:
-                sock.waitForDisconnected(200)
+                # waitForDisconnected() warns (and is pointless) when already unconnected
+                unconnected = getattr(QLocalSocket, "UnconnectedState", None)
+                if unconnected is None:
+                    unconnected = getattr(getattr(QLocalSocket, "LocalSocketState", object), "UnconnectedState", None)
+                if unconnected is None or sock.state() != unconnected:
+                    sock.waitForDisconnected(200)
             except Exception:
                 pass
             return True
         except Exception:
             return False
 
+    def _warn(self, message: str) -> None:
+        self.last_error = message
+        msg = f"[경고] single-instance: {message}"
+        try:
+            _report_startup_error(msg)
+        except Exception:
+            try:
+                if sys.stderr is not None:
+                    print(msg, file=sys.stderr)
+            except Exception:
+                pass
+
     def listen(self, on_activate=None) -> bool:
-        """Start listening as the primary instance. Returns True on success."""
+        """Start listening as the primary instance (fail-open).
+
+        Returns True when the app should keep running: either the server is
+        bound (`self.listening` True) or listening failed and we fail open
+        (`self.listening` False, `self.last_error` holds the reason).
+        """
         self._on_activate = on_activate
         try:
             from PySide6.QtNetwork import QLocalServer
-        except Exception:
-            return False
+        except Exception as e:
+            self._server = None
+            self._primary = False
+            self._warn(f"QtNetwork unavailable ({e}); continuing without duplicate-instance guard (fail-open)")
+            return True
+        server = None
         try:
             # clean a leftover socket from a previous crash before binding
             QLocalServer.removeServer(self.name)
             server = QLocalServer()
             if not server.listen(self.name):
-                return False
+                reason = ""
+                try:
+                    reason = str(server.errorString() or "")
+                except Exception:
+                    reason = ""
+                self._server = None
+                self._primary = False
+                self._warn(
+                    f"listen('{self.name}') failed: {reason or 'unknown error'}; "
+                    "continuing without duplicate-instance guard (fail-open)"
+                )
+                return True
             server.newConnection.connect(self._on_new_connection)
             self._server = server
             self._primary = True
+            self.last_error = ""
             return True
-        except Exception:
+        except Exception as e:
             self._server = None
-            return False
+            self._primary = False
+            self._warn(
+                f"listen('{self.name}') raised {e!r}; "
+                "continuing without duplicate-instance guard (fail-open)"
+            )
+            return True
 
     def acquire(self, on_activate=None) -> bool:
-        """True when this process becomes the primary instance.
+        """True when this process should keep running as the primary instance.
 
-        Otherwise the running instance was asked to activate and the caller
-        should exit immediately.
+        False only when an existing instance actually received `activate`
+        (it brings its window forward and we exit 0). If no existing instance
+        answered, listening failures fail open and still return True.
         """
         if self.notify_existing():
             return False
@@ -206,10 +263,84 @@ def _resource_dir() -> Path:
 
 ERROR_LOG_NAME = "overlay_error.log"
 _ERROR_LOG_MAX_BYTES = 512 * 1024
+STARTUP_LOG_NAME = "overlay_startup.log"
+_STARTUP_LOG_MAX_BYTES = 128 * 1024
+DUPLICATE_NOTICE = "already running; activated existing instance"
+
+# Kept referenced for the whole process lifetime so faulthandler's file stays open.
+_FAULTHANDLER_FILE: Any = None
 
 
 def _error_log_path() -> Path:
     return _app_dir() / ERROR_LOG_NAME
+
+
+def _startup_log_path() -> Path:
+    return _app_dir() / STARTUP_LOG_NAME
+
+
+def _startup_log(message: str) -> None:
+    """Lightweight launch/exit diagnostic trace in overlay_startup.log.
+
+    overlay_error.log stays reserved for real errors. Never raises: a
+    diagnostic line must not be able to break startup.
+    """
+    try:
+        path = _startup_log_path()
+        try:
+            if path.exists() and path.stat().st_size > _STARTUP_LOG_MAX_BYTES:
+                path.unlink()
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + message + "\n")
+    except Exception:
+        pass
+
+
+def _print_duplicate_notice(headless: bool) -> None:
+    """One stderr line when a second launch only activated the existing instance.
+
+    Exiting because another instance is already running is normal, not an
+    error, so this never goes to overlay_error.log. pythonw.exe has no console
+    (its stderr is the error log), so nothing is printed there; the startup
+    log still records the event.
+    """
+    if headless:
+        return
+    try:
+        if sys.stderr is not None:
+            print(DUPLICATE_NOTICE, file=sys.stderr)
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _enable_faulthandler() -> bool:
+    """Dump Python/C stacks to overlay_error.log on hard crashes (segfault etc.).
+
+    Works for pythonw.exe (no console). The log is opened in append mode so an
+    empty/existing overlay_error.log is never truncated or filled with junk;
+    the handle is held in _FAULTHANDLER_FILE for the process lifetime.
+    """
+    global _FAULTHANDLER_FILE
+    try:
+        fh = open(_error_log_path(), "a", encoding="utf-8")
+    except Exception:
+        return False
+    try:
+        faulthandler.enable(file=fh, all_threads=True)
+    except Exception:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        return False
+    _FAULTHANDLER_FILE = fh
+    return True
 
 
 def _setup_standard_streams() -> bool:
@@ -5769,8 +5900,13 @@ def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlW
 
 def main(argv: Optional[list[str]] = None) -> int:
     headless = _setup_standard_streams()
+    _enable_faulthandler()
     guard: Optional[SingleInstanceGuard] = None
     try:
+        _startup_log(
+            "start pid=%d headless=%s argv=%r"
+            % (os.getpid(), headless, list(argv) if argv is not None else sys.argv[1:])
+        )
         _app = _ensure_qt_app()
         guard = SingleInstanceGuard()
         holder: dict[str, Any] = {"win": None}
@@ -5781,22 +5917,32 @@ def main(argv: Optional[list[str]] = None) -> int:
                 w.activate_from_second_instance()
 
         if not guard.acquire(on_activate=_activate):
-            # another instance is already running → it was asked to come forward
+            # another instance was actually asked to come forward
+            _startup_log("single-instance: activated existing instance; exiting 0")
+            _print_duplicate_notice(headless)
             return 0
+        if guard.listening:
+            _startup_log("single-instance: listening on %r" % guard.name)
+        else:
+            _startup_log("single-instance: fail-open (%s)" % guard.last_error)
         app, win = create_app(argv)
         holder["win"] = win
         win._instance_guard = guard
         win.show_panel()   # shown briefly at startup so the user sees it's alive
+        _startup_log("window shown; entering event loop")
         code = app.exec()
         guard.close()
+        _startup_log("event loop exited code=%s" % code)
         return code
-    except SystemExit:
+    except SystemExit as exc:
         if guard is not None:
             guard.close()
+        _startup_log("SystemExit code=%r" % (getattr(exc, "code", None),))
         raise
     except Exception as exc:
         if guard is not None:
             guard.close()
+        _startup_log("fatal error: %r" % (exc,))
         if headless:
             _log_fatal_error(exc)
         else:

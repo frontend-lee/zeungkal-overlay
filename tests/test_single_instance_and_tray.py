@@ -4,7 +4,10 @@
   * SingleInstanceGuard: first acquire() listens; a second acquire() notifies
     the running instance ('activate' callback) and returns False; closing the
     second guard must not remove the first's server; after the first closes a
-    new instance can listen again.
+    new instance can listen again. If listening fails the guard fails open
+    (returns True, logs the errorString) instead of exiting silently.
+  * Startup diagnostics: faulthandler appends to overlay_error.log without
+    truncating; the duplicate-instance notice goes to a console stderr only.
   * ControlWindow.activate_from_second_instance(): shows the hidden control
     window and brings it to the front.
   * Hiding to the tray (—, ✕, F7 hide) calls tray.showMessage with the toast;
@@ -15,6 +18,8 @@ Run with:  QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
 """
 from __future__ import annotations
 
+import faulthandler
+import io
 import os
 import sys
 import tempfile
@@ -101,6 +106,92 @@ class SingleInstanceGuardTests(unittest.TestCase):
             self.assertFalse(fifth.acquire())
         finally:
             fourth.close()
+
+    def test_listen_failure_fails_open_and_logs_error_string(self):
+        from PySide6 import QtNetwork
+
+        class _FailingLocalServer:
+            @staticmethod
+            def removeServer(name):  # noqa: N802
+                return True
+
+            def listen(self, name):  # noqa: N802
+                return False
+
+            def errorString(self):  # noqa: N802
+                return "Access denied. (test)"
+
+        name = f"zeungkal-overlay-failopen-{os.getpid()}-{time.time_ns()}"
+        guard = overlay.SingleInstanceGuard(name)
+        warnings: list[str] = []
+        with mock.patch.object(overlay, "_report_startup_error", warnings.append), \
+                mock.patch.object(guard, "notify_existing", return_value=False), \
+                mock.patch.object(QtNetwork, "QLocalServer", _FailingLocalServer):
+            self.assertTrue(guard.acquire(on_activate=lambda: None))
+        self.assertFalse(guard.listening)
+        self.assertIn("Access denied. (test)", guard.last_error)
+        self.assertTrue(any("Access denied. (test)" in m for m in warnings))
+        self.assertTrue(any("fail-open" in m for m in warnings))
+        guard.close()  # fail-open guard must not touch another instance's server
+
+    def test_qtnetwork_import_failure_fails_open(self):
+        name = f"zeungkal-overlay-nonet-{os.getpid()}-{time.time_ns()}"
+        guard = overlay.SingleInstanceGuard(name)
+        warnings: list[str] = []
+        with mock.patch.object(overlay, "_report_startup_error", warnings.append), \
+                mock.patch.object(guard, "notify_existing", return_value=False), \
+                mock.patch.dict(sys.modules, {"PySide6.QtNetwork": None}):
+            self.assertTrue(guard.acquire(on_activate=lambda: None))
+        self.assertFalse(guard.listening)
+        self.assertIn("QtNetwork unavailable", guard.last_error)
+        self.assertTrue(warnings)
+        guard.close()
+
+    def test_acquire_returns_false_only_when_notify_delivered(self):
+        guard = overlay.SingleInstanceGuard("zeungkal-overlay-notify-only-test")
+        with mock.patch.object(guard, "notify_existing", return_value=True), \
+                mock.patch.object(guard, "listen") as listen_mock:
+            self.assertFalse(guard.acquire(on_activate=lambda: None))
+            listen_mock.assert_not_called()
+
+
+class StartupDiagnosticsTests(unittest.TestCase):
+    def test_faulthandler_appends_to_error_log_without_truncating(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / overlay.ERROR_LOG_NAME
+            log.write_text("existing line\n", encoding="utf-8")
+            with mock.patch.object(overlay, "_error_log_path", lambda: log):
+                try:
+                    self.assertTrue(overlay._enable_faulthandler())
+                    self.assertTrue(faulthandler.is_enabled())
+                    # append mode: nothing is overwritten just by enabling
+                    self.assertEqual(log.read_text(encoding="utf-8"), "existing line\n")
+                finally:
+                    faulthandler.disable()
+                    fh = overlay._FAULTHANDLER_FILE
+                    overlay._FAULTHANDLER_FILE = None
+                    if fh is not None:
+                        fh.close()
+
+    def test_duplicate_notice_only_when_console_stderr_exists(self):
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            overlay._print_duplicate_notice(False)
+        self.assertEqual(buf.getvalue().strip(), overlay.DUPLICATE_NOTICE)
+        buf2 = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf2):
+            overlay._print_duplicate_notice(True)
+        self.assertEqual(buf2.getvalue(), "")
+
+    def test_startup_log_appends_lines(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(overlay, "_app_dir", lambda: Path(td)):
+                overlay._startup_log("first line")
+                overlay._startup_log("second line")
+            text = (Path(td) / overlay.STARTUP_LOG_NAME).read_text(encoding="utf-8")
+            self.assertIn("first line", text)
+            self.assertIn("second line", text)
+            self.assertEqual(len(text.splitlines()), 2)
 
 
 @unittest.skipUnless(_QT_OK, f"PySide6 not available: {_QT_ERR}")
