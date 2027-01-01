@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Offscreen tests for the single-instance guard and the tray-hide toast.
+"""Offscreen tests for the single-instance guard, startup logs and quit guards.
 
   * SingleInstanceGuard: first acquire() listens; a second acquire() notifies
     the running instance ('activate' callback) and returns False; closing the
@@ -8,11 +8,14 @@
     (returns True, logs the errorString) instead of exiting silently.
   * Startup diagnostics: faulthandler appends to overlay_error.log without
     truncating; the duplicate-instance notice goes to a console stderr only.
-  * ControlWindow.activate_from_second_instance(): shows the hidden control
-    window and brings it to the front.
-  * Hiding to the tray (—, ✕, F7 hide) calls tray.showMessage with the toast;
-    real quit (Ctrl+Q / tray 종료 = quit_app()) never shows the toast; a tray
-    with supportsMessages() False or no tray at all is ignored safely.
+  * ControlWindow behavior (no system tray any more): always-on-top window,
+    — minimizes (showMinimized), ✕ quits the app completely (_quitting=True),
+    F7 still toggles show/hide, and ControlWindow.activate_from_second_instance()
+    brings a hidden panel to the front.
+  * Quit guards (1-second auto-exit regression): quitOnLastWindowClosed and
+    quitLockEnabled stay off everywhere; hiding/minimizing windows or child
+    overlays never ends app.exec(); only ControlWindow close (✕ / Alt+F4 /
+    quit_app()) sets _quitting=True and exits cleanly with explicit quit().
 
 Run with:  QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
 """
@@ -38,6 +41,7 @@ DATA_PATH = ROOT / "data" / "mayhem_data.json"
 
 try:
     import overlay  # noqa: E402
+    from PySide6.QtCore import QCoreApplication, Qt, QTimer  # noqa: E402
     from PySide6.QtWidgets import QApplication  # noqa: E402
 
     _QT_OK = True
@@ -45,22 +49,6 @@ try:
 except Exception as e:  # pragma: no cover - depends on environment
     _QT_OK = False
     _QT_ERR = str(e)
-
-
-class _FakeTray:
-    def __init__(self, supports: bool = True):
-        self.supports = supports
-        self.messages: list[tuple] = []
-        self.hidden = False
-
-    def supportsMessages(self) -> bool:
-        return self.supports
-
-    def showMessage(self, *args) -> None:
-        self.messages.append(tuple(args))
-
-    def hide(self) -> None:
-        self.hidden = True
 
 
 @unittest.skipUnless(_QT_OK, f"PySide6 not available: {_QT_ERR}")
@@ -196,7 +184,9 @@ class StartupDiagnosticsTests(unittest.TestCase):
 
 @unittest.skipUnless(_QT_OK, f"PySide6 not available: {_QT_ERR}")
 @unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
-class TrayToastAndActivationTests(unittest.TestCase):
+class ControlWindowBehaviorTests(unittest.TestCase):
+    """No tray any more: always-on-top panel, — minimizes, ✕ quits, F7 hides."""
+
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
@@ -215,6 +205,7 @@ class TrayToastAndActivationTests(unittest.TestCase):
     def tearDownClass(cls):
         for w in cls._wins:
             try:
+                w._quitting = True
                 w.close()
             except Exception:
                 pass
@@ -236,6 +227,7 @@ class TrayToastAndActivationTests(unittest.TestCase):
     def tearDown(self):
         for w in self._wins:
             try:
+                w._quitting = True
                 w.close()
             except Exception:
                 pass
@@ -257,66 +249,54 @@ class TrayToastAndActivationTests(unittest.TestCase):
         self._pump()
         return w
 
-    def test_minimize_button_hides_to_tray_with_toast(self):
+    def test_tray_feature_is_completely_removed(self):
         w = self._window()
-        tray = _FakeTray(True)
-        w.tray = tray
+        for gone in ("TRAY_HIDE_TITLE", "TRAY_HIDE_MESSAGE"):
+            self.assertFalse(hasattr(overlay, gone), gone)
+        for gone in ("hide_to_tray", "_setup_tray", "_notify_tray_hidden", "_on_tray_activated"):
+            self.assertFalse(hasattr(overlay.ControlWindow, gone), gone)
+        self.assertFalse(hasattr(w, "tray"))
+        self.assertFalse(hasattr(w, "_tray_menu"))
+
+    def test_control_window_is_always_on_top(self):
+        w = self._window()
+        flags = w.windowFlags()
+        self.assertTrue(bool(flags & Qt.WindowStaysOnTopHint))
+        # plain top-level window (no Qt.Tool): keeps a taskbar button to restore
+        self.assertNotEqual(w.windowType(), Qt.Tool)
+
+    def test_minimize_button_minimizes_instead_of_tray_hide(self):
+        w = self._window()
         self.assertTrue(w.isVisible())
         w.btn_min.click()
         self._pump()
-        self.assertFalse(w.isVisible())
-        self.assertEqual(len(tray.messages), 1)
-        title, msg, *_rest = tray.messages[0]
-        self.assertEqual(title, overlay.TRAY_HIDE_TITLE)
-        self.assertIn("트레이로 숨겨졌어요", msg)
-        self.assertIn("F7", msg)
-        self.assertIn(3000, tray.messages[0])
+        self.assertTrue(w.isMinimized())
+        self.assertTrue(w.isVisible())
+        self.assertFalse(w._quitting)
+        # F7 / show_panel restores it from minimized
+        w.toggle_manual(False)
+        w.toggle_manual(True)
+        self._pump()
+        self.assertFalse(w.isMinimized())
+        self.assertTrue(w.isVisible())
 
-    def test_close_button_hides_to_tray_with_toast(self):
+    def test_close_button_quits_the_app_completely(self):
         w = self._window()
-        tray = _FakeTray(True)
-        w.tray = tray
         w.btn_quit.click()
         self._pump()
+        self.assertTrue(w._quitting)
         self.assertFalse(w.isVisible())
-        self.assertEqual(len(tray.messages), 1)
-        self.assertIn("트레이로 숨겨졌어요", tray.messages[0][1])
 
-    def test_f7_toggle_hide_shows_toast(self):
+    def test_f7_toggle_hides_and_shows_without_quitting(self):
         w = self._window()
-        tray = _FakeTray(True)
-        w.tray = tray
         w.toggle_manual(False)
         self._pump()
-        self.assertEqual(len(tray.messages), 1)
-        # toggling open again never shows the hide toast
+        self.assertFalse(w.isVisible())
+        self.assertFalse(w._quitting)
         w.toggle_manual(True)
         self._pump()
-        self.assertEqual(len(tray.messages), 1)
-
-    def test_real_quit_does_not_show_toast(self):
-        w = self._window()
-        tray = _FakeTray(True)
-        w.tray = tray
-        w.quit_app()
-        self._pump()
-        self.assertEqual(tray.messages, [])
-        self.assertTrue(tray.hidden)
-
-    def test_tray_without_message_support_or_missing_is_ignored(self):
-        w = self._window()
-        tray = _FakeTray(False)
-        w.tray = tray
-        w.btn_min.click()
-        self._pump()
-        self.assertFalse(w.isVisible())
-        self.assertEqual(tray.messages, [])
-        w.toggle_manual(True)
-        self._pump()
-        w.tray = None
-        w.hide_to_tray()
-        self._pump()
-        self.assertFalse(w.isVisible())
+        self.assertTrue(w.isVisible())
+        self.assertTrue(w.manual_open)
 
     def test_activate_from_second_instance_shows_hidden_window(self):
         w = self._window(show=False)
@@ -325,6 +305,186 @@ class TrayToastAndActivationTests(unittest.TestCase):
         self._pump()
         self.assertTrue(w.isVisible())
         self.assertTrue(w.manual_open)
+
+
+@unittest.skipUnless(_QT_OK, f"PySide6 not available: {_QT_ERR}")
+@unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
+class QuitGuardTests(unittest.TestCase):
+    """Regression tests for the 1-second auto-exit bug.
+
+    The event loop must never end because a window was hidden/minimized or a
+    child overlay closed: quitOnLastWindowClosed and quitLockEnabled stay off
+    everywhere, and only ControlWindow's close (✕ / Alt+F4 / quit_app()) sets
+    _quitting=True and exits the loop cleanly with an explicit quit().
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._app_dir_patch = mock.patch.object(overlay, "_app_dir", lambda: Path(cls._tmp.name))
+        cls._app_dir_patch.start()
+        cls._icon_patch = mock.patch.object(overlay.ItemIconStore, "request", lambda self, iid: None)
+        cls._icon_patch.start()
+        cls._champ_icon_patch = mock.patch.object(overlay.ChampionIconStore, "request", lambda self, cid: None)
+        cls._champ_icon_patch.start()
+        cls.app = overlay._ensure_qt_app()
+        cls.app.setStyleSheet(overlay.QSS)
+        cls.store = overlay.engine.DataStore.load()
+        cls._wins: list = []
+
+    @classmethod
+    def tearDownClass(cls):
+        for w in cls._wins:
+            try:
+                w._quitting = True
+                w.close()
+            except Exception:
+                pass
+        cls.app.processEvents()
+        for p in (cls._champ_icon_patch, cls._icon_patch, cls._app_dir_patch):
+            try:
+                p.stop()
+            except Exception:
+                pass
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self._wins = []
+        sp = Path(self._tmp.name) / "data" / "settings.json"
+        if sp.exists():
+            sp.unlink()
+        self.app.processEvents()
+
+    def tearDown(self):
+        for w in self._wins:
+            try:
+                w._quitting = True
+                w.close()
+            except Exception:
+                pass
+        self._wins = []
+        self._pump()
+
+    def _pump(self, n: int = 4) -> None:
+        for _ in range(n):
+            self.app.processEvents()
+
+    def _window(self, show: bool = True):
+        w = overlay.ControlWindow(
+            self.store, monitor=1, roi=None, start_manual=False,
+            start_capture=False, start_live=False, settings={},
+        )
+        self._wins.append(w)
+        if show:
+            w.show_panel()
+        self._pump()
+        return w
+
+    def _log_text(self) -> str:
+        p = Path(self._tmp.name) / overlay.STARTUP_LOG_NAME
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+    def test_quit_on_last_window_closed_is_always_false(self):
+        self.assertFalse(self.app.quitOnLastWindowClosed())
+        self.assertFalse(QCoreApplication.isQuitLockEnabled())
+        # _ensure_qt_app() re-applies both even if something turned them back on
+        self.app.setQuitOnLastWindowClosed(True)
+        QCoreApplication.setQuitLockEnabled(True)
+        self.assertFalse(overlay._ensure_qt_app().quitOnLastWindowClosed())
+        self.assertFalse(QCoreApplication.isQuitLockEnabled())
+        # create_app() applies them too
+        self.app.setQuitOnLastWindowClosed(True)
+        QCoreApplication.setQuitLockEnabled(True)
+        with mock.patch.object(overlay, "ControlWindow"):
+            app, _win = overlay.create_app(["--no-capture", "--no-live"])
+        self.assertIs(app, self.app)
+        self.assertFalse(self.app.quitOnLastWindowClosed())
+        self.assertFalse(QCoreApplication.isQuitLockEnabled())
+        # constructing a ControlWindow also ensures both are off
+        self.app.setQuitOnLastWindowClosed(True)
+        QCoreApplication.setQuitLockEnabled(True)
+        self._window()
+        self.assertFalse(self.app.quitOnLastWindowClosed())
+        self.assertFalse(QCoreApplication.isQuitLockEnabled())
+
+    def test_hiding_windows_and_child_overlays_does_not_end_event_loop(self):
+        w = self._window()
+        w.item_bar.show_overlay()
+        w.toast.show_message("test")
+        self._pump()
+        self.assertTrue(w.item_bar.isVisible())
+        self.assertTrue(w.toast.isVisible())
+        state = {"survived": False, "elapsed": 0.0, "quitting": None}
+        t0 = time.monotonic()
+
+        def _hide_everything():
+            w.item_bar.hide()
+            w.toast.finish_now()
+            w.card_overlay.clear()
+            w.toggle_manual(False)   # F7 hide of the control panel itself
+
+        def _check():
+            state["survived"] = True
+            state["elapsed"] = time.monotonic() - t0
+            state["quitting"] = w._quitting
+            self.app.quit()
+
+        QTimer.singleShot(60, _hide_everything)
+        QTimer.singleShot(350, _check)
+        code = self.app.exec()
+        self.assertTrue(state["survived"], "event loop exited after hiding windows")
+        self.assertGreaterEqual(state["elapsed"], 0.3)
+        self.assertEqual(code, 0)
+        self.assertFalse(state["quitting"])
+        self.assertFalse(w._quitting)
+        self.assertFalse(w.isVisible())
+
+    def test_minimize_does_not_end_event_loop(self):
+        w = self._window()
+        state = {"survived": False, "minimized": False, "quitting": None}
+
+        def _check():
+            state["survived"] = True
+            state["minimized"] = w.isMinimized()
+            state["quitting"] = w._quitting
+            self.app.quit()
+
+        QTimer.singleShot(60, w.btn_min.click)
+        QTimer.singleShot(350, _check)
+        code = self.app.exec()
+        self.assertTrue(state["survived"], "event loop exited after minimize")
+        self.assertEqual(code, 0)
+        self.assertTrue(state["minimized"])
+        self.assertFalse(state["quitting"])
+
+    def test_close_button_quits_cleanly_inside_event_loop(self):
+        w = self._window()
+        t0 = time.monotonic()
+        QTimer.singleShot(60, w.btn_quit.click)
+        code = self.app.exec()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5, "event loop did not exit after clicking ✕")
+        self.assertEqual(code, 0)
+        self.assertTrue(w._quitting)
+        self.assertFalse(w.isVisible())
+        log = self._log_text()
+        self.assertIn("quit_app called", log)
+        self.assertIn("closeEvent quitting=True", log)
+        self.assertIn("aboutToQuit", log)
+
+    def test_window_close_event_alt_f4_quits_cleanly(self):
+        w = self._window()
+        t0 = time.monotonic()
+        QTimer.singleShot(60, w.close)
+        code = self.app.exec()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5, "event loop did not exit after closeEvent")
+        self.assertEqual(code, 0)
+        self.assertTrue(w._quitting)
+        self.assertFalse(w.isVisible())
+        log = self._log_text()
+        self.assertIn("closeEvent quitting=True", log)
+        self.assertIn("aboutToQuit", log)
 
 
 if __name__ == "__main__":

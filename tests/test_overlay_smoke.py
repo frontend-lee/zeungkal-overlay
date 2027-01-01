@@ -1010,7 +1010,7 @@ class OverlaySmokeTests(unittest.TestCase):
         # the old bottom texts (hotkey hint / OCR / LCU status, footer) are gone
         for gone in ("hotkey_label", "ocr_label", "lcu_label", "footer", "live_chip"):
             self.assertFalse(hasattr(w, gone), gone)
-        self.assertIn("숨기기", w.btn_min.toolTip())
+        self.assertIn("최소화", w.btn_min.toolTip())
         self.assertIn("종료", w.btn_quit.toolTip())
 
         # small ⚙ button shows the 설정 page; pressing it again returns to the previous page

@@ -13,7 +13,7 @@
   B. ItemBarWindow      — 인게임 아이템 창 위에 붙는 6칸 미니 추천 빌드 바.
                           항상 표시되며 구매한 아이템은 127.0.0.1:2999(Live Client Data)로
                           자동 체크됩니다. 드래그로 이동, 테두리로 크기 조절.
-  C. ControlWindow      — F7로 여는 콤팩트 수동 패널(+ 시스템 트레이).
+  C. ControlWindow      — F7로 여는 콤팩트 수동 패널(항상 위, 최소화·닫기 버튼).
                           챔피언 자동 감지, LCU 상점 아이템 세트 자동 반영,
                           수동 조우자/챔피언/증강 선택 폴백(등급 단계 없음).
                           1페이지에는 수동 선택 3개(조우자·챔피언·증강)만, 모니터·
@@ -47,7 +47,8 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import (
-    QAbstractNativeEventFilter, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal,
+    QAbstractNativeEventFilter, QCoreApplication, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread,
+    QTimer, Signal,
 )
 from PySide6.QtGui import (
     QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter,
@@ -72,8 +73,6 @@ APP_VERSION = "2.0"
 ROOT = Path(__file__).resolve().parent
 
 SINGLE_INSTANCE_NAME = "zeungkal-overlay-single-instance"
-TRAY_HIDE_TITLE = "아수라장 오버레이"
-TRAY_HIDE_MESSAGE = "트레이로 숨겨졌어요. F7 또는 트레이 아이콘으로 다시 열 수 있어요."
 
 
 class SingleInstanceGuard:
@@ -4247,7 +4246,7 @@ class ManualPanel(QFrame):
 
 
 # ---------------------------------------------------------------------------
-# Layer C — ControlWindow (compact control / manual panel + tray + controller)
+# Layer C — ControlWindow (compact control / manual panel + controller)
 # ---------------------------------------------------------------------------
 
 
@@ -4352,6 +4351,16 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._dpr: float = 1.0
         self._monitor_rect: Optional[dict[str, int]] = None
         self._quitting = False
+        # Never let Qt end the event loop because some window was closed or
+        # hidden (child overlays hide all the time). Only ControlWindow's own
+        # closeEvent / quit_app() / Ctrl+Q ends the app, via explicit quit().
+        _qt_app = QApplication.instance()
+        if _qt_app is not None:
+            _qt_app.setQuitOnLastWindowClosed(False)
+        try:
+            QCoreApplication.setQuitLockEnabled(False)
+        except Exception:
+            pass
 
         # layers (top-level transient windows, no parent so hiding the panel
         # does not hide them)
@@ -4364,7 +4373,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.toast = ToastWindow(parent=None)
 
         self.setWindowTitle(APP_NAME)
-        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        # Always on top like the overlays; a plain top-level window (no Qt.Tool,
+        # no tray) so minimizing keeps a taskbar button to restore it from.
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         # user-resizable: no upper width bound any more (was 260), only a sane
@@ -4378,8 +4389,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.item_icons.updated.connect(self._on_item_icon)
         self.champ_icons.updated.connect(self.panel.refresh_champion_icon)
         self._prefetch_icons()
-        self.tray: Any = None
-        self._setup_tray()
         self.refresh()
 
         if start_capture:
@@ -4500,14 +4509,14 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.btn_min = QPushButton("—")
         self.btn_min.setObjectName("headerBtn")
         self.btn_min.setFixedWidth(26)
-        self.btn_min.setToolTip("숨기기 (F7로 다시 열기)")
-        self.btn_min.clicked.connect(self.hide_to_tray)
+        self.btn_min.setToolTip("최소화")
+        self.btn_min.clicked.connect(self.minimize_window)
         head_l.addWidget(self.btn_min)
         self.btn_quit = QPushButton("✕")
         self.btn_quit.setObjectName("headerBtn")
         self.btn_quit.setFixedWidth(26)
-        self.btn_quit.setToolTip("트레이로 숨기기 (종료: Ctrl+Q)")
-        self.btn_quit.clicked.connect(self.hide_to_tray)
+        self.btn_quit.setToolTip("종료 (Ctrl+Q)")
+        self.btn_quit.clicked.connect(self.quit_app)
         head_l.addWidget(self.btn_quit)
         root.addWidget(head)
 
@@ -4732,69 +4741,19 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         bind("F10", lambda: self.new_game())
         bind("Ctrl+Q", lambda: self.quit_app())
 
-    def _setup_tray(self) -> None:
-        self.tray = None
-        self._tray_menu = None
-        try:
-            from PySide6.QtWidgets import QSystemTrayIcon, QMenu
-            if not QSystemTrayIcon.isSystemTrayAvailable():
-                return
-            icon_path = _resource_dir() / "assets" / "app.png"
-            icon = QIcon(str(icon_path)) if icon_path.exists() else QIcon()
-            tray = QSystemTrayIcon(icon, self)
-            tray.setToolTip(APP_NAME)
-            menu = QMenu()
-            a_panel = menu.addAction("제어 패널 열기/숨기기 (F7)")
-            a_panel.triggered.connect(lambda: self.toggle_manual())
-            a_sync = menu.addAction("onnj.gg 최신 데이터 가져오기")
-            a_sync.triggered.connect(lambda: self.start_sync())
-            a_reset = menu.addAction("이번 판 초기화 (F10)")
-            a_reset.triggered.connect(lambda: self.new_game())
-            menu.addSeparator()
-            a_quit = menu.addAction("종료 (Ctrl+Q)")
-            a_quit.triggered.connect(lambda: self.quit_app())
-            tray.setContextMenu(menu)
-            tray.activated.connect(self._on_tray_activated)
-            tray.show()
-            self.tray = tray
-            self._tray_menu = menu
-        except Exception:
-            self.tray = None
-
-    def _on_tray_activated(self, reason) -> None:
-        try:
-            from PySide6.QtWidgets import QSystemTrayIcon
-            if reason == QSystemTrayIcon.Trigger:
-                self.toggle_manual()
-        except Exception:
-            pass
-
-    def _notify_tray_hidden(self) -> None:
-        """Windows native tray toast: the panel was hidden to the tray."""
-        tray = getattr(self, "tray", None)
-        if tray is None:
-            return
-        try:
-            if hasattr(tray, "supportsMessages") and not tray.supportsMessages():
-                return
-            from PySide6.QtWidgets import QSystemTrayIcon
-            icon = QSystemTrayIcon.MessageIcon.Information
-            tray.showMessage(TRAY_HIDE_TITLE, TRAY_HIDE_MESSAGE, icon, 3000)
-        except Exception:
-            pass
-
-    def hide_to_tray(self) -> None:
-        """Hide the control panel to the system tray and show a toast."""
-        was_open = bool(self.manual_open) or self.isVisible()
-        self.manual_open = False
-        self.hide()
-        if was_open:
-            self._notify_tray_hidden()
+    def minimize_window(self) -> None:
+        """— button: ordinary minimize (taskbar button stays to restore it)."""
+        _startup_log("minimize_window")
+        self.showMinimized()
 
     def quit_app(self) -> None:
-        """Truly exit the app (Ctrl+Q / tray 종료) — never shows the tray toast."""
+        """Really exit the app (✕ button / Ctrl+Q / Alt+F4) — no tray, no hide."""
+        _startup_log("quit_app called")
         self._quitting = True
         self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _bring_to_front(self) -> None:
         """Show the control window and bring it to the foreground."""
@@ -4877,6 +4836,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
     # -- hotkeys ------------------------------------------------------------
     def on_hotkey(self, name: str) -> None:
+        _startup_log("hotkey %s" % name)
         if name == "F7":
             self.toggle_manual()
         elif name == "F10":
@@ -5571,6 +5531,8 @@ class ControlWindow(FramelessResizeMixin, QWidget):
     def show_panel(self) -> None:
         self.manual_open = True
         self.panel.refresh(self.view)
+        if self.isMinimized():
+            self.showNormal()
         self.show()
         self.raise_()
         try:
@@ -5581,16 +5543,17 @@ class ControlWindow(FramelessResizeMixin, QWidget):
     def toggle_manual(self, force: Optional[bool] = None) -> None:
         on = (not self.manual_open) if force is None else bool(force)
         was_open = bool(self.manual_open) or self.isVisible()
+        _startup_log("toggle_manual on=%s was_open=%s" % (on, was_open))
         self.manual_open = on
         if on:
             self._panel_user_opened = True
             self.panel.refresh(self.view)
+            if self.isMinimized():
+                self.showNormal()
             self.show()
             self.raise_()
         else:
             self.hide()
-            if was_open:
-                self._notify_tray_hidden()
 
     def start_capture(self) -> None:
         if self.capture_worker is not None:
@@ -5790,7 +5753,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         save_settings(out)
 
     def closeEvent(self, e):  # noqa: N802
+        # Closing the control window (✕ / Alt+F4 / quit_app) ends the app.
         self._quitting = True
+        _startup_log("closeEvent quitting=%s" % self._quitting)
         try:
             if self.capture_worker is not None:
                 self.capture_worker.stop()
@@ -5808,11 +5773,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         try:
             if self.hotkey_filter is not None:
                 self.hotkey_filter.unregister()
-        except Exception:
-            pass
-        try:
-            if self.tray is not None:
-                self.tray.hide()
         except Exception:
             pass
         try:
@@ -5840,6 +5800,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             pass
         self._save_settings()
         super().closeEvent(e)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 # Backwards-compatible alias (older scripts/tests import OverlayWindow)
@@ -5851,15 +5814,45 @@ OverlayWindow = ControlWindow
 # ---------------------------------------------------------------------------
 
 
+def _install_quit_tracing(app: QApplication) -> None:
+    """Log the Qt signals that can end app.exec() without an explicit quit.
+
+    Connected once per QApplication instance. Both lambdas resolve
+    `_startup_log` at call time, so tests can patch it.
+    """
+    if getattr(app, "_quit_tracing_installed", False):
+        return
+    try:
+        app.aboutToQuit.connect(lambda: _startup_log("aboutToQuit"))
+        app.lastWindowClosed.connect(lambda: _startup_log("lastWindowClosed"))
+        app._quit_tracing_installed = True
+    except Exception:
+        pass
+
+
 def _ensure_qt_app() -> QApplication:
     monkey = os.environ.get("ARAM_MAYHEM_QT_PLATFORM")
     if monkey:
         os.environ.setdefault("QT_QPA_PLATFORM", monkey)
     _configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    # Child overlays hide/close all the time and must never end the event loop
+    # on their own. Only ControlWindow's closeEvent / quit_app() (✕ / Ctrl+Q /
+    # Alt+F4) sets _quitting and calls quit().
+    app.setQuitOnLastWindowClosed(False)
+    # Qt 6 keeps QEventLoopLocker's auto-quit (QCoreApplication::quitLockEnabled)
+    # separate from quitOnLastWindowClosed. The child overlays are Qt.Tool
+    # windows, which do not participate in lastWindowClosed -> a locker released
+    # anywhere in Qt could quit the app silently with code 0 while the panel is
+    # visible. Disable that auto-quit path too.
+    try:
+        QCoreApplication.setQuitLockEnabled(False)
+    except Exception:
+        pass
     app.setApplicationName(APP_NAME)
     _apply_app_font(app)
     app.setStyleSheet(QSS)
+    _install_quit_tracing(app)
     return app
 
 
@@ -5883,6 +5876,10 @@ def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlW
         raise SystemExit(2)
 
     app = _ensure_qt_app()
+    # Explicit again here: hiding/closing an overlay window must never end the
+    # app on its own; only ControlWindow's close/quit does.
+    app.setQuitOnLastWindowClosed(False)
+    QCoreApplication.setQuitLockEnabled(False)
 
     monitor = args.monitor if args.monitor is not None else int(settings.get("monitor", 1) or 1)
     roi = tuple(args.roi) if args.roi else (tuple(settings["roi"]) if settings.get("roi") else None)

@@ -595,12 +595,14 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual(bar.findChildren(QLabel), [])
         texts = [b.text() for b in bar.findChildren(QPushButton)]
         self.assertEqual(texts, ["초기 세팅", "인게임 뷰", "⚙", "—", "✕"])
-        # minimize hides the panel, F7 brings it back (toggle_manual)
+        # — minimizes the window (no tray); F7 / toggle_manual restores it
         w.btn_min.click()
         self._pump()
-        self.assertFalse(w.isVisible())
+        self.assertTrue(w.isMinimized())
+        self.assertFalse(w._quitting)
         w.toggle_manual(True)
         self._pump()
+        self.assertFalse(w.isMinimized())
         self.assertTrue(w.isVisible())
         # the item bar paints only buttons + 6 slots (no footer/hint row either)
         bar_w = w.item_bar

@@ -455,25 +455,18 @@ class SlimUiRoundTests(unittest.TestCase):
     def test_no_shop_set_push_anywhere_and_tray_menu_is_minimal(self):
         w = self._window()
         self.assertFalse(hasattr(w, "btn_push"))
-        # build a real QMenu through the tray setup (tray availability faked offscreen)
-        from PySide6.QtWidgets import QSystemTrayIcon
-        with mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
-            w._setup_tray()
-        try:
-            self.assertIsNotNone(w._tray_menu)
-            actions = [a.text() for a in w._tray_menu.actions() if a.text()]
-            joined = "\n".join(actions)
-            self.assertNotIn("상점 세트", joined)
-            self.assertNotIn("상점 세트 지금 반영", actions)
-            self.assertNotIn("아이템 바", joined)
-            self.assertNotIn("클릭 통과", joined)
-            self.assertIn("onnj.gg 최신 데이터 가져오기", actions)
-            self.assertIn("이번 판 초기화 (F10)", actions)
-            self.assertIn("종료 (Ctrl+Q)", actions)
-            self.assertTrue(any("제어 패널" in a for a in actions))
-        finally:
-            if getattr(w, "tray", None) is not None:
-                w.tray.hide()
+        # no system tray any more: tray icon/menu/toast helpers are all gone
+        for gone in ("_setup_tray", "_tray_menu", "tray", "hide_to_tray", "_notify_tray_hidden"):
+            self.assertFalse(hasattr(w, gone), gone)
+        self.assertFalse(hasattr(overlay, "TRAY_HIDE_TITLE"))
+        self.assertFalse(hasattr(overlay, "TRAY_HIDE_MESSAGE"))
+        # top bar has no shop-set push button, only tabs + ⚙ + — + ✕
+        texts = [b.text() for b in w.top_bar.findChildren(QPushButton)]
+        self.assertEqual(texts, ["초기 세팅", "인게임 뷰", "⚙", "—", "✕"])
+        joined = "\n".join(texts)
+        self.assertNotIn("상점 세트", joined)
+        self.assertNotIn("아이템 바", joined)
+        self.assertNotIn("클릭 통과", joined)
 
     # -- font sharpness -------------------------------------------------------
     def test_font_settings_are_crisp(self):
