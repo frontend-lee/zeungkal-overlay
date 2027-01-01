@@ -39,6 +39,10 @@
 
 ### B. 파이썬으로 바로 실행 (빌드 없이)
 `run.bat` 더블 클릭 → ① Python 3.10+ 찾기(없으면 winget으로 Python 3.12 자동 설치) → ② 자동 업데이트(최신 버전이면 그냥 통과) → ③ 첫 실행 때 `.venv` 생성 + 패키지 설치 → ④ 데이터 1회 동기화 → ⑤ `overlay.py` 실행.
+- ①~④(업데이트·설치·데이터 동기화) 동안에는 콘솔창이 보이고, ⑤에서 오버레이를 `.venv\Scripts\pythonw.exe`로 백그라운드 실행한 뒤 `run.bat`이 바로 끝나 **콘솔창이 자동으로 닫힙니다**.
+- 콘솔을 유지한 채 디버그하고 싶으면 `run.bat --console`으로 실행합니다(이때는 기존처럼 `python.exe`로 실행되고 콘솔창이 남아 있습니다).
+- `.venv\Scripts\pythonw.exe`가 없으면 자동으로 기존 방식(`python.exe`, 콘솔 유지)으로 폴백합니다.
+- `pythonw` 실행 중 시작 단계에서 치명적 오류가 나면 콘솔이 없으므로 실행 폴더의 `overlay_error.log`에 기록됩니다(512KB를 넘으면 시작 시 비움).
 ```bat
 pip install -r requirements.txt
 python sync_data.py
@@ -83,6 +87,7 @@ run.bat
 - 공개 저장소라 **로그인 없이** 클론됩니다. `run.bat`은 실행할 때마다 `.git` 폴더와 `git` 명령이 있으면 `git pull --ff-only`로 최신 버전을 자동으로 받아옵니다(오프라인·수정본 충돌 등으로 실패하면 경고만 띄우고 현재 버전을 그대로 실행).
 - `data/`(onnj.gg 캐시)는 공개 저장소에 포함되지 않으므로, 처음 한 번은 `run.bat`이 `sync_data.py`로 데이터를 자동으로 받아 `data/`에 캐시합니다(이후에는 네트워크를 쓰지 않음).
 - 배포 zip(`aram-mayhem-overlay.zip`)에는 `data/` 캐시가 들어 있고, git이 없어도 `auto_update.py`로 자동 최신화됩니다.
+- `run.bat` 자체가 갱신되면 실행 중에는 교체가 막혀 `run.bat.new`로 저장되고, 같은 실행 안에서 `:handover`가 새 `run.bat`으로 전환해 이어서 실행합니다(이때도 마지막 단계는 `pythonw.exe`로 실행되어 콘솔창이 닫힘). `git pull --ff-only`로 갱신된 경우에는 다음 실행부터 새 `run.bat`이 적용됩니다.
 
 ---
 

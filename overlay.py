@@ -37,6 +37,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
@@ -77,6 +78,77 @@ def _app_dir() -> Path:
 def _resource_dir() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
     return Path(meipass) if meipass else ROOT
+
+
+ERROR_LOG_NAME = "overlay_error.log"
+_ERROR_LOG_MAX_BYTES = 512 * 1024
+
+
+def _error_log_path() -> Path:
+    return _app_dir() / ERROR_LOG_NAME
+
+
+def _setup_standard_streams() -> bool:
+    """pythonw.exe(콘솔 없음)로 실행하면 sys.stdout/sys.stderr가 None이다.
+
+    이 상태에서는 argparse 오류 출력처럼 stream.write()를 직접 호출하는 코드가
+    AttributeError로 죽을 수 있으므로, None인 스트림만 안전한 곳에 연결한다.
+    stdout은 os.devnull, stderr는 overlay_error.log(열지 못하면 devnull)로 보낸다.
+    반환값: 시작 시점에 콘솔이 없었는지(= pythonw 실행) 여부.
+    """
+    headless = sys.stdout is None or sys.stderr is None
+    if sys.stdout is None:
+        try:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        except OSError:
+            pass
+    if sys.stderr is None:
+        try:
+            log_path = _error_log_path()
+            try:
+                if log_path.exists() and log_path.stat().st_size > _ERROR_LOG_MAX_BYTES:
+                    log_path.write_text("", encoding="utf-8")
+            except OSError:
+                pass
+            sys.stderr = open(log_path, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            try:
+                sys.stderr = open(os.devnull, "w", encoding="utf-8")
+            except OSError:
+                pass
+    return headless
+
+
+def _log_fatal_error(exc: Optional[BaseException] = None) -> None:
+    """콘솔이 없을 때 치명적 오류를 overlay_error.log에 남긴다."""
+    try:
+        with open(_error_log_path(), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("[%Y-%m-%d %H:%M:%S] 시작 오류\n"))
+            if exc is not None:
+                traceback.print_exception(type(exc), exc, exc.__traceback__, file=fh)
+            else:
+                traceback.print_exc(file=fh)
+            fh.write("\n")
+            fh.flush()
+    except OSError:
+        pass
+
+
+def _report_startup_error(message: str) -> None:
+    """치명적 시작 오류 한 줄을 콘솔(stderr)과 overlay_error.log 양쪽에 남긴다."""
+    try:
+        if sys.stderr is not None:
+            print(message, file=sys.stderr)
+            # pythonw 실행이면 stderr가 이미 overlay_error.log라 중복 기록을 피한다.
+            if os.path.abspath(getattr(sys.stderr, "name", "") or "") == os.path.abspath(str(_error_log_path())):
+                return
+    except Exception:
+        pass
+    try:
+        with open(_error_log_path(), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + message + "\n")
+    except OSError:
+        pass
 
 
 def _writable_data_dir() -> Path:
@@ -3276,14 +3348,15 @@ def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlW
     parser.add_argument("--no-capture", action="store_true", help="화면 캡처를 켜지 않고 시작")
     parser.add_argument("--no-live", action="store_true", help="Live Client / LCU 연결을 끄고 시작")
     parser.add_argument("--data", default=None, help="mayhem_data.json 경로 직접 지정")
+    parser.add_argument("--console", action="store_true", help="run.bat에서 콘솔창을 유지한 채 실행할 때 쓰는 표시용 인자 (동작에는 영향 없음)")
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
 
     settings = load_settings()
     try:
         store = engine.DataStore.load(args.data) if args.data else engine.DataStore.load()
     except FileNotFoundError as e:
-        print(f"[오류] {e}", file=sys.stderr)
-        print("인터넷이 되는 상태에서 `python sync_data.py` 를 한 번 실행해 데이터를 받아 주세요.", file=sys.stderr)
+        _report_startup_error(f"[오류] {e}")
+        _report_startup_error("인터넷이 되는 상태에서 `python sync_data.py` 를 한 번 실행해 데이터를 받아 주세요.")
         raise SystemExit(2)
 
     monkey = os.environ.get("ARAM_MAYHEM_QT_PLATFORM")
@@ -3308,9 +3381,19 @@ def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlW
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    app, win = create_app(argv)
-    win.show_panel()   # shown briefly at startup so the user sees it's alive
-    return app.exec()
+    headless = _setup_standard_streams()
+    try:
+        app, win = create_app(argv)
+        win.show_panel()   # shown briefly at startup so the user sees it's alive
+        return app.exec()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        if headless:
+            _log_fatal_error(exc)
+        else:
+            traceback.print_exc()
+        return 1
 
 
 if __name__ == "__main__":

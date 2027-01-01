@@ -9,7 +9,7 @@ rem  Step 0: find Python 3.10+ (auto-install Python 3.12 with winget if missing)
 rem  Step 1: auto-update (git pull in a git clone, else zero-dep auto_update.py)
 rem  Step 2: create .venv + install packages on first run
 rem  Step 3: sync onnj.gg data once into data/
-rem  Step 4: launch overlay.py
+rem  Step 4: launch overlay.py (pythonw.exe: no console; --console keeps it)
 rem ------------------------------------------------------------------
 
 rem ---- pending run.bat.new from a previous update: switch to it ----
@@ -92,7 +92,21 @@ if errorlevel 1 goto :err
 
 :data_ok
 rem ---------- Step 4: launch ----------
-".venv\Scripts\python.exe" overlay.py %*
+rem 기본: .venv의 pythonw.exe로 콘솔 없이 실행하고 run.bat은 바로 끝나 콘솔창이 자동으로 닫힘
+rem 인자로 --console을 주면 콘솔창을 유지한 채 python.exe로 실행 (디버그용)
+set "VENV_PY=.venv\Scripts\python.exe"
+set "VENV_PYW=.venv\Scripts\pythonw.exe"
+set "CONSOLE_MODE="
+if not "%~1"=="" for %%A in (%*) do if /i "%%A"=="--console" set "CONSOLE_MODE=1"
+if defined CONSOLE_MODE goto :launch_console
+if not exist "%VENV_PYW%" goto :launch_console
+echo [실행] 오버레이를 시작합니다. 잠시 후 이 콘솔창은 자동으로 닫힙니다.
+start "" "%VENV_PYW%" overlay.py %*
+exit /b 0
+
+:launch_console
+if not exist "%VENV_PYW%" echo [안내] pythonw.exe가 없어 콘솔창을 유지한 채 실행합니다.
+"%VENV_PY%" overlay.py %*
 exit /b 0
 
 :err
