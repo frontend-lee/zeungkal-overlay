@@ -1784,6 +1784,7 @@ class CaptureWorker(QThread):
                     img, bank, text_matcher=matcher, all_listed_ids=all_listed,
                     origin=(int(reg["left"]), int(reg["top"])),
                     ocr_engine=ocr, augment_names=all_names,
+                    in_offer_round=bool(self._had_cards),
                 )
             except Exception as e:
                 self.status.emit(f"캡처 오류: {e}")

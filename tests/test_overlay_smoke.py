@@ -1938,6 +1938,138 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIsNone(w.last_detection)
         w.toast.finish_now()
 
+    # ------------------------------------------------------------------ 24
+    def test_24_three_rerolls_exhausted_keeps_recommendation_visible(self):
+        """🐛 '3개 다 리롤하면 추천이 사라져' 회귀 테스트.
+
+        라운드 시작(리롤 버튼 3개) → 슬롯 0 → 슬롯 1 → 슬롯 2 리롤(버튼 0개,
+        빈 OCR, 아이콘 점수 0.76)까지 실제 인식 파이프라인으로 통과시켜도
+        오버레이가 사라지지 않고 ★ 고르세요 배지 1장이 유지돼야 한다.
+        """
+        w = self.win
+        store = w.store
+        garen = store.champion("Garen")
+        tier_set = store.tier_set(garen)
+
+        def pool_for(r):
+            return [
+                int(a["id"]) for a in store.listed_augments
+                if int(a.get("rarity") or 0) == r and int(a["id"]) in tier_set
+                and len(store.cell_augments[store.sprite_cell[int(a["id"])]]) == 1
+            ]
+
+        chosen = None
+        for r in (2, 3, 1, 4):
+            p = pool_for(r)
+            if len(p) >= 6:
+                chosen = p[:6]
+                break
+        self.assertIsNotNone(chosen, "no rarity has 6 unique-icon tiered augments for Garen")
+        u0, u1, u2, v0, v1, v2 = chosen
+        names = [(int(a["id"]), str(a.get("name", ""))) for a in store.listed_augments]
+        bank = vision.IconBank.from_store(store)
+        listed = [int(a["id"]) for a in store.listed_augments]
+        matcher = vision.TextMatcher(store)
+
+        class _Ocr:
+            def __init__(self, texts):
+                self.texts = list(texts)
+
+            def is_available(self):
+                return True
+
+            def recognize_name_crops(self, crops):
+                return [self.texts[i] if i < len(self.texts) else "" for i in range(len(crops))]
+
+        def detect(ids, flags, ocr_texts, check_ids=True):
+            arr = vision.make_synthetic_screen(store, ids, reroll_buttons=flags)
+            det = vision.detect_cards(
+                arr, bank, text_matcher=matcher, all_listed_ids=listed,
+                ocr_engine=_Ocr(ocr_texts), augment_names=names,
+            )
+            self.assertIsNotNone(det, f"detect failed for {ids} flags={flags}")
+            if check_ids:
+                self.assertEqual(det.ids(), list(ids))
+            return det
+
+        w.reset_all()
+        w.choose_encounter("none")
+        w.choose_champion("Garen")
+        self._pump()
+
+        # round start: 3 cards, 3 reroll buttons
+        det0 = detect([u0, u1, u2], [True, True, True], [store.augment_name(x) for x in (u0, u1, u2)])
+        self.assertTrue(vision.has_reroll_buttons(det0.cards))
+        w.on_detected(det0)
+        self._pump()
+        self.assertEqual([int(s["id"]) for s in w.state["slots"]], [u0, u1, u2])
+        self.assertEqual([int(s["left"]) for s in w.state["slots"]], [1, 1, 1])
+        self.assertEqual(len(w.card_overlay.entries), 3)
+
+        # slot 0 rerolled → 2 reroll buttons remain
+        det1 = detect([v0, u1, u2], [False, True, True], [store.augment_name(x) for x in (v0, u1, u2)])
+        self.assertEqual([c.has_reroll for c in det1.cards], [False, True, True])
+        w.on_detected(det1)
+        self._pump()
+        self.assertEqual([int(s["id"]) for s in w.state["slots"]], [v0, u1, u2])
+        self.assertEqual([int(s["left"]) for s in w.state["slots"]], [0, 1, 1])
+
+        # slot 1 rerolled → 1 reroll button remains
+        det2 = detect([v0, v1, u2], [False, False, True], [store.augment_name(x) for x in (v0, v1, u2)])
+        self.assertEqual([c.has_reroll for c in det2.cards], [False, False, True])
+        w.on_detected(det2)
+        self._pump()
+        self.assertEqual([int(s["id"]) for s in w.state["slots"]], [v0, v1, u2])
+        self.assertEqual([int(s["left"]) for s in w.state["slots"]], [0, 0, 1])
+
+        # slot 2 rerolled → 0 reroll buttons, OCR reads nothing, icons dip to 0.72–0.80
+        det3 = detect([v0, v1, v2], [False, False, False], ["", "", ""], check_ids=False)
+        self.assertEqual(det3.count, 3)
+        self.assertTrue(all(i is not None for i in det3.ids()), det3.ids())
+        self.assertEqual(det3.ids()[0], v0)
+        self.assertEqual(det3.ids()[2], v2)
+        final_ids = det3.ids()
+        for c in det3.cards:
+            c.icon_score = 0.76
+            c.ocr_text = ""
+            c.has_reroll = False
+        self.assertFalse(vision.has_reroll_buttons(det3.cards))
+        # the anvil filter must keep the 3-card row (previously dropped below 0.85)
+        self.assertEqual(len(vision.filter_anvil_cards(det3.cards, names)), 3)
+
+        # capture hysteresis keeps the overlay: no 'cleared' across the 4 detections
+        worker = overlay.CaptureWorker(store)
+        events = []
+        worker.detected.connect(lambda d: events.append("detected"))
+        worker.cleared.connect(lambda: events.append("cleared"))
+        for i, det in enumerate((det0, det1, det2, det3)):
+            self.assertEqual(worker.on_frame(det, i * 1.0), "pending")
+            self.assertEqual(worker.on_frame(det, i * 1.0 + 0.1), "detected")
+        self.assertNotIn("cleared", events)
+        self.assertTrue(worker._had_cards)
+
+        # overlay shows all 3 cards with exactly one ★ 고르세요 badge on the top card
+        w.on_detected(det3)
+        self._pump()
+        self.assertEqual([int(s["id"]) for s in w.state["slots"]], final_ids)
+        self.assertEqual([int(s["left"]) for s in w.state["slots"]], [0, 0, 0])
+        self.assertEqual(w.state["rerolled_slots"], [True, True, True])
+        cards = w.view["cards"]
+        top_id = w.view["verdict"]["ranked"][0]["id"]
+        picks = [c for c in cards if c.get("action") == "pick"]
+        self.assertEqual([c["id"] for c in picks], [top_id])
+        self.assertEqual(picks[0]["action_label"], "★ 고르세요")
+        self.assertIn("고르세요", w.view["headline"])
+        self.assertEqual(w.view["subline"], "더 이상 리롤할 수 없어요")
+        ov = w.card_overlay
+        self.assertEqual(len(ov.entries), 3)
+        self.assertEqual(len(ov.layout_records), 3)
+        self.assertTrue(ov.isVisible())
+        pick_pills = [p for rec in ov.layout_records for p in rec["pills"] if p["kind"] == "action_pick"]
+        self.assertEqual(len(pick_pills), 1)
+        self.assertEqual(pick_pills[0]["text"], "★ 고르세요")
+        w.card_overlay.clear()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

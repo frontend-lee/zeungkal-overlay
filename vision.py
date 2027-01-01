@@ -86,7 +86,13 @@ STAT_WORDS = (
     "주문 가속", "피해량",
 )
 _STAT_NUMBER_RE = re.compile(r"(?:\+\s*\d|\d+(?:\.\d+)?\s*%)")
-CONFIDENT_ICON_SCORE = 0.85       # below this, with no reroll button + no OCR text → anvil
+CONFIDENT_ICON_SCORE = 0.85       # legacy confident-icon bar (kept for reference)
+# No reroll button + no OCR text is NOT by itself an anvil screen: after all 3
+# rerolls are spent the real augment row has no reroll buttons left. Only a row
+# whose icons are barely above the match floor (i.e. noise, not an augment row)
+# is rejected then. A row already showing on screen (in_offer_round) is kept
+# whenever at least one card matched an augment icon.
+ANVIL_NO_REROLL_ICON_MIN = 0.65
 
 MATCH_VEC = 24
 CARD_STEPS = (245.3, 236.4)      # card centre spacing at scale 1.0
@@ -1004,14 +1010,20 @@ def is_anvil_card(card: CardMatch, names_norm: list[str]) -> bool:
     return sim < 0.85         # bare stat wording only counts as anvil when weakly matched
 
 
-def filter_anvil_cards(cards: list[CardMatch], candidates: Any = ()) -> list[CardMatch]:
+def filter_anvil_cards(
+    cards: list[CardMatch], candidates: Any = (), *, in_offer_round: bool = False,
+) -> list[CardMatch]:
     """Reject stat-anvil screens so they never reach the overlay / pick state.
 
     * any card whose OCR text is a stat/anvil option (and not an augment name)
       marks the whole frame as an anvil screen → []
-    * no reroll button on any card, no OCR name text at all and weak icon
-      matches → [] (exhausted-reroll augment cards still match their icons
-      strongly, so they pass)
+    * no reroll button on any card is NOT enough to reject a frame: once every
+      slot has used its reroll the augment row itself shows no reroll buttons.
+      Without any OCR name text the row is kept when at least one card matched
+      an augment icon with a plausible icon score
+      (>= ANVIL_NO_REROLL_ICON_MIN), or with any matched icon when the offer is
+      already on screen (in_offer_round). Only a noise-level icon row with no
+      text and no buttons is dropped.
     """
     if not cards:
         return []
@@ -1021,11 +1033,12 @@ def filter_anvil_cards(cards: list[CardMatch], candidates: Any = ()) -> list[Car
     if all(getattr(c, "has_reroll", None) is False for c in cards):
         has_text = any(str(getattr(c, "ocr_text", "") or "").strip() for c in cards)
         if not has_text:
-            confident = any(
-                c.augment_id is not None and float(c.icon_score) >= CONFIDENT_ICON_SCORE
+            threshold = 0.0 if in_offer_round else ANVIL_NO_REROLL_ICON_MIN
+            matched = any(
+                c.augment_id is not None and float(c.icon_score) >= threshold
                 for c in cards
             )
-            if not confident:
+            if not matched:
                 return []
     return list(cards)
 
@@ -1044,6 +1057,7 @@ def detect_cards(
     augment_names: Optional[Any] = None,
     ocr_min_score: float = win_ocr.DEFAULT_MIN_SCORE,
     ocr_min_margin: float = 0.06,
+    in_offer_round: bool = False,
 ) -> Optional[Detection]:
     """Find the 3-4 augment cards on a screenshot and recognise their icons.
 
@@ -1057,6 +1071,9 @@ def detect_cards(
                 rest falls back to IconBank + TextMatcher.
     `augment_names` : optional (id, name) list / {id: name} dict of all listed
                 augments for OCR matching (defaults to text_matcher's store).
+    `in_offer_round` : True when the overlay is already showing this offer
+                (a reroll in progress); a no-reroll-button row is then kept as
+                long as an icon matched, never mistaken for an anvil screen.
     Returns a `Detection` or None when no card row / icon match is found.
     """
     t0 = time.perf_counter()
@@ -1152,7 +1169,7 @@ def detect_cards(
             pass
 
     # stat-anvil (능력치 모루) screens are not augment picks → reject the frame
-    cards = filter_anvil_cards(cards, ocr_candidates)
+    cards = filter_anvil_cards(cards, ocr_candidates, in_offer_round=in_offer_round)
     if not cards:
         return None
 
@@ -1231,7 +1248,8 @@ def _print_detection(det: Optional[Detection], store=None) -> None:
 
 
 def make_synthetic_screen(store, augment_ids: list[int], *, width: int = 1920, height: int = 1080,
-                          scale: float = 1.0, draw_text: bool = True) -> np.ndarray:
+                          scale: float = 1.0, draw_text: bool = True,
+                          reroll_buttons: Optional[list[bool]] = None) -> np.ndarray:
     """Render a fake augment-pick screen following the site's geometry
     (cards 200 x 338 units, icon 107 units above the name, 3-4 cards per row).
 
@@ -1271,6 +1289,15 @@ def make_synthetic_screen(store, augment_ids: list[int], *, width: int = 1920, h
         if font is not None:
             name = store.augment_name(int(aid))
             draw.text((cx, cy - 5.5 * scale * unit), name, fill=(232, 232, 238), font=font, anchor="mm")
+        # reroll button below the card (red-ish badge → detect_reroll_buttons sees it)
+        if reroll_buttons is not None and i < len(reroll_buttons) and reroll_buttons[i]:
+            by = cy - ICON_CENTER_ABOVE_NAME * scale * unit + REROLL_BOX_DY * scale * unit
+            bw = REROLL_BOX_W * scale * unit / 2.0
+            bh = REROLL_BOX_H * scale * unit / 2.0
+            draw.rounded_rectangle(
+                [cx - bw, by - bh, cx + bw, by + bh],
+                radius=max(2, int(4 * unit)), fill=(226, 72, 72),
+            )
         # description lines (visual noise like the real card)
         if draw_text and fp:
             small = ImageFont.truetype(fp, max(7, int(round(9.0 * scale * unit))))

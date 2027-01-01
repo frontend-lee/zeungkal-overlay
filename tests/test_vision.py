@@ -265,10 +265,80 @@ class VisionTests(unittest.TestCase):
         weak = [self._fake_card(aid, ocr_text="", has_reroll=False, icon_score=0.60, augment_id=None)
                 for aid in ids]
         self.assertEqual(vision.filter_anvil_cards(weak, self._candidate_names()), [])
+        # even with a matched id, a noise-level icon score (0.60) with no text and
+        # no reroll buttons outside an offer round is dropped
+        noise = [self._fake_card(aid, ocr_text="", has_reroll=False, icon_score=0.60, augment_id=aid)
+                 for aid in ids]
+        self.assertEqual(vision.filter_anvil_cards(noise, self._candidate_names()), [])
         # without reroll buttons but strong icon matches (exhausted rerolls) → kept
         strong = [self._fake_card(aid, ocr_text="", has_reroll=False, icon_score=0.95, augment_id=aid)
                   for aid in ids]
         self.assertEqual(len(vision.filter_anvil_cards(strong, self._candidate_names())), 3)
+
+    def test_exhausted_rerolls_weak_icon_cards_are_kept_not_anvil(self):
+        """3개 다 리롤한 화면: 리롤 버튼 0개 + OCR 빈 텍스트 + 아이콘 점수 0.72~0.80.
+
+        Previously filtered out as an anvil screen (threshold 0.85) so the whole
+        augment row vanished after the 3rd reroll.
+        """
+        names = self._candidate_names()
+        ids = self.unique[:3]
+        for score in (0.72, 0.76, 0.80):
+            cards = [self._fake_card(aid, ocr_text="", has_reroll=False, icon_score=score, augment_id=aid)
+                     for aid in ids]
+            kept = vision.filter_anvil_cards(cards, names)
+            self.assertEqual([c.augment_id for c in kept], ids, f"icon_score={score}")
+        # mid-offer (offer already on screen) keeps any icon-matched row, even at 0.60
+        cards = [self._fake_card(aid, ocr_text="", has_reroll=False, icon_score=0.60, augment_id=aid)
+                 for aid in ids]
+        self.assertEqual([c.augment_id for c in vision.filter_anvil_cards(cards, names, in_offer_round=True)], ids)
+        # explicit anvil text is still rejected even inside an offer round
+        anvil = [self._fake_card(ids[0], ocr_text="공격력 +20", has_reroll=False, icon_score=0.95, augment_id=ids[0])]
+        self.assertEqual(vision.filter_anvil_cards(anvil, names, in_offer_round=True), [])
+
+    def test_detect_cards_keeps_three_card_row_after_all_rerolls_spent(self):
+        """E2E vision: no reroll buttons + empty OCR + icons degraded to 0.72~0.80."""
+        from PIL import Image
+
+        class _EmptyOcr:
+            def is_available(self):
+                return True
+
+            def recognize_name_crops(self, crops):
+                return ["" for _ in crops]
+
+        ids = self.unique[:3]
+        width, height = 1920, 1080
+        arr = vision.make_synthetic_screen(
+            self.store, ids, width=width, height=height, reroll_buttons=[False, False, False],
+        )
+        # degrade the icon art (like the fading reroll animation) so the real
+        # icon match score falls into the 0.72~0.80 range
+        img = Image.fromarray(arr)
+        unit = height / 720.0
+        art = int(round(vision.ICON_ART_REF * unit))
+        cy_card = height * 0.57
+        for i in range(3):
+            cx = width / 2.0 + (i - 1) * 236.4 * unit
+            icy = cy_card - vision.ICON_CENTER_ABOVE_NAME * unit
+            x0 = int(round(cx - art / 2))
+            y0 = int(round(icy - art / 2))
+            crop = img.crop((x0, y0, x0 + art, y0 + art))
+            small = crop.resize((art // 24, art // 24), Image.BILINEAR).resize((art, art), Image.NEAREST)
+            img.paste(small, (x0, y0))
+        weak = np.asarray(img)
+        det = vision.detect_cards(
+            weak, self.bank, text_matcher=self.matcher, all_listed_ids=self.listed,
+            ocr_engine=_EmptyOcr(), augment_names=self._candidate_names(),
+        )
+        self.assertIsNotNone(det, "3-card row after all rerolls must not be dropped as anvil")
+        self.assertEqual(det.count, 3)
+        self.assertFalse(vision.has_reroll_buttons(det.cards))
+        for c in det.cards:
+            self.assertEqual(c.ocr_text, "")
+            self.assertGreaterEqual(c.icon_score, vision.ANVIL_NO_REROLL_ICON_MIN)
+            self.assertLess(c.icon_score, vision.CONFIDENT_ICON_SCORE)
+            self.assertLess(c.icon_score, 0.85)
 
     def test_detect_cards_rejects_anvil_ocr_frame_and_keeps_real_augments(self):
         class _FakeOcr:
