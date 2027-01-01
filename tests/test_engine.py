@@ -1151,6 +1151,64 @@ class RerollDetectionTests(unittest.TestCase):
         reroll_cards = [c for c in view["cards"] if c["action"] == "reroll"]
         self.assertNotIn(pool[11], [c["id"] for c in reroll_cards])
 
+    def test_rerolled_or_spent_card_never_shows_keep_badge(self):
+        """A card whose slot was already rerolled (or has no reroll left) never
+        gets a 유지 / keep badge — even when it is the top-ranked card."""
+        s = self.store
+        pool = s.pool_for_rarity(2)
+        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        for i in (0, 10, 20):
+            st = engine.pick_offer_augment(s, st, pool[i])
+        # reroll ONLY slot 1 → its card is rerolled=True/left=0 while slots 0,2
+        # can still reroll (so the round is NOT in the no-rerolls-left state)
+        new_ids = [pool[0], pool[11], pool[20]]
+        st2 = engine.apply_detected_cards(s, st, new_ids)
+        view = engine.compute_view(s, st2)
+        card = next(c for c in view["cards"] if c["id"] == pool[11])
+        self.assertTrue(card["rerolled"])
+        self.assertEqual(card["left"], 0)
+        self.assertNotIn(card["action"], ("keep", "pick"))
+        self.assertIsNone(card["action_label"])
+        # force a variant where the rerolled card is the TOP ranked card too
+        top_id = view["verdict"]["ranked"][0]["id"]
+        st_top = {
+            **st2,
+            "slots": [
+                {"id": top_id, "left": 0, "bonus": 0},
+                {"id": pool[1], "left": 1, "bonus": 0},
+                {"id": pool[2], "left": 1, "bonus": 0},
+            ],
+            "rerolled_slots": [True, False, False],
+        }
+        view_top = engine.compute_view(s, st_top)
+        top_card = next(c for c in view_top["cards"] if c["id"] == top_id)
+        self.assertTrue(top_card["rerolled"])
+        self.assertNotEqual(top_card["action"], "keep")
+        self.assertNotIn(top_card["action_label"], ("유지", "남기기"))
+        # every rerolled / spent card in every state stays free of keep labels
+        for v in (view, view_top):
+            for c in v["cards"]:
+                if c["rerolled"] or c["left"] <= 0:
+                    self.assertNotEqual(c["action"], "keep")
+                    self.assertNotIn(c["action_label"] or "", ("유지", "남기기"))
+        # the card overlay never paints a keep pill for a rerolled card either
+        try:
+            import overlay
+        except Exception:
+            overlay = None
+        if overlay is not None:
+            rerolled_card = {
+                "name": "x", "tier": "A", "base": "A", "tier_changed": False,
+                "action": "keep", "action_label": "유지", "rerolled": True,
+                "must": False, "reasons": [],
+            }
+            kinds = [s[0] for s in overlay.CardOverlayWindow._panel_specs(rerolled_card)]
+            self.assertNotIn("action_keep", kinds)
+            # a fresh top card that is NOT rerolled can still show 남기기
+            fresh_card = {**rerolled_card, "rerolled": False, "action_label": "남기기"}
+            kinds2 = [s[0] for s in overlay.CardOverlayWindow._panel_specs(fresh_card)]
+            self.assertIn("action_keep", kinds2)
+
     def test_all_slots_rerolled_switches_to_pick_and_resets_on_new_round(self):
         s = self.store
         st, pool = self._garen_state()
@@ -1278,6 +1336,65 @@ class RerollDetectionTests(unittest.TestCase):
             "slots": [{"id": ids[0], "left": 1, "bonus": 0}],
         }, ids[0])
         self.assertEqual(blocked["picks"], picks)
+
+
+@unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
+class ChoseongSearchTests(unittest.TestCase):
+    """초성 search: 두벌식 English keystrokes, composite jamo split, old behaviour."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store = engine.DataStore.load()
+
+    def test_beolsik_to_jamo_and_double_jamo_decomposition(self):
+        self.assertEqual(engine.beolsik_to_jamo("qt"), "ㅂㅅ")
+        self.assertEqual(engine.beolsik_to_jamo("rk"), "ㄱㅏ")
+        self.assertEqual(engine.beolsik_to_jamo("Q"), "ㅃ")
+        self.assertEqual(engine.decompose_double_jamo("ㅄ"), "ㅂㅅ")
+        self.assertEqual(engine.decompose_double_jamo("ㄺ"), "ㄹㄱ")
+        self.assertEqual(engine.decompose_double_jamo("ㄳㄵㄶㄻㄼㄽㄾㄿㅀ"),
+                         "ㄱㅅㄴㅈㄴㅎㄹㅁㄹㅂㄹㅅㄹㅌㄹㅍㄹㅎ")
+
+    def test_double_jamo_query_matches_choseong(self):
+        s = self.store
+        by_s_bs = [a["name"] for a in s.listed_augments if "ㅂㅅ" in engine.to_choseong(a["name"])]
+        self.assertTrue(by_s_bs, "data should have augments with 초성 ㅂㅅ")
+        for q in ("ㅄ", "ㅂㅅ", "qt"):
+            names = [a["name"] for a in s.search_augments_unified(q, limit=10)]
+            self.assertTrue(names, q)
+            # every hit contains the ㅂㅅ 초성 sequence
+            for n in names:
+                self.assertIn("ㅂㅅ", engine.to_choseong(n), (q, n))
+            self.assertTrue(set(names) <= set(by_s_bs), q)
+            self.assertTrue(set(names) & set(by_s_bs), q)
+        # ㅄ and two-beolsik qt give the exact same result set
+        self.assertEqual(
+            [a["id"] for a in s.search_augments_unified("ㅄ", limit=10)],
+            [a["id"] for a in s.search_augments_unified("qt", limit=10)],
+        )
+
+    def test_existing_korean_choseong_english_search_still_works(self):
+        s = self.store
+        # plain Korean substring
+        ko = [a["name"] for a in s.search_augments_unified("무한", limit=5)]
+        self.assertTrue(ko)
+        self.assertTrue(all("무한" in n for n in ko))
+        # Korean choseong
+        cho = [a["name"] for a in s.search_augments_unified("ㅁㅎ", limit=5)]
+        self.assertTrue(cho)
+        self.assertTrue(set(cho) <= set(ko))
+        # two-beolsik for the same choseong (a=ㅁ, g=ㅎ)
+        eng = [a["name"] for a in s.search_augments_unified("ag", limit=5)]
+        self.assertTrue(set(eng) <= set(ko))
+        # English champion id still matches (Jinx / Lux …)
+        self.assertIn("Lux", [c["id"] for c in s.search_champions("lux")])
+        self.assertTrue(s.search_champions(""))
+        # champion search also accepts ㅄ / qt → ㅂㅅ 초성
+        for q in ("ㅄ", "qt"):
+            champs = s.search_champions(q)
+            self.assertTrue(champs, q)
+            for c in champs:
+                self.assertIn("ㅂㅅ", engine.to_choseong(c["name"]), (q, c["name"]))
 
 
 if __name__ == "__main__":

@@ -61,12 +61,18 @@ CRIT_ITEMS: set[int] = {
 }
 HP_TANK_ITEMS: set[int] = {
     3084, 3083, 3068, 6664, 2502, 3742, 6665, 2504, 2501, 3053, 3119,
+    # tank components / boots-replacements / ARAM starters (early-mid game)
+    1011, 1028, 1054, 1120, 2051, 3066, 3067, 3801, 6660,
 }
 ARMOR_TANK_ITEMS: set[int] = {
     3075, 3110, 3143, 3742, 2502, 3068, 6662, 3190, 2524,
+    # components + completed armor items that were missing
+    1029, 1031, 1120, 3001, 3002, 3050, 3076, 3082, 3105, 3109, 3193, 4012, 6667,
 }
 MR_ITEMS: set[int] = {
     3065, 2504, 6664, 4401, 8020, 3102, 3156,
+    # components + completed MR items that were missing
+    1033, 1057, 3001, 3050, 3091, 3105, 3139, 3140, 3155, 3193, 3211, 4012, 6667,
 }
 HEAL_ITEMS: set[int] = {
     3072, 3074, 3153, 3146, 4633, 2517, 3156, 6333, 6620, 6617,
@@ -85,6 +91,9 @@ AD_FIGHTER_ITEMS: set[int] = {
 TANK_ITEMS: set[int] = {
     3084, 3083, 3075, 2502, 3065, 3742, 6665, 3143, 3110, 2504, 2524, 3068,
     6664, 3119, 8020, 4401, 3190, 3065,
+    # components / starters (same additions as the enemy tank item sets)
+    1011, 1028, 1029, 1031, 1033, 1057, 1120, 3001, 3002, 3050, 3066, 3067,
+    3076, 3082, 3105, 3109, 3193, 3211, 3801, 4012, 6660, 6667,
 }
 
 
@@ -231,6 +240,35 @@ def growth_threat(level: int, items: list[int], kills: int, deaths: int, assists
     return max(0.5, lvl_factor * item_factor * kda_factor)
 
 
+def _item_ids(raw_items: Any) -> list[int]:
+    """Positive, de-duplicated item ids from ints, strings or item dicts."""
+    out: list[int] = []
+    for x in raw_items or ():
+        if isinstance(x, dict):
+            x = x.get("itemID", x.get("itemId", x.get("id", 0)))
+        i = _to_int(x)
+        if i > 0 and i not in out:
+            out.append(i)
+    return out
+
+
+def _is_tank_champion(champ: Optional[dict[str, Any]], role: str, items: list[int]) -> bool:
+    """Whether an enemy actually builds tanky (role, onnj.gg tank build or tank items)."""
+    if role == "tank":
+        return True
+    if isinstance(champ, dict):
+        for b in champ.get("builds") or []:
+            if str(b.get("type") or "") == "tank":
+                return True
+        base_items = _item_ids(champ.get("items"))
+        tank_base = sum(1 for i in base_items if i in TANK_ITEMS)
+        if tank_base >= 3 and tank_base * 2 >= len(base_items):
+            return True
+    tank_n = sum(1 for i in items if i in TANK_ITEMS)
+    # one stray Ruby Crystal on a carry is not a tank — need 2+ tank items
+    return tank_n >= 2 and tank_n * 2 >= len(items)
+
+
 def _enemy_info(store: Optional[Any], enemy: dict[str, Any]) -> dict[str, Any]:
     key = str(enemy.get("champion_key") or "")
     champ: Optional[dict[str, Any]] = None
@@ -253,13 +291,14 @@ def _enemy_info(store: Optional[Any], enemy: dict[str, Any]) -> dict[str, Any]:
         key = str(enemy.get("champion_name") or "")
     cid = str(champ.get("id")) if champ else key
     display = str(champ.get("name")) if champ else (str(enemy.get("champion_name") or key or "?"))
-    items = [int(x) for x in (enemy.get("items") or []) if _to_int(x) > 0]
+    items = _item_ids(enemy.get("items"))
     level = _to_int(enemy.get("level"))
     kills = _to_int(enemy.get("kills"))
     deaths = _to_int(enemy.get("deaths"))
     assists = _to_int(enemy.get("assists"))
     creep = _to_float(enemy.get("creep_score"))
     role = classify_role(store, champ) if champ else _classify_from_items(store, items)
+    tank = _is_tank_champion(champ, role, items)
     threat = growth_threat(level, items, kills, deaths, assists)
 
     ap_n = sum(1 for i in items if i in AP_ITEMS)
@@ -274,8 +313,8 @@ def _enemy_info(store: Optional[Any], enemy: dict[str, Any]) -> dict[str, Any]:
     ap_score = ap_n * 0.6 + (1.2 if role == "ap_mage" else 0.25 if role == "enchanter" else 0.0)
     ad_score = ad_n * 0.6 + (1.2 if role in ("marksman", "ad_fighter") else 0.25 if role == "tank" else 0.0)
     crit_score = crit_n * 0.8 + (1.0 if role == "marksman" else 0.0)
-    hp_score = hp_n * 0.8 + (0.6 if role == "tank" else 0.0)
-    armor_score = armor_n * 0.9 + (0.6 if role == "tank" else 0.0)
+    hp_score = hp_n * 0.8 + (0.6 if tank else 0.0)
+    armor_score = armor_n * 0.9 + (0.6 if tank else 0.0)
     mr_score = mr_n * 0.9
     heal_score = (1.5 if cid in HEAL_CHAMPIONS else 0.0) + heal_n * 0.5
     shield_score = (1.5 if cid in SHIELD_CHAMPIONS else 0.0) + shield_n * 0.6
@@ -297,6 +336,7 @@ def _enemy_info(store: Optional[Any], enemy: dict[str, Any]) -> dict[str, Any]:
         "champion_name": str(enemy.get("champion_name") or ""),
         "role": role,
         "role_label": ROLE_LABELS.get(role, role),
+        "tank": bool(tank),
         "level": level,
         "items": items,
         "kills": kills,
@@ -766,110 +806,143 @@ def ingame_tip_chips(
     return chips[:4]
 
 
-def enemy_topic_groups(an: Optional[dict[str, Any]], limit: int = 3) -> dict[str, Any]:
-    """Enemy composition grouped into the 4 purpose topics of the in-game view.
+def _split_100(values: list[float]) -> list[int]:
+    """Round `values` to integer percentages that always sum to 100 (or 0)."""
+    safe = [max(0.0, float(v or 0.0)) for v in values]
+    total = sum(safe)
+    if total <= 0:
+        return [0 for _ in safe]
+    raw = [100.0 * v / total for v in safe]
+    pcts = [int(round(x)) for x in raw]
+    diff = 100 - sum(pcts)
+    if diff > 0:
+        # give the leftover points to the largest fractional remainders
+        order = sorted(range(len(raw)), key=lambda i: (-(raw[i] - int(raw[i])), -safe[i]))
+        for i in order[:diff]:
+            pcts[i] += 1
+    elif diff < 0:
+        # take back from the largest rounded values (never below 0)
+        for i in sorted(range(len(pcts)), key=lambda i: (-pcts[i], -raw[i])):
+            if diff == 0:
+                break
+            take = min(pcts[i], -diff)
+            pcts[i] -= take
+            diff += take
+    return [max(0, min(100, int(p))) for p in pcts]
 
-    * `damage`  — 피해 구성: AP+AD stacked split (always sums to 100%) + crit
-      contributors (마저 vs 방어 판단).
-    * `bulk`    — 맷집: 고체력 · 방어 · 마저 bars, % of the enemy's total
-      growth-weighted threat across every axis (퍼뎀/방관/마관 판단).
-    * `utility` — 변수: 치유 · 보호막 rows, only for axes that are present
-      (치감/독사 판단).
-    * `priority`— 우선 제압: the enemy TOP 3 by growth `threat`, each with its
-      K/D/A and a bar relative to #1 (=100%) (who to focus first).
+
+def _group_pct(values: dict[str, float], keys: tuple[str, ...]) -> dict[str, int]:
+    pcts = _split_100([values.get(k, 0.0) for k in keys])
+    return {k: pcts[i] for i, k in enumerate(keys)}
+
+
+def enemy_topic_groups(an: Optional[dict[str, Any]], limit: int = 3) -> dict[str, Any]:
+    """Enemy composition backdata grouped into purpose topics (in-game view).
+
+    * `damage`  — 피해 구성: AP+AD stacked split (always sums to 100%) plus the
+      crit share (`crit_pct` = % of AP+AD+치명타) and contributor champions.
+    * `bulk`    — 맷집: 체력 · 방어 · 마저 shares of the 맷집 group only
+      (`체력+방어+마저 = 100%`) + contributor champions per row.  When no
+      enemy has any tank stat (`has_bulk` False) the rows are all 0 and the
+      UI hides the section instead of showing a broken 0%.
+    * `utility` — 변수: 치유 · 보호막 shares of the 변수 group (`합계 100%`),
+      only for axes that are actually present.
+
+    The old `priority` (우선 제압 TOP 3) topic is intentionally gone — the
+    view only shows judgement backdata (damage / bulk / utility).
     """
     an = an or {}
     hints = {
-        "damage": "AP+AD 합계 100%",
-        "bulk": "적 전체 위협 대비 %",
-        "utility": "적 전체 위협 대비 %",
-        "priority": "1위 = 100%",
+        "damage": "AP+AD 합계 100% · 치명타는 피해 위협 대비 %",
+        "bulk": "체력+방어+마저 합계 100%",
+        "utility": "치유+보호막 합계 100%",
     }
     count = int(an.get("count") or 0)
     if count <= 0:
         return {
             "has_data": False, "count": 0, "damage": None,
-            "bulk": [], "utility": [], "priority": [], "hints": hints,
+            "bulk": [], "has_bulk": False, "bulk_total": 0.0,
+            "utility": [], "has_utility": False, "hints": hints,
         }
     axes = an.get("axes") or {}
     top = an.get("top_champs") or {}
     dom = an.get("dominant") or {}
 
     def score(k: str) -> float:
-        return float(axes.get(k) or 0.0)
+        return max(0.0, float(axes.get(k) or 0.0))
 
     def champs(k: str) -> list[str]:
         return [str(n).strip() for n in (top.get(k) or []) if str(n).strip()][:2]
 
-    # ① 피해 구성 — AP+AD split normalised to exactly 100%
-    ap, ad = score("ap_threat"), score("ad_threat")
+    # ① 피해 구성 — AP+AD split normalised to exactly 100% + crit share
+    ap, ad, crit = score("ap_threat"), score("ad_threat"), score("crit_threat")
     dmg_total = ap + ad
     if dmg_total > 0:
         ap_pct = int(max(0, min(100, round(100.0 * ap / dmg_total))))
         ad_pct = 100 - ap_pct
     else:
         ap_pct = ad_pct = 0
+    crit_base = dmg_total + crit
+    crit_pct = (int(max(1, min(100, round(100.0 * crit / crit_base))))
+                if (crit > 0 and crit_base > 0) else 0)
     damage = {
         "ap_pct": ap_pct,
         "ad_pct": ad_pct,
         "label": str(dom.get("damage") or ""),
         "ap_champs": champs("ap_threat") if ap > 0 else [],
         "ad_champs": champs("ad_threat") if ad > 0 else [],
-        "crit_champs": champs("crit_threat") if score("crit_threat") > 0 else [],
+        "crit_pct": crit_pct,
+        "crit_score": round(crit, 2),
+        "crit_champs": champs("crit_threat") if crit > 0 else [],
         "crit_strong": bool(dom.get("crit")),
     }
 
-    # 맷집 / 변수 — share of the enemy's total growth-weighted threat
-    axis_total = sum(max(0.0, score(k)) for k in AXIS_KEYS)
+    # ② 맷집 — 체력 + 방어 + 마저 = 100% (group share only, no 0% dilution)
+    bulk_keys = ("hp_tank", "armor_tank", "mr_stack")
+    bulk_vals = {k: score(k) for k in bulk_keys}
+    bulk_total = sum(bulk_vals.values())
+    bulk_pcts = _group_pct(bulk_vals, bulk_keys)
 
-    def share_pct(k: str) -> int:
-        sc = score(k)
-        if sc <= 0 or axis_total <= 0:
-            return 0
-        return int(max(1, min(100, round(100.0 * sc / axis_total))))
-
-    def topic_row(k: str) -> dict[str, Any]:
+    def topic_row(k: str, pct: int) -> dict[str, Any]:
         meta = AXIS_BAR_META.get(k) or {"label": k, "color": "#94a3b8"}
+        sc = bulk_vals.get(k, 0.0)
         return {
             "key": k,
             "label": meta["label"],
             "color": meta["color"],
-            "pct": share_pct(k),
-            "score": round(score(k), 2),
-            "champs": champs(k) if score(k) > 0 else [],
+            "pct": int(pct),
+            "score": round(sc, 2),
+            "champs": champs(k) if sc > 0 else [],
         }
 
-    bulk = [topic_row(k) for k in ("hp_tank", "armor_tank", "mr_stack")]
-    utility = [topic_row(k) for k in ("heal_threat", "shield_threat") if score(k) > 0]
+    bulk = [topic_row(k, bulk_pcts.get(k, 0)) for k in bulk_keys]
 
-    # ④ 우선 제압 — TOP N enemies by growth threat, bar relative to #1
-    infos = sorted(
-        [e for e in (an.get("enemies") or []) if isinstance(e, dict)],
-        key=lambda e: -float(e.get("threat") or 0.0),
-    )
-    top_threat = float(infos[0].get("threat") or 0.0) if infos else 0.0
-    priority: list[dict[str, Any]] = []
-    for i, e in enumerate(infos[:max(1, int(limit))]):
-        th = float(e.get("threat") or 0.0)
-        k, d, a = int(e.get("kills") or 0), int(e.get("deaths") or 0), int(e.get("assists") or 0)
-        priority.append({
-            "rank": i + 1,
-            "id": str(e.get("champion_id") or e.get("key") or ""),
-            "name": str(e.get("name") or "?"),
-            "level": int(e.get("level") or 0),
-            "kills": k, "deaths": d, "assists": a,
-            "kda": f"{k}/{d}/{a}",
-            "threat": round(th, 2),
-            "value": int(max(1, min(100, round(100.0 * th / top_threat)))) if top_threat > 0 else 0,
-            "role_label": str(e.get("role_label") or ""),
+    # ③ 변수 — 치유 + 보호막 = 100% (only axes that exist)
+    util_keys = ("heal_threat", "shield_threat")
+    util_vals = {k: score(k) for k in util_keys}
+    util_present = tuple(k for k in util_keys if util_vals[k] > 0)
+    util_pcts = _group_pct(util_vals, util_present) if util_present else {}
+    utility: list[dict[str, Any]] = []
+    for k in util_present:
+        meta = AXIS_BAR_META.get(k) or {"label": k, "color": "#94a3b8"}
+        utility.append({
+            "key": k,
+            "label": meta["label"],
+            "color": meta["color"],
+            "pct": int(util_pcts.get(k, 0)),
+            "score": round(util_vals[k], 2),
+            "champs": champs(k),
         })
+
     return {
         "has_data": True,
         "count": count,
         "damage": damage,
         "bulk": bulk,
+        "has_bulk": bool(bulk_total > 0.0),
+        "bulk_total": round(bulk_total, 3),
         "utility": utility,
-        "priority": priority,
+        "has_utility": bool(utility),
         "hints": hints,
     }
 

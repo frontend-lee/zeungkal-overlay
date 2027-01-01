@@ -614,17 +614,11 @@ class SlimUiRoundTests(unittest.TestCase):
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
         bar._apply_edge_resize(QPoint(bar.x() - 2000, bar.y() - 2000))
         self.assertEqual((bar.width(), bar.height()), (bar.minimumWidth(), bar.minimumHeight()))
-        self.assertGreaterEqual(bar.minimumWidth(), 120)   # compact 6 slots + paddings at 75%
-        self.assertGreaterEqual(bar.minimumHeight(), 40)   # button row + slot row at 75%
+        self.assertGreaterEqual(bar.minimumWidth(), 115)   # compact 6 slots at 75%, no padding
+        self.assertGreaterEqual(bar.minimumHeight(), 17)   # tight slot band at 75%
+        # the mini bar has NO direction buttons — they live only in InGameView
+        self.assertEqual(bar.direction_buttons_state(), [])
         # at the minimum size nothing overflows the window
-        for b in bar.direction_buttons_state():
-            r = b["rect"]
-            self.assertGreaterEqual(r.left(), 0.0)
-            self.assertLessEqual(r.right(), bar.width() + 0.01)
-            self.assertGreater(r.width(), 20.0)
-            # label still fits inside its button
-            fm = overlay.QFontMetrics(bar._button_font())
-            self.assertGreaterEqual(r.width(), fm.horizontalAdvance(b["label"]) - 0.5)
         for i in range(6):
             r = bar._slot_rect(i)
             self.assertGreaterEqual(r.left(), 0.0)

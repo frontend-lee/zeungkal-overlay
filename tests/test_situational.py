@@ -736,7 +736,7 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         # next-item text is intentionally NOT repeated as a chip (numbered icon covers it)
         self.assertFalse(any("다음" in x for x in labels), labels)
 
-    def test_enemy_topic_groups_four_purposes(self):
+    def test_enemy_topic_groups_three_purposes_and_bulk_100(self):
         s = self.store
         enemies = [
             _enemy(s, "Fiora", 15, [3072], 10, 1, 5),          # heal
@@ -747,7 +747,7 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         an = situational.analyze_enemies(s, enemies)
         g = situational.enemy_topic_groups(an)
         self.assertTrue(g["has_data"])
-        # ① 피해 구성 — AP+AD split always sums to exactly 100%
+        # ① 피해 구성 — AP+AD split always sums to exactly 100% + crit share
         dmg = g["damage"]
         self.assertEqual(dmg["ap_pct"] + dmg["ad_pct"], 100)
         self.assertGreater(dmg["ap_pct"], 0)
@@ -755,48 +755,85 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         self.assertIn("럭스", dmg["ap_champs"])
         self.assertTrue(any(n in dmg["ad_champs"] for n in ("징크스", "피오라")))
         self.assertEqual(dmg["crit_champs"], ["징크스"])
-        self.assertTrue(g["hints"]["damage"].endswith("100%"))
-        # ② 맷집 — hp / armor / mr share of the enemy total threat
+        self.assertGreater(dmg["crit_pct"], 0)
+        self.assertLessEqual(dmg["crit_pct"], 100)
+        self.assertIn("100%", g["hints"]["damage"])
+        # ② 맷집 — 체력 + 방어 + 마저 = 100% (group share only)
         bulk = {r["key"]: r for r in g["bulk"]}
         self.assertEqual(set(bulk), {"hp_tank", "armor_tank", "mr_stack"})
         self.assertEqual(bulk["armor_tank"]["label"], "방어 높음")
         self.assertEqual(bulk["hp_tank"]["label"], "체력 높음")
         self.assertEqual(bulk["mr_stack"]["label"], "마저 높음")
+        self.assertTrue(g["has_bulk"])
+        self.assertEqual(sum(r["pct"] for r in g["bulk"]), 100)
         self.assertGreater(bulk["armor_tank"]["pct"], 0)
         self.assertIn("말파이트", bulk["armor_tank"]["champs"])
-        self.assertEqual(bulk["mr_stack"]["pct"], 0)
-        self.assertEqual(bulk["mr_stack"]["champs"], [])
-        self.assertIn("%", g["hints"]["bulk"])
-        # ③ 변수 — heal / shield only for axes that exist
+        self.assertIn("체력+방어+마저", g["hints"]["bulk"])
+        # ③ 변수 — 치유/보호막 only for axes that exist, group sums to 100%
         util = {r["key"]: r for r in g["utility"]}
         self.assertEqual(set(util), {"heal_threat", "shield_threat"})
         self.assertEqual(util["heal_threat"]["label"], "치유 많음")
         self.assertEqual(util["shield_threat"]["label"], "보호막 많음")
         self.assertIn("피오라", util["heal_threat"]["champs"])
         self.assertIn("럭스", util["shield_threat"]["champs"])
+        self.assertEqual(util["heal_threat"]["pct"] + util["shield_threat"]["pct"], 100)
         self.assertGreater(util["heal_threat"]["pct"], 0)
-        # ④ 우선 제압 — TOP 3 by growth threat, #1 = 100%, K/D/A included
-        pri = g["priority"]
-        self.assertEqual(len(pri), 3)
-        self.assertEqual([p["value"] for p in pri], sorted([p["value"] for p in pri], reverse=True))
-        self.assertEqual(pri[0]["value"], 100)
-        threats = [float(e["threat"]) for e in an["enemies"]]
-        top_threat = max(threats)
-        self.assertEqual(pri[0]["threat"], round(top_threat, 2))
-        for p in pri:
-            self.assertIn("/", p["kda"])
-            self.assertEqual(p["kda"], f"{p['kills']}/{p['deaths']}/{p['assists']}")
-            self.assertTrue(p["name"])
-            self.assertTrue(0 < p["value"] <= 100)
-        self.assertIn("1위", g["hints"]["priority"])
-        self.assertEqual([p["rank"] for p in pri], [1, 2, 3])
+        # ④ 우선 제압 is completely removed
+        self.assertNotIn("priority", g)
+        self.assertNotIn("priority", g["hints"])
+
+    def test_bulk_zero_bug_fixed_tank_champion_and_components(self):
+        """Regression: 맷집 used to stay at 0% — tank champs & components now count."""
+        s = self.store
+        # (a) tank champions with NO completed tank items yet (early game): role or
+        #     onnj.gg tank build must count → 맷집 is present and > 0%
+        for cid in ("Ornn", "Malphite", "Sett"):
+            an = situational.analyze_enemies(s, [_enemy(s, cid, 6, [], 1, 2, 1)])
+            g = situational.enemy_topic_groups(an)
+            self.assertTrue(g["has_bulk"], cid)
+            self.assertGreater(sum(r["pct"] for r in g["bulk"]), 0, cid)
+            self.assertEqual(sum(r["pct"] for r in g["bulk"]), 100, cid)
+            self.assertTrue(an["enemies"][0]["tank"], cid)
+        # (b) early/mid game component items (루비 수정·천 갑옷·마법무효화 망토) count
+        comp = [
+            _enemy(s, "Lux", 6, [1028], 1, 1, 1),
+            _enemy(s, "Jinx", 6, [1029], 1, 1, 1),
+            _enemy(s, "Zed", 6, [1033], 1, 1, 1),
+        ]
+        an = situational.analyze_enemies(s, comp)
+        g = situational.enemy_topic_groups(an)
+        bulk = {r["key"]: r for r in g["bulk"]}
+        self.assertTrue(g["has_bulk"])
+        self.assertGreater(bulk["hp_tank"]["pct"], 0)
+        self.assertGreater(bulk["armor_tank"]["pct"], 0)
+        self.assertGreater(bulk["mr_stack"]["pct"], 0)
+        self.assertEqual(sum(r["pct"] for r in g["bulk"]), 100)
+        # (c) item ids given as strings / dicts still match (no str-vs-int miss)
+        weird = [{"champion_key": "Lux", "champion_name": "Lux", "raw_champion_name": "",
+                  "level": 10, "items": ["1031", {"itemID": 3065}, "\xb7\xa6"],
+                  "kills": 1, "deaths": 2, "assists": 3, "creep_score": 0.0, "team": "CHAOS"}]
+        an2 = situational.analyze_enemies(s, weird)
+        g2 = situational.enemy_topic_groups(an2)
+        bulk2 = {r["key"]: r for r in g2["bulk"]}
+        self.assertGreater(bulk2["armor_tank"]["pct"], 0)
+        self.assertGreater(bulk2["mr_stack"]["pct"], 0)
+        self.assertEqual(sum(r["pct"] for r in g2["bulk"]), 100)
+        # (d) truly no tank data → has_bulk False (UI hides the section, no 0% rows)
+        an3 = situational.analyze_enemies(s, [
+            _enemy(s, "Lux", 12, [3089, 6655], 5, 2, 3),
+            _enemy(s, "Jinx", 12, [3031, 3046], 5, 2, 3),
+        ])
+        g3 = situational.enemy_topic_groups(an3)
+        self.assertFalse(g3["has_bulk"])
+        self.assertEqual(sum(r["pct"] for r in g3["bulk"]), 0)
 
     def test_enemy_topic_groups_empty_and_no_utility(self):
         s = self.store
         empty = situational.enemy_topic_groups(None)
         self.assertFalse(empty["has_data"])
         self.assertEqual(empty["bulk"], [])
-        self.assertEqual(empty["priority"], [])
+        self.assertFalse(empty["has_bulk"])
+        self.assertNotIn("priority", empty)
         # plain tank enemy (no heal/shield source) → utility section hidden ([])
         tank = _enemy(s, "Malphite", 12, [3110, 3075], 1, 4, 6)
         an = situational.analyze_enemies(s, [tank])
@@ -804,9 +841,8 @@ class DirectionDynamicBuildTests(unittest.TestCase):
         self.assertTrue(g["has_data"])
         self.assertFalse(any(r["key"] == "heal_threat" for r in g["utility"]))
         self.assertFalse(any(r["key"] == "shield_threat" for r in g["utility"]))
-        # a single enemy is still #1 at 100%
-        self.assertEqual(len(g["priority"]), 1)
-        self.assertEqual(g["priority"][0]["value"], 100)
+        self.assertTrue(g["has_bulk"])
+        self.assertEqual(sum(r["pct"] for r in g["bulk"]), 100)
         # AP-only single enemy: AP 100% / AD 0%
         lux = _enemy(s, "Lux", 14, [3089, 6655], 5, 2, 3)
         g2 = situational.enemy_topic_groups(situational.analyze_enemies(s, [lux]))

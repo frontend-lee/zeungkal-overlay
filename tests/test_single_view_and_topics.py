@@ -297,28 +297,28 @@ class SingleViewAndTopicTests(unittest.TestCase):
         self.assertEqual(bar.ap_pct() + bar.ad_pct(), 100)
         self.assertEqual(ing.damage_share_label.text(), f"AP {bar.ap_pct()}% / AD {bar.ad_pct()}%")
         self.assertIn("징크스", [t.text() for t in ing.crit_tag_labels])
-        # ② 맷집: 체력/방어/마저 rows with % share + tags
+        # ② 맷집: 체력/방어/마저 3분할 비율 바 (합계 100%) + champion tags
         self.assertEqual([r["key"] for r in ing.bulk_rows], ["hp_tank", "armor_tank", "mr_stack"])
         self.assertIn("말파이트", {c for r in ing.bulk_rows for c in r["champs"]})
+        self.assertIsNotNone(ing.bulk_ratio_bar)
+        self.assertEqual(ing.bulk_ratio_bar.total(), 100)
+        self.assertEqual(sum(r["pct"] for r in ing.bulk_rows), 100)
+        self.assertGreater(ing.bulk_ratio_bar.pct_for("armor_tank"), 0)
+        self.assertEqual(ing.bulk_ratio_bar.pct_for("armor_tank"),
+                         next(r["pct"] for r in ing.bulk_rows if r["key"] == "armor_tank"))
         # ③ 변수: 치유/보호막 (present)
         util_keys = [r["key"] for r in ing.utility_rows]
         self.assertIn("heal_threat", util_keys)
         self.assertIn("shield_threat", util_keys)
-        # ④ 우선 제압: TOP 3, #1 = 100%, K/D/A + relative bar
-        pri = ing.priority_rows
-        self.assertEqual(len(pri), 3)
-        self.assertEqual(pri[0]["value"], 100)
-        vals = [r["value"] for r in pri]
-        self.assertEqual(vals, sorted(vals, reverse=True))
-        for r in pri:
-            self.assertEqual(r["kda_label"].text(), f"{r['kills']}/{r['deaths']}/{r['assists']}"
-                             if "kills" in r else r["kda"])
-            self.assertIn("/", r["kda_label"].text())
+        self.assertEqual(sum(r["pct"] for r in ing.utility_rows), 100)
+        # ④ 우선 제압 is completely gone
+        self.assertFalse(hasattr(ing, "priority_rows"))
+        labels_now = " ".join(l.text() for l in ing.findChildren(QLabel))
+        self.assertNotIn("우선 제압", labels_now)
         # 100% basis hints are shown in short strings + tooltips
         hint_text = " ".join(h.text() for h in ing.topic_hints)
         self.assertIn("AP+AD 합계 100%", hint_text)
-        self.assertIn("적 전체 위협 대비 %", hint_text)
-        self.assertIn("1위 = 100%", hint_text)
+        self.assertIn("체력+방어+마저 합계 100%", hint_text)
         self.assertTrue(all(h.toolTip() for h in ing.topic_hints))
         # FlowLayout tags wrap and there is zero horizontal overflow at min width
         for width in (w.width(), w.minimumWidth()):
@@ -335,6 +335,119 @@ class SingleViewAndTopicTests(unittest.TestCase):
                     continue
                 g = lbl.mapTo(inner, QPoint(0, 0))
                 self.assertLessEqual(g.x() + lbl.width(), inner.width() + 2, (width, lbl.text()[:30]))
+
+    # ------------------------------------------------------------- search
+    def test_augment_and_champion_search_accepts_beolsik_and_double_jamo(self):
+        from PySide6.QtWidgets import QLineEdit
+        w = self._window()
+        w.choose_champion("Garen")
+        w.in_game = True
+        w._render_main_view()
+        self._pump()
+        ing = w.ingame_view
+        ing.aug_search.setText("qt")
+        self._pump()
+        eng_ids = [int(r["id"]) for r in ing.aug_results]
+        self.assertTrue(eng_ids)
+        for r in ing.aug_results:
+            self.assertIn("ㅂㅅ", overlay.engine.to_choseong(r["name"]))
+        ing.aug_search.setText("ㅄ")
+        self._pump()
+        self.assertEqual([int(r["id"]) for r in ing.aug_results], eng_ids)
+        self.assertEqual(len(ing.aug_result_buttons), len(eng_ids))
+        # Korean partial + choseong + English champion search still work
+        ing.aug_search.setText("무한")
+        self._pump()
+        self.assertTrue(ing.aug_results)
+        ing.aug_search.setText("")
+        w.open_champion_picker()
+        self._pump()
+        picker = w.champ_picker
+        picker.search.setText("qt")
+        self._pump()
+        self.assertTrue(picker.results.count())
+        for i in range(picker.results.count()):
+            name = picker.results.item(i).text()
+            self.assertIn("ㅂㅅ", overlay.engine.to_choseong(name))
+        picker.search.setText("ㅄ")
+        self._pump()
+        self.assertEqual(
+            [picker.results.item(i).text() for i in range(picker.results.count())],
+            [picker.results.item(i).text() for i in range(picker.results.count())],
+        )
+        self.assertTrue(picker.results.count())
+        picker.search.setText("럭스")
+        self._pump()
+        self.assertIn("럭스", [picker.results.item(i).text() for i in range(picker.results.count())])
+        picker.close_picker()
+
+    # --------------------------------------------- compact, uniform buttons
+    def test_direction_buttons_are_small_and_uniform(self):
+        w = self._window()
+        w.choose_champion("Garen")          # 기본/치명타/탱커/AD
+        self._pump()
+        bar = w.item_bar
+        # the mini bar has no direction buttons at all
+        self.assertEqual(bar.direction_buttons_state(), [])
+        self.assertEqual(bar._pad(), 0)
+        self.assertEqual(bar.height(), bar.SLOT)
+        w.in_game = True
+        w._render_main_view()
+        self._pump()
+        ing = w.ingame_view
+        self.assertTrue(ing.arch_buttons)
+        heights = {b.height() for b in ing.arch_buttons}
+        self.assertEqual(len(heights), 1)               # uniform height
+        self.assertLessEqual(max(heights), 20)
+        widths = {b.text(): b.width() for b in ing.arch_buttons}
+        self.assertIn("기본", widths)
+        self.assertEqual(widths["기본"], widths["탱커"])
+        self.assertLessEqual(widths["기본"], 38)
+
+    # ------------------------------------------------------------- item bar fit
+    def test_item_bar_tight_fit_without_direction_buttons(self):
+        from PySide6.QtCore import QRect
+        w = self._window()
+        w.choose_champion("Lux")            # single build → no direction buttons
+        self._pump()
+        bar = w.item_bar
+        self.assertEqual(bar.direction_buttons_state(), [])
+        self.assertEqual(bar._pad(), 0)
+        self.assertEqual(bar.height(), bar.SLOT)
+        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP)
+        self.assertEqual(bar._metrics()["pad_x"], 0.0)
+        self.assertEqual(bar._slot_rect(0).top(), 0.0)
+        self.assertEqual(bar._slot_rect(0).left(), 0.0)
+        self.assertEqual(bar._slot_rect(5).bottom(), float(bar.height()))
+        self.assertEqual(bar._slot_rect(5).right(), float(bar.width()))
+        self.assertEqual(bar._min_size(), (int(round(bar.width() * bar.MIN_SCALE)),
+                                           int(round(bar.height() * bar.MIN_SCALE))))
+        # a legacy padded saved rect (171x40) is not pinned — it re-fits tightly
+        bar2 = overlay.ItemBarWindow(None)
+        bar2.set_build([{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)],
+                       6, owned_ids=set(), directions=[], selected="", auto="")
+        bar2.place(QRect(0, 0, 1920, 1080), 1.0, None,
+                   saved_rect={"x": 300, "y": 600, "w": 171, "h": 40})
+        self.assertEqual((bar2.width(), bar2.height()), (159, 24))
+        self.assertEqual(bar2.y() + bar2.height(), 640)      # bottom edge kept
+        self.assertFalse(bar2._user_resized)
+        # direction lists passed for a multi-build champion are ignored: the mini
+        # bar stays a tight icon band (buttons live only in InGameView)
+        bar2._user_resized = False
+        bar2.set_build([{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)],
+                       6, owned_ids=set(),
+                       directions=[{"id": "default", "label": "기본", "auto": True},
+                                   {"id": "tank", "label": "탱커", "auto": False}],
+                       selected="default", auto="default")
+        self.assertEqual(bar2._pad(), 0)
+        self.assertEqual(bar2.direction_buttons_state(), [])
+        self.assertEqual(bar2.height(), bar2.SLOT)
+        self.assertEqual(bar2._slot_rect(0).top(), 0.0)
+        for i in range(6):
+            r = bar2._slot_rect(i)
+            self.assertGreaterEqual(r.left(), 0.0)
+            self.assertLessEqual(r.right(), bar2.width() + 0.01)
+            self.assertLessEqual(r.bottom(), bar2.height() + 0.01)
 
     # --------------------------------------------- no empty states / no arrows
     def test_no_empty_state_text_and_no_arrow_glyphs(self):

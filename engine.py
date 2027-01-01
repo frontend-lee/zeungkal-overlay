@@ -200,6 +200,25 @@ def rarity_label(rarity: int) -> str:
 
 _CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
 
+# Two-beolsik (두벌식) English keyboard → Hangul jamo. Shifted keys give the
+# tense consonants / compound vowels.
+_TWO_BEOLSIK: dict[str, str] = {
+    "q": "ㅂ", "w": "ㅈ", "e": "ㄷ", "r": "ㄱ", "t": "ㅅ",
+    "y": "ㅛ", "u": "ㅕ", "i": "ㅑ", "o": "ㅐ", "p": "ㅔ",
+    "a": "ㅁ", "s": "ㄴ", "d": "ㅇ", "f": "ㄹ", "g": "ㅎ",
+    "h": "ㅗ", "j": "ㅓ", "k": "ㅏ", "l": "ㅣ",
+    "z": "ㅋ", "x": "ㅌ", "c": "ㅊ", "v": "ㅍ", "b": "ㅠ", "n": "ㅜ", "m": "ㅡ",
+    "Q": "ㅃ", "W": "ㅉ", "E": "ㄸ", "R": "ㄲ", "T": "ㅆ", "O": "ㅒ", "P": "ㅖ",
+}
+
+# Composite jamo (겹자음/겹받침) → their plain consonant parts so a query like
+# `ㅄ` or `qt` matches names whose 초성 is `ㅂㅅ` (반사, 복수, …).
+_DOUBLE_JAMO: dict[str, str] = {
+    "ㄳ": "ㄱㅅ", "ㄵ": "ㄴㅈ", "ㄶ": "ㄴㅎ", "ㄺ": "ㄹㄱ", "ㄻ": "ㄹㅁ",
+    "ㄼ": "ㄹㅂ", "ㄽ": "ㄹㅅ", "ㄾ": "ㄹㅌ", "ㄿ": "ㄹㅍ", "ㅀ": "ㄹㅎ",
+    "ㅄ": "ㅂㅅ",
+}
+
 
 def to_choseong(text: str) -> str:
     out = []
@@ -212,20 +231,51 @@ def to_choseong(text: str) -> str:
     return "".join(out)
 
 
+def beolsik_to_jamo(text: str) -> str:
+    """Map two-beolsik English keystrokes to Hangul jamo (`qt` → `ㅂㅅ`)."""
+    return "".join(_TWO_BEOLSIK.get(ch, ch) for ch in str(text or ""))
+
+
+def decompose_double_jamo(text: str) -> str:
+    """Split composite jamo (`ㅄ` → `ㅂㅅ`, `ㄺ` → `ㄹㄱ`)."""
+    return "".join(_DOUBLE_JAMO.get(ch, ch) for ch in str(text or ""))
+
+
+def choseong_queries(query: str) -> list[str]:
+    """초성 matching candidates for a query (raw, 두벌식 변환, 겹자음 분해)."""
+    raw = str(query or "").strip().replace(" ", "")
+    if not raw:
+        return []
+    out: list[str] = []
+    for base in (raw, beolsik_to_jamo(raw)):
+        for variant in (base, decompose_double_jamo(base)):
+            v = variant.lower()
+            if v and v not in out:
+                out.append(v)
+    return out
+
+
 def match_query(text: str, query: str) -> bool:
-    """Match like the site's search box: plain substring or Korean 초성."""
-    q = (query or "").strip().lower().replace(" ", "")
-    if not q:
+    """Match like the site's search box: plain substring or Korean 초성.
+
+    Also accepts two-beolsik English keystrokes (`qt` → `ㅂㅅ`) and splits
+    composite jamo (`ㅄ` → `ㅂㅅ`) so both match names whose 초성 is `ㅂㅅ`.
+    """
+    raw = str(query or "").strip().replace(" ", "")
+    if not raw:
         return True
     t = (text or "").lower()
-    if q in t.replace(" ", ""):
+    if raw.lower() in t.replace(" ", ""):
         return True
-    if q in to_choseong(t).lower():
-        return True
-    # word-start initials (e.g. "ㅇㅅㅈ" for "운명의 무기"? -> full initials is enough)
-    for word in t.split():
-        if to_choseong(word).lower().startswith(q):
+    choseong_text = to_choseong(t)
+    words = t.split()
+    for q in choseong_queries(query):
+        if q in choseong_text:
             return True
+        # word-start initials (e.g. "ㅇㅅㅈ" for "운명의 무기")
+        for word in words:
+            if to_choseong(word).startswith(q):
+                return True
     return False
 
 
@@ -510,10 +560,9 @@ class DataStore:
                 tier = 1
             elif q in plain:
                 tier = 2
-            elif q in to_choseong(name):
-                tier = 3
             else:
-                tier = 4
+                # anything left passed match_query via 초성 (incl. 두벌식/겹자음)
+                tier = 3
             return (tier, len(plain), int(a["id"]))
 
         rows = [
@@ -1561,6 +1610,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
         entry = ranked_by_id.get(sid)
         if not aug or not entry:
             continue
+        rerolled_used = bool((idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0)
         if no_rerolls_left:
             # every slot used its reroll (or has none left) → only the top card shows 고르세요
             action = "pick" if sid == top_id else None
@@ -1568,17 +1618,16 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             action = "take"
         elif sid in reroll:
             action = "reroll"
-        elif sid == top_id:
-            action = "keep"
-        elif (idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0:
-            # already rerolled while other slots still can reroll → never say 리롤
+        elif sid == top_id and not rerolled_used:
             action = "keep"
         else:
+            # already rerolled / no rerolls left → never show a 유지/keep badge
             action = None
         if action == "pick":
             action_label = "★ 고르세요"
-        elif action == "keep" and ((idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0) and sid != top_id:
-            action_label = "유지"
+        elif action == "keep" and rerolled_used:
+            action = None
+            action_label = None
         else:
             action_label = {"take": "★ 선택", "reroll": "↻ 리롤", "keep": "남기기"}.get(action)
 

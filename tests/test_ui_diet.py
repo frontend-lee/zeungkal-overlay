@@ -633,6 +633,9 @@ class UiDietTests(unittest.TestCase):
                       selected="default", auto="default")
         design = bar._calc_size()
         self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
+        self.assertEqual(design.height(), bar.SLOT)
+        self.assertEqual(design.width(), 6 * bar.SLOT + 5 * bar.GAP)   # tight, no padding
+        self.assertEqual(bar.direction_buttons_state(), [])            # no mini-bar buttons
         self.assertAlmostEqual(bar._metrics()["slot"], bar.SLOT, delta=0.5)
 
         # drag the bottom-right corner: the bar doubles in both directions
@@ -642,18 +645,7 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual((bar.width(), bar.height()), (design.width() * 2, design.height() * 2))
         big = bar._metrics()
         self.assertGreater(big["slot"], bar.SLOT * 1.5)       # slots scale up
-        self.assertGreater(big["btn_font_px"], 10)            # button font scales up
-        # every button and slot stays inside the window and keeps hit-testing
-        btns = bar.direction_buttons_state()
-        self.assertEqual([b["label"] for b in btns], ["기본", "치명타", "탱커"])
-        prev_right = -1.0
-        for b in btns:
-            r = b["rect"]
-            self.assertGreaterEqual(r.left(), 0.0)
-            self.assertLessEqual(r.right(), bar.width() + 0.01)
-            self.assertGreaterEqual(r.left(), prev_right - 0.01)
-            prev_right = r.right()
-            self.assertEqual(bar.button_at(r.center()), b["id"])
+        self.assertEqual(bar.direction_buttons_state(), [])
         slots = [bar._slot_rect(i) for i in range(6)]
         for i, r in enumerate(slots):
             self.assertGreaterEqual(r.left(), 0.0)
@@ -706,9 +698,9 @@ class UiDietTests(unittest.TestCase):
             {"id": "lethality", "label": "방관", "auto": False},
         ]
         alts = [
-            {"id": 3156, "name": "맬모셔스의 아귀", "short": "AP 높음 · 마저",
+            {"id": 3156, "name": "맬모셔스의 아귀", "short": "럭스",
              "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
-            {"id": 3139, "name": "헤르메스의 시미터", "short": "AP 높음 · 마저",
+            {"id": 3139, "name": "헤르메스의 시미터", "short": "제라스",
              "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
         ]
         # compact slot ratio: 34px before → 24px now (smaller, but legible)
@@ -735,21 +727,17 @@ class UiDietTests(unittest.TestCase):
         self.assertAlmostEqual(bar._slot_rect(0).width(), w0, delta=0.01)
         self.assertGreater(bar._slot_rect(5).right(), 0)
         self.assertLess(bar._slot_rect(5).right(), bar.width() - 200)
-        # buttons are left aligned in the main area too
-        btn_rects = [b["rect"] for b in bar.direction_buttons_state()]
-        self.assertAlmostEqual(btn_rects[0].left(), bar._metrics()["pad_x"], delta=0.01)
-        for i in range(1, len(btn_rects)):
-            self.assertAlmostEqual(btn_rects[i].left(), btn_rects[i - 1].right() + bar.BTN_GAP,
-                                   delta=0.05)
+        # no direction buttons in the mini bar — only the large InGameView has them
+        self.assertEqual(bar.direction_buttons_state(), [])
         # alternatives sit to the RIGHT of the main 6 slots with a visible gap
         alts_state = bar.alt_state()
         self.assertEqual([a["id"] for a in alts_state], [3156, 3139])
         for a in alts_state:
             self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right() + bar.DIV_GAP)
             self.assertLessEqual(a["icon_rect"].right(), bar.width() + 0.01)
-            self.assertEqual(a["short"], "AP 높음 · 마저")
             self.assertNotIn("↑", a["short"])
             self.assertIn("적 AP 위협", a["reason"])
+        self.assertEqual([a["short"] for a in alts_state], ["럭스", "제라스"])
         # reason labels are drawn beside the alt icons and the tooltip shows name + reason
         self.assertEqual(bar.tooltip_for_alt(0), "맬모셔스의 아귀 — 적 AP 위협이 커요 — 마법 방어")
         bar._update_hover(alts_state[0]["text_rect"].center())
@@ -764,11 +752,12 @@ class UiDietTests(unittest.TestCase):
         pm.fill(Qt.transparent)
         bar.render(pm)
         self.assertGreater(pm.toImage().pixelColor(alts_state[0]["icon_rect"].center().toPoint()).alpha(), 0)
-        # no alternatives → main-only, compact height, no 대안 area
+        # no alternatives → main-only, compact tight height, no 대안 area
         bar.set_build(items, 6, owned_ids=set(), directions=directions,
                       selected="default", auto="default", alternatives=[])
         self.assertEqual(bar.alt_state(), [])
-        self.assertEqual(bar._calc_size().height(), bar.PAD * 2 + bar.BTN_H + bar.BTN_GAP + bar.SLOT)
+        self.assertEqual(bar._calc_size().height(), bar.SLOT)
+        self.assertEqual(bar._calc_size().width(), 6 * bar.SLOT + 5 * bar.GAP)
         bar.close()
 
     def test_control_window_content_reflows_when_resized(self):
