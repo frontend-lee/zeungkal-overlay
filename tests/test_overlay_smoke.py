@@ -331,7 +331,8 @@ class OverlaySmokeTests(unittest.TestCase):
             rs = rec["reasons"]
             self.assertEqual([r["kind"] for r in rs], [r["kind"] for r in card["reasons"]])
             self.assertEqual([r["text"] for r in rs], [r["text"] for r in card["reasons"]])
-            self.assertTrue(rs)
+            # only special notes remain: a card without any has no reason block at all,
+            # and its panel collapses to the header pills (no empty box / blank line)
             for r in rs:
                 self.assertEqual(r["place"], "above")
                 self.assertGreaterEqual(r["rect"].left(), prect.left() - 1e-6)
@@ -341,10 +342,18 @@ class OverlaySmokeTests(unittest.TestCase):
                 self.assertNotIn("…", r["text"])
                 self.assertFalse(r["text_rect"].intersects(r["bar_rect"]))
                 self.assertGreaterEqual(r["text_rect"].left(), r["bar_rect"].right() - 1e-6)
+                for filler in ("평균", "낮은 증강", "최우선 추천", "핵심 증강이에요"):
+                    self.assertNotIn(filler, r["text"])
+            if not rs:
+                self.assertEqual(panel["body_rect"].height(), 0.0)
             if pills and rs:
                 self.assertLessEqual(max(p["rect"].bottom() for p in pills), min(r["rect"].top() for r in rs))
             # there is NO "below"/"footer" placement anywhere in the record
             self.assertNotIn("below", [p.get("place") for p in rec["pills"]])
+
+        # the offer has special-note cards (synergy / risky) and plain cards without notes
+        self.assertTrue(any(rec["reasons"] for rec in ov.layout_records))
+        self.assertTrue(any(not rec["reasons"] for rec in ov.layout_records))
 
         # specific reason sentences (synergy + risky) stay intact inside the top panels
         syn_cards = [c for c in view_cards if any(r["kind"] == "synergy" for r in c["reasons"])]
@@ -1339,9 +1348,9 @@ class OverlaySmokeTests(unittest.TestCase):
         card = next(c for c in w.view["cards"] if c["id"] == unranked)
         self.assertIsNone(card["tier"])
         self.assertEqual(card["global_tier"], stats["avg_tier"])
-        self.assertEqual(card["reasons"], [
-            {"kind": eng.REASON_TIER, "text": f"전체 기준 평균 {stats['avg_tier']}티어예요."}
-        ])
+        # the `전체 평균 X` pill already says the tier — no reason line repeats it
+        self.assertEqual(card["reasons"], [])
+        self.assertEqual(card["reasons_text"], [])
         # the badge shows the whole-roster average confidently — no "표본 부족" wording
         specs = overlay.CardOverlayWindow._panel_specs(card)
         tier_pills = [sp for sp in specs if sp[0] == "tier_global"]
@@ -1349,20 +1358,55 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(tier_pills[0][1], f"전체 평균 {stats['avg_tier']}")
         self.assertFalse(any("표본" in str(sp[1]) or "부족" in str(sp[1]) for sp in specs))
 
-        # an unlisted augment with neither stats nor description → no reason line, no panel
+        # a card with only pills and no special notes → panel = pills only, no empty reason box
+        ov0 = overlay.CardOverlayWindow(w.icons)
+        det0 = _fake_detection([card["id"]], store=s)
+        ov0.configure({"left": 0, "top": 0, "width": 1920, "height": 1080}, QRect(0, 0, 1920, 1080), 1.0)
+        ov0.set_cards(det0, [card], s)
+        rec0 = ov0.layout_records[0]
+        self.assertEqual(rec0["reasons"], [])
+        self.assertIsNotNone(rec0["panel"])
+        self.assertEqual(rec0["panel"]["body_rect"].height(), 0.0)
+        self.assertEqual(len(rec0["pills"]), len(overlay.CardOverlayWindow._panel_specs(card)))
+        self.assertAlmostEqual(
+            rec0["panel"]["rect"].height(),
+            ov0.PANEL_PAD_TOP + ov0.TOP_H + ov0.PANEL_PAD_BOTTOM, places=3,
+        )
+        ov0.clear()
+        ov0.close()
+
+        # an unlisted augment with neither stats nor description → short grey no-data note
         blank_card = {
             "name": s.augment_name(blank), "tier": None, "global_tier": None,
-            "action": None, "action_label": None, "must": False, "reasons": [],
+            "action": None, "action_label": None, "must": False,
+            "reasons": [{"kind": eng.REASON_NO_DATA, "text": eng.NO_DATA_TEXT}],
         }
         self.assertEqual(overlay.CardOverlayWindow._panel_specs(blank_card), [])
+        self.assertEqual(eng.card_reasons(s, aug_id=blank, tier=None),
+                         [{"kind": eng.REASON_NO_DATA, "text": "표본 부족 · 추천 데이터 없음"}])
         ov = overlay.CardOverlayWindow(w.icons)
         det = _fake_detection([blank], store=s)
         ov.configure({"left": 0, "top": 0, "width": 1920, "height": 1080}, QRect(0, 0, 1920, 1080), 1.0)
         ov.set_cards(det, [blank_card], s)
         self.assertEqual(len(ov.layout_records), 1)
-        self.assertIsNone(ov.layout_records[0]["panel"])
+        self.assertIsNotNone(ov.layout_records[0]["panel"])
         self.assertEqual(ov.layout_records[0]["pills"], [])
+        self.assertEqual([r["kind"] for r in ov.layout_records[0]["reasons"]], ["nodata"])
+        self.assertLessEqual(len(ov.layout_records[0]["reasons"][0]["text"]), 20)
         ov.clear()
+
+        # a card with neither pills nor reasons still gets no panel at all
+        empty_card = {
+            "name": s.augment_name(blank), "tier": None, "global_tier": None,
+            "action": None, "action_label": None, "must": False, "reasons": [],
+        }
+        ov2 = overlay.CardOverlayWindow(w.icons)
+        ov2.configure({"left": 0, "top": 0, "width": 1920, "height": 1080}, QRect(0, 0, 1920, 1080), 1.0)
+        ov2.set_cards(det, [empty_card], s)
+        self.assertIsNone(ov2.layout_records[0]["panel"])
+        self.assertEqual(ov2.layout_records[0]["pills"], [])
+        ov2.clear()
+        ov2.close()
 
     # ------------------------------------------------------------------ 18
     def test_18_control_window_labels_wrap_and_scroll_areas_never_overflow(self):
@@ -2058,6 +2102,77 @@ class OverlaySmokeTests(unittest.TestCase):
             finally:
                 worker.stop()
                 worker.wait(2000)
+
+    # ------------------------------------------------------------------ 27
+    def test_27_card_panel_fonts_larger_and_only_special_notes(self):
+        """Card recommendation overlay: bigger fonts, special notes only, no filler lines."""
+        from PySide6.QtGui import QFontMetrics
+        ov = overlay.CardOverlayWindow(self.win.icons)
+        # font sizes were bumped from the old 11px header / 10px reason (8px floor)
+        self.assertEqual(ov.HEADER_PX, 13)
+        self.assertEqual(ov.REASON_PX, 12)
+        self.assertEqual(ov.REASON_PX_MIN, 9)
+        self.assertGreater(ov.HEADER_PX, 11)
+        self.assertGreater(ov.REASON_PX, 10)
+        self.assertGreater(ov.REASON_PX_MIN, 8)
+        self.assertGreater(ov.TOP_H, 20.0)
+        self.assertGreater(ov.REASON_MIN_H, 14.0)
+        self.assertEqual(overlay._ui_font(ov.HEADER_PX, True).pixelSize(), 13)
+        self.assertEqual(overlay._ui_font(ov.REASON_PX, False).pixelSize(), 12)
+
+        specs = [("tier", "B", overlay.TIER_STYLE["B"]), ("action_take", "★ 선택", overlay.ACTION_STYLE["take"][1:])]
+        notes = [{"kind": "synergy", "text": "이미 고른 '메아리 시전' 증강 (+2)"}]
+        # a pill is tall enough for the 13px bold header text, with side padding
+        fm_h = QFontMetrics(overlay._ui_font(ov.HEADER_PX, True))
+        rows = overlay._pill_rows(specs, overlay._ui_font(ov.HEADER_PX, True), 400.0)
+        self.assertEqual(len(rows), 1)
+        self.assertGreaterEqual(rows[0][0][1], fm_h.horizontalAdvance("B") + 16)
+        self.assertGreaterEqual(ov.TOP_H, fm_h.height() + 2)
+        # the 12px reason block is taller than the old 10px block
+        m12 = ov._measure_panel(specs, notes, 316.0, ov.REASON_PX)
+        m10 = ov._measure_panel(specs, notes, 316.0, 10)
+        self.assertGreater(m12["blocks"][0]["h"], m10["blocks"][0]["h"])
+        self.assertGreater(m12["total_h"], m10["total_h"])
+        # a card with no special notes has zero reason blocks (panel = pills only)
+        m0 = ov._measure_panel(specs, [], 316.0, ov.REASON_PX)
+        self.assertEqual(m0["blocks"], [])
+        self.assertEqual(m0["body_h"], 0.0)
+        self.assertAlmostEqual(m0["total_h"], ov.PANEL_PAD_TOP + ov.TOP_H + ov.PANEL_PAD_BOTTOM)
+        # the old tier-restating style/kind is gone from the overlay palette
+        self.assertNotIn("tier", overlay.REASON_STYLE)
+
+        # end-to-end: Garen offer draws only special-note text, plain cards keep pills only
+        store, view_cards, _p_id = self._garen_cards()
+        ov.configure({"left": 0, "top": 0, "width": 1920, "height": 1080}, QRect(0, 0, 1920, 1080), 1.0)
+        det = _fake_detection([c["id"] for c in view_cards], store=store)
+        ov.set_cards(det, view_cards, store)
+        drawn_texts = []
+        for rec, card in zip(ov.layout_records, view_cards):
+            drawn_texts.extend(r["text"] for r in rec["reasons"])
+            self.assertEqual([r["kind"] for r in rec["reasons"]], [r["kind"] for r in card["reasons"]])
+            if not card["reasons"]:
+                self.assertEqual(rec["reasons"], [])
+                self.assertEqual(rec["panel"]["body_rect"].height(), 0.0)
+                self.assertTrue(rec["pills"])
+            for p in rec["pills"]:
+                # every header pill still fits on one or more rows inside the panel width
+                self.assertLessEqual(p["rect"].right(), rec["panel"]["rect"].right() + 1e-6)
+                self.assertLessEqual(p["rect"].height(), ov.TOP_H + 1e-6)
+        joined = " ".join(drawn_texts)
+        self.assertIn("이미 고른", joined)   # synergy note still drawn
+        for filler in ("전체 기준 평균", "평균", "최우선 추천", "우선순위가 낮은", "핵심 증강이에요"):
+            self.assertNotIn(filler, joined)
+        # painted result: panels with pills only are still painted (header visible)
+        pm = QPixmap(1920, 1080)
+        pm.fill(Qt.transparent)
+        ov.render(pm)
+        arr = _rgba_array(pm.toImage())
+        for rec in ov.layout_records:
+            pr = rec["panel"]["rect"]
+            sub = arr[int(pr.top()) + 1:int(pr.bottom()) - 1, int(pr.left()) + 1:int(pr.right()) - 1, 3]
+            self.assertGreater(int((sub > 0).sum()), 200, "pills-only panel should be painted")
+        ov.clear()
+        ov.close()
 
 
 if __name__ == "__main__":

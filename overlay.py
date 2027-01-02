@@ -2425,7 +2425,6 @@ REASON_STYLE: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, in
     "fit_bad": ((58, 16, 26, 232), (251, 113, 133, 235), (254, 205, 211)),
     "item": ((14, 34, 62, 232), (96, 165, 250, 235), (191, 219, 254)),
     "risky": ((58, 42, 8, 235), (252, 211, 77, 238), (253, 230, 138)),
-    "tier": ((14, 28, 52, 232), (125, 170, 250, 235), (219, 234, 254)),
     "nodata": ((26, 32, 46, 228), (100, 116, 139, 225), (203, 213, 225)),
 }
 
@@ -2437,7 +2436,7 @@ def _pill_rows(specs: list[tuple[str, str, Any]], font: QFont, max_width: float)
     cur: list[tuple[tuple[str, str, Any], float]] = []
     cur_w = 0.0
     for spec in specs:
-        w = float(fm.horizontalAdvance(spec[1]) + 16)
+        w = float(fm.horizontalAdvance(spec[1]) + 20)
         extra = w + (4.0 if cur else 0.0)
         if cur and cur_w + extra > max_width:
             rows.append(cur)
@@ -2467,7 +2466,7 @@ def _draw_glass_pill(p: QPainter, rect: QRectF, text: str, style: Any, font: QFo
     p.drawPath(path)
     p.setPen(_rgba(fg))
     p.setFont(font)
-    p.drawText(_aligned(rect.adjusted(3.0, 0.0, -3.0, 0.0)), Qt.AlignCenter, text)
+    p.drawText(_aligned(rect.adjusted(4.0, 0.0, -4.0, 0.0)), Qt.AlignCenter, text)
 
 
 PANEL_BG = (8, 13, 24, 234)
@@ -2561,26 +2560,27 @@ class CardOverlayWindow(QWidget):
     cyan border-pulse transition on slots whose augment or reason changes
     (e.g. after a reroll)."""
 
-    TOP_H = 20.0             # header pill height
+    TOP_H = 24.0             # header pill height (13px bold header font)
     GAP = 4.0                # gap between header pills
     ROW_GAP = 3.0            # gap between wrapped header pill rows
     CARD_GAP = 14.0          # panel bottom → card top gap (pointer 6px + 4px slide + glow stay clear of the card)
-    PANEL_PAD_X = 9.0
-    PANEL_PAD_TOP = 7.0
-    PANEL_PAD_BOTTOM = 8.0
+    PANEL_PAD_X = 10.0
+    PANEL_PAD_TOP = 8.0
+    PANEL_PAD_BOTTOM = 9.0
     PANEL_EXTRA_W = 16.0     # panel may be at most card width + 16 (8px per side)
     PANEL_RADIUS = 10.0
-    HEADER_BODY_GAP = 5.0
+    HEADER_BODY_GAP = 6.0
+    HEADER_PX = 13           # S/A/B/C/D pill, 선택/리롤/남기기, 필수 tag font
     REASON_BAR_W = 3.0
-    REASON_BAR_GAP = 6.0
-    REASON_BLOCK_GAP = 3.0
-    REASON_MIN_H = 14.0
+    REASON_BAR_GAP = 7.0
+    REASON_BLOCK_GAP = 4.0
+    REASON_MIN_H = 17.0
     POINTER_W = 12.0
     POINTER_H = 6.0
     SLIDE = 4.0              # max upward slide during the transition (keeps pointer above card)
     EDGE_MARGIN = 4.0
-    REASON_PX = 10
-    REASON_PX_MIN = 8
+    REASON_PX = 12           # special-note reason line font
+    REASON_PX_MIN = 9        # shrink floor when the space above the card is tight
     ANIM_MS = 480.0
 
     def __init__(self, icons: "Icons", parent=None):
@@ -2762,7 +2762,7 @@ class CardOverlayWindow(QWidget):
         Header pills wrap into rows within the inner width; every reason line keeps
         its full text and is word-wrapped to the remaining width (no truncation).
         """
-        header_font = _ui_font(11, True)
+        header_font = _ui_font(self.HEADER_PX, True)
         reason_font = _ui_font(reason_px, False)
         fm_r = QFontMetrics(reason_font)
         inner_w = max(20.0, width - self.PANEL_PAD_X * 2.0)
@@ -2841,7 +2841,7 @@ class CardOverlayWindow(QWidget):
             # Hard cap: panel width never exceeds card width + PANEL_EXTRA_W (and stays
             # inside the neighbour gap midpoint cell). Long explanations wrap onto more
             # lines; if they still do not fit above the card the reason font shrinks
-            # 10 → 8px, and only then (extremely small screens) the panel is clamped to
+            # 12 → 9px, and only then (extremely small screens) the panel is clamped to
             # the top margin and clipped — text in the layout record is always full.
             chosen: Optional[tuple[float, dict[str, Any]]] = None
             overflow = False
@@ -2944,7 +2944,7 @@ class CardOverlayWindow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
-        header_font = _ui_font(11, True)
+        header_font = _ui_font(self.HEADER_PX, True)
         reason_fonts = {px: _ui_font(px, False) for px in range(self.REASON_PX_MIN, self.REASON_PX + 1)}
         now = time.monotonic()
         dur = self.ANIM_MS / 1000.0

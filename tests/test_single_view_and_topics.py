@@ -446,7 +446,8 @@ class SingleViewAndTopicTests(unittest.TestCase):
         self.assertEqual(w.view["step"], "verdict")
         self.assertEqual(len(w.view["cards"]), 3)
         filler = ("무난하게", "무난해요", "남기기 좋아요", "지금 가장 좋은 선택",
-                  "시너지 없음", "특이사항 없음")
+                  "시너지 없음", "특이사항 없음", "평균",
+                  "낮은 증강", "최우선 추천", "핵심 증강이에요")
         texts = []
         for c in w.view["cards"]:
             for r in c["reasons"]:

@@ -441,32 +441,28 @@ class ReasonAndItemSetTests(unittest.TestCase):
         # plain mid-tier augment → no reason line at all (no filler text)
         for tier in ("A", "B", "C"):
             self.assertEqual(engine.card_reasons(s, aug_id=5, tier=tier), [], tier)
-        # only extreme tiers keep a short line
-        s_line = engine.card_reasons(s, aug_id=5, tier="S")
-        self.assertEqual([r["kind"] for r in s_line], [engine.REASON_TIER])
-        self.assertIn("S티어", s_line[0]["text"])
-        d_line = engine.card_reasons(s, aug_id=5, tier="D")
-        self.assertEqual([r["kind"] for r in d_line], [engine.REASON_TIER])
-        self.assertIn("낮", d_line[0]["text"])
-        # must always explains itself
-        must_line = engine.card_reasons(s, aug_id=5, tier="B", must=True)
-        self.assertEqual(must_line, [{"kind": engine.REASON_TIER, "text": "현재 챔피언 핵심 증강이에요."}])
+        # tier-restating sentences are gone: S / D / must never repeat the badge
+        for tier in ("S", "D", "E"):
+            self.assertEqual(engine.card_reasons(s, aug_id=5, tier=tier), [], tier)
+        # special notes are still emitted next to an extreme tier
+        rs = engine.card_reasons(s, aug_id=5, tier="S", pick_deltas=[(3, -2)])
+        self.assertEqual([r["kind"] for r in rs], [engine.REASON_SYNERGY])
 
     def test_no_filler_reason_lines_anywhere(self):
-        """'무난해요' / '남기기 좋아요' / '지금 가장 좋은 선택' fillers are gone."""
+        """Tier-restating filler lines are gone for every tier."""
         s = self._FakeStore()
         banned = ("무난하게", "무난해요", "남기기 좋아요", "지금 가장 좋은 선택",
-                  "우선순위가 낮은 증강이에요.")
-        for tier in ("S", "A", "B", "C", "D"):
-            for kw in (dict(), dict(build_fit=0, build_type="tank"), dict(must=False)):
+                  "우선순위가 낮은 증강이에요.", "낮은 증강이에요", "최우선 추천",
+                  "평균", "핵심 증강이에요", "전체 기준", "티어예요")
+        for tier in ("S", "A", "B", "C", "D", "E"):
+            for kw in (dict(), dict(build_fit=0, build_type="tank")):
                 rs = engine.card_reasons(s, aug_id=5, tier=tier, **kw)
+                self.assertEqual(rs, [], (tier, kw))
                 for r in rs:
                     for bad in banned:
-                        if tier == "D" and bad == "우선순위가 낮은 증강이에요.":
-                            continue   # D-tier keeps its own short bad-tier line
                         self.assertNotIn(bad, r["text"], (tier, r))
-        for tier in ("A", "B", "C"):
-            self.assertEqual(engine.card_reasons(s, aug_id=5, tier=tier), [], tier)
+        # the removed constant must not come back
+        self.assertFalse(hasattr(engine, "REASON_TIER"))
 
     def test_risky_and_no_data_reason_lines(self):
         s = self._FakeStore()
@@ -477,14 +473,15 @@ class ReasonAndItemSetTests(unittest.TestCase):
         rs = engine.card_reasons(s, aug_id=5, tier="C", risky={"tier": "A", "partners": ["a", "b", "c", "d"]})
         self.assertEqual(rs[0]["text"], "다음 증강에서 'a', 'b', 'c' 같은 짝이 뜨면 최대 A티어예요.")
         rs = engine.card_reasons(s, aug_id=5, tier=None)
-        # neither global stats nor a description → no reason line at all
-        self.assertEqual(rs, [])
+        # no champion tier, no global stats → one short grey no-data note
+        self.assertEqual(rs, [{"kind": engine.REASON_NO_DATA,
+                               "text": "표본 부족 · 추천 데이터 없음"}], rs)
 
-    def test_no_champion_tier_fallback_global_stats_then_text_then_blank(self):
-        """tier is None → ① global average tier ② augment description ③ no reason line."""
+    def test_no_champion_tier_never_restates_average_and_marks_only_truly_no_data(self):
+        """tier is None → no '평균 X티어예요' line; only a truly stat-less card gets nodata."""
         base = self._FakeStore
 
-        # ① global tier aggregate across all champions wins over the description
+        # ① global tier aggregate exists → the `전체 평균 C` pill says it; no reason line
         class _GlobalStore(base):
             def global_augment_stats(self, aid):
                 return {"id": int(aid), "count": 87, "avg_index": 3.09, "avg_tier": "C"}
@@ -493,11 +490,9 @@ class ReasonAndItemSetTests(unittest.TestCase):
                 return {"id": int(aid), "name": "X", "text": "<b>설명</b>도 있지만 티어 집계 우선."}
 
         rs = engine.card_reasons(_GlobalStore(), aug_id=5, tier=None)
-        self.assertEqual(rs, [{"kind": engine.REASON_TIER, "text": "전체 기준 평균 C티어예요."}])
-        for banned in ("이 챔피언 통계는", "표본", "없어요", "어려워"):
-            self.assertNotIn(banned, rs[0]["text"])
+        self.assertEqual(rs, [])
 
-        # ② no aggregate, but the augment description exists → clean one-line summary
+        # ② no aggregate → genuinely lacking stats: short nodata note (no description summary)
         class _TextOnlyStore(base):
             def global_augment_stats(self, aid):
                 return None
@@ -509,28 +504,11 @@ class ReasonAndItemSetTests(unittest.TestCase):
                 }
 
         rs = engine.card_reasons(_TextOnlyStore(), aug_id=5, tier=None)
-        self.assertEqual(rs, [{"kind": engine.REASON_TIER, "text": "추가 체력이 물리 관통력으로 전환됩니다."}])
+        self.assertEqual(rs, [{"kind": engine.REASON_NO_DATA,
+                               "text": "표본 부족 · 추천 데이터 없음"}])
+        self.assertLessEqual(len(rs[0]["text"]), 20)
 
-        # a long description is clipped to one short line at a word boundary
-        class _LongTextStore(base):
-            def global_augment_stats(self, aid):
-                return None
-
-            def augment(self, aid):
-                return {
-                    "id": int(aid), "name": "X",
-                    "text": "<color=#fff>지정한 스킬로 적 챔피언을 이동 불가 상태로 만들거나 이동 스킬을 사용할 수 없게 하면 "
-                            "혜성을 소환해 큰 피해를 입힙니다.</color>",
-                }
-
-        rs = engine.card_reasons(_LongTextStore(), aug_id=5, tier=None)
-        self.assertEqual(rs[0]["kind"], engine.REASON_TIER)
-        self.assertLessEqual(len(rs[0]["text"]), 45)
-        self.assertTrue(rs[0]["text"].endswith("…"))
-        self.assertNotIn("<", rs[0]["text"])
-        self.assertNotIn("\n", rs[0]["text"])
-
-        # ③ neither tier stats nor description → no reason line at all
+        # ③ neither tier stats nor a description → same short nodata note
         class _EmptyStore(base):
             def global_augment_stats(self, aid):
                 return None
@@ -539,7 +517,12 @@ class ReasonAndItemSetTests(unittest.TestCase):
                 return {"id": int(aid), "name": "X", "unlisted": True, "text": ""}
 
         rs = engine.card_reasons(_EmptyStore(), aug_id=5, tier=None)
-        self.assertEqual(rs, [])
+        self.assertEqual(rs, [{"kind": engine.REASON_NO_DATA,
+                               "text": "표본 부족 · 추천 데이터 없음"}])
+
+        # ④ a special note beats the no-data note (the card is explained already)
+        rs = engine.card_reasons(_EmptyStore(), aug_id=5, tier=None, pick_deltas=[(3, -2)])
+        self.assertEqual([r["kind"] for r in rs], [engine.REASON_SYNERGY])
 
     def test_card_reasons_are_short_without_tier_shift_phrases(self):
         """Every reason line is one concise sentence — no 'tier up/down' arithmetic tails."""
@@ -551,8 +534,8 @@ class ReasonAndItemSetTests(unittest.TestCase):
             "지금 가장 좋은 선택",
         ]
         cases = [
-            dict(aug_id=5, tier="S"),
-            dict(aug_id=5, tier="B", must=True),
+            dict(aug_id=5, tier="S", pick_deltas=[(3, -2)]),
+            dict(aug_id=5, tier="B", build_type="tank", build_fit=-1),
             dict(aug_id=5, tier="A", pick_deltas=[(3, -2), (4, -1)]),
             dict(aug_id=5, tier="C", pick_deltas=[(7, 1)]),
             dict(aug_id=5, tier="B", pick_deltas=[(3, -2), (7, 1)]),
@@ -560,7 +543,7 @@ class ReasonAndItemSetTests(unittest.TestCase):
             dict(aug_id=5, tier="C", build_type="crit", build_fit=2),
             dict(aug_id=3081, tier="B", champion={"weapon": {"items": [2517]}}),
             dict(aug_id=5, tier="C", risky={"tier": "S", "partners": ["X", "Y"]}),
-            dict(aug_id=5, tier="D"),
+            dict(aug_id=5, tier="D", pick_deltas=[(7, 1)]),
         ]
         for kw in cases:
             rs = engine.card_reasons(s, **kw)
@@ -569,6 +552,40 @@ class ReasonAndItemSetTests(unittest.TestCase):
                 for bad in banned:
                     self.assertNotIn(bad, r["text"], (kw, r["text"]))
                 self.assertLessEqual(len(r["text"]), 70, (kw, r["text"]))
+
+    def test_only_special_notes_remain_in_reason_lines(self):
+        """특이사항(시너지·역시너지·빌드 궁합·운명의 무기·고점)만 남고 나머지는 빈 목록."""
+        s = self._FakeStore()
+        # S/A/B/C/D + must concept (pill only) with no specials → empty
+        for tier in ("S", "A", "B", "C", "D"):
+            self.assertEqual(engine.card_reasons(s, aug_id=5, tier=tier), [], tier)
+        # special notes still come out exactly as before
+        self.assertEqual(
+            engine.card_reasons(s, aug_id=5, tier="B", pick_deltas=[(3, -2)]),
+            [{"kind": engine.REASON_SYNERGY, "text": "이미 고른 '증강셋' 증강 (+2)"}],
+        )
+        self.assertEqual(
+            engine.card_reasons(s, aug_id=5, tier="B", pick_deltas=[(7, 1)]),
+            [{"kind": engine.REASON_ANTI, "text": "이미 고른 '증강칠' 증강 (-1)"}],
+        )
+        self.assertEqual(
+            engine.card_reasons(s, aug_id=5, tier="A", build_type="tank", build_fit=-1),
+            [{"kind": engine.REASON_FIT, "text": "선택한 탱커 빌드에 잘 맞아요."}],
+        )
+        self.assertEqual(
+            engine.card_reasons(s, aug_id=5, tier="A", build_type="tank", build_fit=1),
+            [{"kind": engine.REASON_FIT_BAD, "text": "선택한 탱커 빌드와 안 맞아요."}],
+        )
+        self.assertEqual(
+            engine.card_reasons(s, aug_id=3081, tier="B", champion={"weapon": {"items": [2517]}}),
+            [{"kind": engine.REASON_ITEM,
+              "text": "이 증강을 고르면 운명템 아이템을 함께 올려요."}],
+        )
+        risky = engine.card_reasons(s, aug_id=5, tier="C", risky={"tier": "S", "partners": ["X", "Y"]})
+        self.assertEqual([r["kind"] for r in risky], [engine.REASON_RISKY])
+        # no tier-restating constant or description-summary helper is left behind
+        self.assertFalse(hasattr(engine, "REASON_TIER"))
+        self.assertFalse(hasattr(engine, "_augment_text_summary"))
 
     def test_build_shop_item_set_structure(self):
         class _S:
@@ -1010,15 +1027,13 @@ class RealDataTests(unittest.TestCase):
         self.assertIsNone(card["tier"])
         stats = s.global_augment_stats(unknown)
         self.assertIsNotNone(stats)
-        self.assertGreater(stats["count"], 0)
-        self.assertEqual(card["reasons"], [{
-            "kind": engine.REASON_TIER,
-            "text": f"전체 기준 평균 {stats['avg_tier']}티어예요.",
-        }])
+        self.assertEqual(card["global_tier"], stats["avg_tier"])
+        # the `전체 평균 X` pill says the tier — no reason line repeats it
+        self.assertEqual(card["reasons"], [])
 
-    def test_global_stats_and_all_three_no_tier_fallbacks_real_data(self):
+    def test_global_stats_and_no_data_note_real_data(self):
         s = self.store
-        # global tier aggregate covers the listed augments and is bounded by the roster
+        # global tier aggregate covers most listed augments and is bounded by the roster
         with_stats = [a for a in s.augments if s.global_augment_stats(int(a["id"]))]
         self.assertGreaterEqual(len(with_stats), 200)
         for a in with_stats:
@@ -1028,25 +1043,18 @@ class RealDataTests(unittest.TestCase):
             self.assertGreater(st["count"], 0)
             self.assertLessEqual(st["count"], len(s.champions))
             self.assertIn(st["avg_tier"], engine.TIER_LETTERS)
-            msg = engine.card_reasons(s, aug_id=aid, tier=None)[0]
-            self.assertEqual(msg["kind"], engine.REASON_TIER)
-            self.assertEqual(msg["text"], f"전체 기준 평균 {st['avg_tier']}티어예요.")
+            # global average lives in the header pill only — never as a reason sentence
+            self.assertEqual(engine.card_reasons(s, aug_id=aid, tier=None), [], aid)
         # spot-check one count against a direct scan of every champion's tiers
         sample = int(with_stats[0]["id"])
         manual = sum(1 for c in s.champions if any(sample in row for row in c["tiers"]))
         self.assertEqual(s.global_augment_stats(sample)["count"], manual)
-        # ② description-only fallback (simulate a store with no aggregate stats)
-        other = next(a for a in s.augments
-                     if not s.global_augment_stats(int(a["id"])) and (a.get("text") or "").strip())
-        rs = engine.card_reasons(s, aug_id=int(other["id"]), tier=None)
-        self.assertEqual(rs[0]["kind"], engine.REASON_TIER)
-        self.assertLessEqual(len(rs[0]["text"]), 45)
-        self.assertTrue(rs[0]["text"].strip())
-        # ③ neither tier stats nor description
-        blank = next(a for a in s.augments
-                     if not s.global_augment_stats(int(a["id"])) and not (a.get("text") or "").strip())
-        rs = engine.card_reasons(s, aug_id=int(blank["id"]), tier=None)
-        self.assertEqual(rs, [])
+        # augment without any stats → one short grey no-data note
+        nodata = [a for a in s.augments if not s.global_augment_stats(int(a["id"]))]
+        if nodata:
+            rs = engine.card_reasons(s, aug_id=int(nodata[0]["id"]), tier=None)
+            self.assertEqual(rs, [{"kind": engine.REASON_NO_DATA,
+                                   "text": "표본 부족 · 추천 데이터 없음"}])
 
     def test_recommended_and_item_set_real_data(self):
         s = self.store

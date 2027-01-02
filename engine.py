@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -1235,7 +1234,7 @@ def _build_view(store: DataStore, builds: list[dict[str, Any]]) -> dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# Human-readable reason lines (shown below each augment card)
+# Special-note lines (특이사항) shown below each augment card's header pills
 # ---------------------------------------------------------------------------
 
 REASON_SYNERGY = "synergy"        # 이미 고른 'A' 증강 (+2) — 초록 배지가 시너지를 뜻함
@@ -1244,35 +1243,12 @@ REASON_FIT = "fit"                # 빌드에 잘 맞아요
 REASON_FIT_BAD = "fit_bad"        # 빌드와 안 맞아요
 REASON_ITEM = "item"              # 운명의 무기(3081) 증강의 onnj.gg 고정템
 REASON_RISKY = "risky"            # 고점: 'A', 'B' 뜨면 S티어
-REASON_TIER = "tier"              # 일반 한 줄 요약 (핵심/무난/우선순위 낮음)
 REASON_NO_DATA = "nodata"         # 표본 부족 · 추천 데이터 없음
+NO_DATA_TEXT = "표본 부족 · 추천 데이터 없음"
 
 
 def _quoted(names: list[str]) -> str:
     return ", ".join(f"'{n}'" for n in names)
-
-
-def _augment_text_summary(text: Any, limit: int = 44) -> str:
-    """One clean line from an augment description for the no-tier fallback.
-
-    Strips HTML-ish tags, collapses whitespace and keeps the first sentence
-    when it fits, otherwise cuts at a word boundary with an ellipsis.
-    """
-    raw = re.sub(r"<\s*br\s*/?\s*>", " ", str(text or ""), flags=re.IGNORECASE)
-    raw = re.sub(r"</?[^>]+>", "", raw)
-    raw = raw.replace("&nbsp;", " ").replace("\u00a0", " ")
-    raw = re.sub(r"\s+", " ", raw).strip()
-    if not raw:
-        return ""
-    m = re.search(r"^(.+?[.!?。])(?:\s|$)", raw)
-    if m and len(m.group(1)) <= limit:
-        return m.group(1)
-    if len(raw) <= limit:
-        return raw if raw[-1] in ".!?。" else raw + "."
-    cut = raw[: limit - 1]
-    if " " in cut:
-        cut = cut.rsplit(" ", 1)[0]
-    return cut.rstrip(" .,;:") + "…"
 
 
 def card_reasons(
@@ -1285,42 +1261,22 @@ def card_reasons(
     build_fit: int = 0,
     champion: Optional[dict[str, Any]] = None,
     risky: Optional[dict[str, Any]] = None,
-    must: bool = False,
 ) -> list[dict[str, str]]:
-    """Short Korean reason lines for one offered augment card.
+    """Special notes (특이사항) only for one offered augment card.
 
-    One concise sentence per reason, with no tier-shift arithmetic tails:
+    The tier / verdict / 필수 pills already say what the tier is, so no line
+    restates it (no `낮은 증강이에요`, `평균 X티어예요`, `S티어 — 최우선 추천`
+    filler). Only genuine special notes produce a line:
     * positive synergy: `이미 고른 'A', 'B' 증강 (+2)` (green badge = synergy)
     * negative synergy: `이미 고른 'C' 증강 (-1)` (red badge = anti-synergy)
     * selected build type: `선택한 탱커 빌드에 잘 맞아요.` / `...와 안 맞아요.`
     * Weapon of Destiny (3081) onnj.gg item: `이 증강을 고르면 아이템명 아이템을 함께 올려요.`
     * risky high-roll pick: `다음 증강에서 'A', 'B' 같은 짝이 뜨면 최대 S티어예요.`
-    * no champion tier: global average tier (`전체 기준 평균 A티어예요.`) → augment description
-      summary → no reason line at all when neither exists.
-    * plain mid-tier A/B/C augments with no special reason get **no** line at all —
-      the badge already says what to do.  Only `must`, extreme S / D tiers keep a
-      short line.
+    * genuinely no stats (no champion tier and no global average tier):
+      `표본 부족 · 추천 데이터 없음`
+    * otherwise: no line at all — the panel collapses to the header pills only.
     """
     reasons: list[dict[str, str]] = []
-    if tier is None:
-        # ① global tier aggregate for this augment across all champions
-        stats_fn = getattr(store, "global_augment_stats", None)
-        stats = stats_fn(aug_id) if callable(stats_fn) else None
-        if stats and int(stats.get("count", 0)) > 0 and stats.get("avg_tier"):
-            reasons.append({
-                "kind": REASON_TIER,
-                "text": f"전체 기준 평균 {stats['avg_tier']}티어예요.",
-            })
-            return reasons
-        # ② no aggregate, but the augment has a description → short clean summary
-        aug_fn = getattr(store, "augment", None)
-        aug = aug_fn(aug_id) if callable(aug_fn) else None
-        summary = _augment_text_summary((aug or {}).get("text", ""))
-        if summary:
-            reasons.append({"kind": REASON_TIER, "text": summary})
-            return reasons
-        # ③ neither tier stats nor a description → leave the card clean (no reason line)
-        return reasons
 
     deltas = [(int(p), int(d)) for p, d in pick_deltas]
     good = [(p, d) for p, d in deltas if d < 0]
@@ -1372,18 +1328,13 @@ def card_reasons(
                 "text": f"다음 증강에서 {_quoted(names)} 같은 짝이 뜨면 최대 {risky.get('tier', 'S')}티어예요.",
             })
 
-    if not reasons:
-        # Only genuinely notable cases explain themselves — plain A/B/C augments
-        # stay clean (no "무난해요" / "남기기 좋아요" filler lines).
-        if must:
-            text = "현재 챔피언 핵심 증강이에요."
-        elif tier == "S":
-            text = "S티어 — 최우선 추천이에요."
-        elif tier in ("D", "E"):
-            text = "D티어 — 우선순위가 낮은 증강이에요."
-        else:
-            return reasons
-        reasons.append({"kind": REASON_TIER, "text": text})
+    if not reasons and tier is None:
+        # No champion tier and no whole-roster average either → genuinely
+        # lacking stats.  One short grey note explains the missing tier pill.
+        stats_fn = getattr(store, "global_augment_stats", None)
+        stats = stats_fn(aug_id) if callable(stats_fn) else None
+        if not (stats and int(stats.get("count", 0)) > 0 and stats.get("avg_tier")):
+            reasons.append({"kind": REASON_NO_DATA, "text": NO_DATA_TEXT})
     return reasons
 
 
@@ -1732,7 +1683,6 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             build_fit=fit,
             champion=ch,
             risky=risky_view,
-            must=bool(sid in (ch.get("must") or [])),
         )
 
         cards.append(

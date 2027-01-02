@@ -144,6 +144,7 @@ class SingleInstanceGuardTests(unittest.TestCase):
             listen_mock.assert_not_called()
 
 
+@unittest.skipUnless(_QT_OK, f"PySide6 not available: {_QT_ERR}")
 class StartupDiagnosticsTests(unittest.TestCase):
     def test_faulthandler_appends_to_error_log_without_truncating(self):
         with tempfile.TemporaryDirectory() as td:
