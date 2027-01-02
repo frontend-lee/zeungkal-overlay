@@ -1638,6 +1638,11 @@ class CaptureWorker(QThread):
     IDLE_POLL_SEC = 0.10            # in-game poll while waiting for a card row
     ACTIVE_POLL_SEC = 0.08          # while a card row is showing
     PENDING_POLL_SEC = 0.05         # next frame right after a change was seen
+    # A click on a card only commits as the picked augment when the row ends
+    # (grace exhausted → cleared) within this many seconds of the click. Grace
+    # itself is ~1.2 s, so anything older is a stale click from an earlier
+    # screen/round and must never be recorded as the player's pick.
+    PICK_COMMIT_MAX_AGE_SEC = 1.8
 
     def __init__(self, store: engine.DataStore, monitor: int = 1, roi=None, interval: float = 0.10,
                  require_game: bool = True, parent: Optional[QObject] = None):
@@ -1768,12 +1773,24 @@ class CaptureWorker(QThread):
             if (self._miss_streak >= self.MISS_GRACE_FRAMES
                     or (now - self._miss_since) >= self.MISS_GRACE_SEC):
                 pending = self._pending_pick
-                self._reset_showing_state()
                 self._pending_pick = None
+                self._reset_showing_state()
                 self._last_rects = []
                 self._last_card_ids = []
-                if pending is not None and (now - pending[2]) <= 5.0:
-                    self.picked.emit(int(pending[1]))
+                if pending is not None:
+                    age = float(now) - float(pending[2])
+                    if 0.0 <= age <= self.PICK_COMMIT_MAX_AGE_SEC:
+                        _detect_log(
+                            f"자동선택 확정: id={int(pending[1])} · 슬롯={int(pending[0])} · "
+                            f"클릭 후 {age:.2f}s 만에 카드 줄 종료"
+                        )
+                        self.picked.emit(int(pending[1]))
+                    else:
+                        _detect_log(
+                            f"자동선택 폐기: 이유=확정 시간 초과({age:.2f}s > "
+                            f"{self.PICK_COMMIT_MAX_AGE_SEC:.1f}s) · id={int(pending[1])} · "
+                            f"슬롯={int(pending[0])}"
+                        )
                 self.cleared.emit()
                 return "cleared"
             return "grace"
@@ -1784,6 +1801,11 @@ class CaptureWorker(QThread):
         if key == self._last_key:
             self._streak += 1
         else:
+            if key != self._last_emit_key:
+                # a different card row is appearing (reroll) or a transient frame is
+                # still being confirmed: a click recorded on the previous row must never
+                # be committed against this one
+                self._clear_pending_pick("카드 변경(리롤/새 프레임)")
             self._last_key = key
             self._streak = 1
         names = [
@@ -1796,13 +1818,15 @@ class CaptureWorker(QThread):
         if self._streak >= need and key != self._last_emit_key:
             was_showing = self._had_cards
             if was_showing:
-                self._pending_pick = None   # card changed -> reroll, not a pick
+                self._clear_pending_pick("카드 변경(리롤)")   # reroll, not a pick
             self._had_cards = True
             self._last_emit_key = key
             self._last_rects = det.card_rects()
+            # ONLY a confirmed augment_id may be recorded as a card of the row.
+            # An unresolved card (shared icon, augment_id=None) keeps None so a
+            # click on it is never turned into a guessed pick from candidates[0].
             self._last_card_ids = [
-                int(c.augment_id) if c.augment_id is not None
-                else (int(c.candidates[0]) if c.candidates else None)
+                int(c.augment_id) if c.augment_id is not None else None
                 for c in det.cards
             ]
             self.detected.emit(det)
@@ -1817,6 +1841,7 @@ class CaptureWorker(QThread):
 
     def reset_hysteresis(self) -> None:
         """Forget the held card row (game ended / manual reset) without signals."""
+        self._clear_pending_pick("초기화")
         self._reset_showing_state()
         self._last_rects = []
         self._last_card_ids = []
@@ -1824,6 +1849,19 @@ class CaptureWorker(QThread):
         self._last_frame_thumb = None
         self._last_frame_det = None
         self._last_frame_diag = None
+
+    def _clear_pending_pick(self, reason: str) -> None:
+        """Drop a recorded card click without committing it, logging why."""
+        pending = self._pending_pick
+        if pending is None:
+            return
+        self._pending_pick = None
+        try:
+            _detect_log(
+                f"자동선택 폐기: 이유={reason} · id={int(pending[1])} · 슬롯={int(pending[0])}"
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _frame_thumb(img: Any) -> Any:
@@ -1951,11 +1989,38 @@ class CaptureWorker(QThread):
         cx, cy, down = cur
         if down and not self._prev_lbutton:
             idx = _hit_card_index(cx, cy, self._last_rects)
-            if idx is not None and idx < len(self._last_card_ids):
-                aid = self._last_card_ids[idx]
-                if aid is not None and aid >= 0:
-                    self._pending_pick = (idx, int(aid), time.monotonic())
+            if idx is not None:
+                self._handle_card_click(idx)
         self._prev_lbutton = down
+
+    def _handle_card_click(self, idx: int, now: Optional[float] = None) -> bool:
+        """Record a left click on card slot `idx` as a *candidate* pick.
+
+        Only a confirmed id of a stable, currently shown card row qualifies.
+        Clicks during the miss-grace window, while a new/rerolled frame is
+        still being confirmed, or on an unresolved card (augment_id=None) are
+        ignored and logged. Returns True when `_pending_pick` was recorded.
+        """
+        if not self._had_cards or not self._last_rects:
+            _detect_log(f"자동선택 보류: 이유=표시 중인 카드 없음 · 슬롯={int(idx)}")
+            return False
+        if self._miss_streak > 0:
+            _detect_log(f"자동선택 보류: 이유=유예 상태(grace) · 슬롯={int(idx)}")
+            return False
+        if self._streak < 1 or self._last_key is None or self._last_key != self._last_emit_key:
+            _detect_log(f"자동선택 보류: 이유=새 프레임 확인 중(리롤/변경) · 슬롯={int(idx)}")
+            return False
+        if int(idx) < 0 or int(idx) >= len(self._last_card_ids):
+            _detect_log(f"자동선택 보류: 이유=슬롯 범위 밖 · 슬롯={int(idx)}")
+            return False
+        aid = self._last_card_ids[int(idx)]
+        if aid is None or int(aid) < 0:
+            _detect_log(f"자동선택 보류: 이유=미확정 카드(증강 id 없음) · 슬롯={int(idx)}")
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        self._pending_pick = (int(idx), int(aid), ts)
+        _detect_log(f"자동선택 후보: id={int(aid)} · 슬롯={int(idx)}")
+        return True
 
     def run(self) -> None:  # noqa: D401
         ocr = None
@@ -2002,6 +2067,7 @@ class CaptureWorker(QThread):
                 self._last_frame_det = None
                 self._last_frame_diag = None
                 if self._had_cards:
+                    self._clear_pending_pick("게임 종료/대기")
                     self._reset_showing_state()
                     self._last_rects = []
                     self._last_card_ids = []

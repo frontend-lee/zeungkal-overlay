@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -86,6 +87,12 @@ class OverlaySmokeTests(unittest.TestCase):
         cls._icon_patch.start()
         cls._champ_icon_patch = mock.patch.object(overlay.ChampionIconStore, "request", lambda self, cid: None)
         cls._champ_icon_patch.start()
+        # keep auto-pick diagnostic lines out of the real overlay_detect.log
+        cls._detect_log_dir = tempfile.TemporaryDirectory()
+        cls._detect_log_path_patch = mock.patch.object(
+            overlay, "_detect_log_path",
+            lambda: Path(cls._detect_log_dir.name) / "overlay_detect.log")
+        cls._detect_log_path_patch.start()
         cls.app = QApplication.instance() or QApplication([])
         cls.app.setStyleSheet(overlay.QSS)
         cls.win = overlay.ControlWindow(
@@ -109,6 +116,11 @@ class OverlaySmokeTests(unittest.TestCase):
             pass
         try:
             cls._champ_icon_patch.stop()
+        except Exception:
+            pass
+        try:
+            cls._detect_log_path_patch.stop()
+            cls._detect_log_dir.cleanup()
         except Exception:
             pass
 
@@ -2173,6 +2185,186 @@ class OverlaySmokeTests(unittest.TestCase):
             self.assertGreater(int((sub > 0).sum()), 200, "pills-only panel should be painted")
         ov.clear()
         ov.close()
+
+    # ------------------------------------------------------------------ 28
+    def test_28_auto_pick_never_guesses_unconfirmed_or_stale_clicks(self):
+        """🎯 자동 증강 선택 오인식 방지 회귀 테스트.
+
+        - 미확정 카드(augment_id=None, candidates=[1234])는 candidates[0]로 찍어
+          picked로 내보내지 않는다.
+        - 확정 카드를 클릭하고 1.8초 안에 카드 줄이 끝나면 그 id만 picked로 낸다.
+        - 1.8초보다 오래된 클릭·grace 구간의 클릭·새 프레임(리롤) 확인 중 클릭은
+          무시되고, 리롤로 카드가 바뀌면 대기 중인 클릭은 즉시 폐기된다.
+        - 모든 판단은 overlay_detect.log에 확정/보류/폐기 + 이유로 남는다.
+        """
+        from unittest import mock
+        store = self.win.store
+        pool = [int(x) for x in store.pool_for_rarity(2)[:6]]
+        det_a = _fake_detection(pool[:3], store=store)
+        det_b = _fake_detection(pool[1:4], store=store)
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        log_path = Path(td.name) / "overlay_detect.log"
+
+        def _new_worker():
+            w = overlay.CaptureWorker(store)
+            got = []
+            w.picked.connect(lambda a: got.append(int(a)))
+            return w, got
+
+        def _slot_point(w, idx):
+            r = w._last_rects[idx]
+            return (int(r["left"] + r["width"] / 2.0),
+                    int(r["top"] + r["height"] * 0.4))
+
+        with mock.patch.object(overlay, "_detect_log_path", lambda: log_path):
+            self.assertEqual(overlay.CaptureWorker.PICK_COMMIT_MAX_AGE_SEC, 1.8)
+
+            # --- 1) unconfirmed card: augment_id=None, candidates=[1234] ------
+            w, got = _new_worker()
+            det_u = _fake_detection(pool[:3], store=store)
+            det_u.cards[1].augment_id = None
+            det_u.cards[1].candidates = [1234]
+            det_u.cards[1].icon_score = 0.70
+            det_u.cards[1].ambiguous = True
+            self.assertEqual(w.on_frame(det_u, 100.0), "pending")   # unresolved row needs 2 frames
+            self.assertEqual(w.on_frame(det_u, 100.1), "detected")
+            self.assertEqual(w._last_card_ids, [pool[0], None, pool[2]])
+            # clicking the unresolved slot is refused — candidates[0] is NEVER guessed
+            self.assertFalse(w._handle_card_click(1, now=100.5))
+            self.assertIsNone(w._pending_pick)
+            # ... and the real mouse-poll path refuses it too
+            ux, uy = _slot_point(w, 1)
+            with mock.patch.object(overlay, "_win_cursor_and_lbutton", lambda: (ux, uy, True)):
+                w._prev_lbutton = False
+                w._poll_card_click()
+            self.assertIsNone(w._pending_pick)
+            self.assertEqual(w.on_frame(None, 100.6), "grace")
+            self.assertEqual(w.on_frame(None, 101.8), "cleared")
+            self.assertEqual(got, [])
+            # a confirmed slot of the same unresolved row still records normally
+            self.assertEqual(w.on_frame(det_u, 102.0), "pending")
+            self.assertEqual(w.on_frame(det_u, 102.1), "detected")
+            self.assertEqual(w._last_card_ids, [pool[0], None, pool[2]])
+            self.assertIsNone(w._pending_pick)
+            fx, fy = _slot_point(w, 0)
+            with mock.patch.object(overlay, "_win_cursor_and_lbutton", lambda: (fx, fy, True)):
+                w._prev_lbutton = False
+                w._poll_card_click()
+            self.assertIsNotNone(w._pending_pick)
+            self.assertEqual(w._pending_pick[1], pool[0])
+            self.assertEqual(w.on_frame(None, w._pending_pick[2] + 0.2), "grace")
+            self.assertEqual(w.on_frame(None, w._pending_pick[2] + 1.45), "cleared")
+            self.assertEqual(got, [pool[0]])
+
+            # --- 2) confirmed click within 1.8s of the row closing commits ----
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 200.0), "detected")
+            self.assertTrue(w._handle_card_click(0, now=200.2))
+            self.assertEqual(w.on_frame(det_a, 200.3), "same")
+            self.assertEqual(w.on_frame(None, 200.5), "grace")
+            self.assertEqual(w.on_frame(None, 201.75), "cleared")   # 1.55s after the click
+            self.assertEqual(got, [pool[0]])
+            self.assertIsNone(w._pending_pick)
+
+            # real-clock path: mouse poll → click recorded → grace → cleared → pick
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, time.monotonic()), "detected")
+            px, py = _slot_point(w, 0)
+            with mock.patch.object(overlay, "_win_cursor_and_lbutton", lambda: (px, py, True)):
+                w._prev_lbutton = False
+                w._poll_card_click()
+            self.assertIsNotNone(w._pending_pick)
+            self.assertEqual(w._pending_pick[1], pool[0])
+            self.assertEqual(w.on_frame(None, time.monotonic()), "grace")
+            self.assertEqual(w.on_frame(None, w._pending_pick[2] + 1.5), "cleared")
+            self.assertEqual(got, [pool[0]])
+
+            # --- 3) click older than 1.8s before the row closes is dropped ----
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 300.0), "detected")
+            self.assertTrue(w._handle_card_click(2, now=300.0))
+            self.assertEqual(w.on_frame(None, 300.9), "grace")
+            self.assertEqual(w.on_frame(None, 302.2), "cleared")   # 2.2s after the click
+            self.assertEqual(got, [])
+            self.assertIsNone(w._pending_pick)
+            # boundary: 1.78s commits, 1.82s is dropped
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 400.0), "detected")
+            self.assertTrue(w._handle_card_click(1, now=400.0))
+            self.assertEqual(w.on_frame(None, 400.55), "grace")
+            self.assertEqual(w.on_frame(None, 401.78), "cleared")  # age 1.78
+            self.assertEqual(got, [pool[1]])
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 410.0), "detected")
+            self.assertTrue(w._handle_card_click(1, now=410.0))
+            self.assertEqual(w.on_frame(None, 410.61), "grace")
+            self.assertEqual(w.on_frame(None, 411.82), "cleared")  # age 1.82
+            self.assertEqual(got, [])
+
+            # --- 4) reroll clears the pending click; the old id never commits -
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 500.0), "detected")
+            self.assertTrue(w._handle_card_click(0, now=500.2))
+            self.assertIsNotNone(w._pending_pick)
+            self.assertEqual(w.on_frame(det_b, 500.4), "detected")  # reroll
+            self.assertIsNone(w._pending_pick)                      # cleared immediately
+            self.assertEqual(w._last_card_ids, pool[1:4])
+            self.assertEqual(w.on_frame(None, 500.5), "grace")
+            self.assertEqual(w.on_frame(None, 501.75), "cleared")
+            self.assertEqual(got, [])   # the old card pool[0] must not be committed
+            # a click on the rerolled row commits the NEW card, not the old one
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 510.0), "detected")
+            self.assertTrue(w._handle_card_click(0, now=510.1))
+            self.assertEqual(w.on_frame(det_b, 510.3), "detected")
+            self.assertIsNone(w._pending_pick)
+            self.assertTrue(w._handle_card_click(0, now=510.5))
+            self.assertEqual(w._pending_pick[1], pool[1])
+            self.assertEqual(w.on_frame(None, 510.6), "grace")
+            self.assertEqual(w.on_frame(None, 511.9), "cleared")
+            self.assertEqual(got, [pool[1]])
+
+            # --- 5) click during grace state is ignored -----------------------
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 600.0), "detected")
+            self.assertEqual(w.on_frame(None, 600.3), "grace")
+            self.assertFalse(w._handle_card_click(0, now=600.4))
+            self.assertIsNone(w._pending_pick)
+            gx, gy = _slot_point(w, 0)
+            with mock.patch.object(overlay, "_win_cursor_and_lbutton", lambda: (gx, gy, True)):
+                w._prev_lbutton = False
+                w._poll_card_click()
+            self.assertIsNone(w._pending_pick)
+            self.assertEqual(w.on_frame(None, 601.55), "cleared")
+            self.assertEqual(got, [])
+
+            # --- 6) click while a new frame is still confirming is ignored ----
+            w, got = _new_worker()
+            self.assertEqual(w.on_frame(det_a, 700.0), "detected")
+            det_partial = _fake_detection(pool[:2], store=store)   # weak 2-card row → pending
+            self.assertEqual(w.on_frame(det_partial, 700.1), "pending")
+            self.assertFalse(w._handle_card_click(0, now=700.15))
+            self.assertIsNone(w._pending_pick)
+            # reset_hysteresis also discards a recorded click instead of leaking it
+            self.assertEqual(w.on_frame(det_a, 700.2), "same")
+            self.assertTrue(w._handle_card_click(0, now=700.3))
+            w.reset_hysteresis()
+            self.assertIsNone(w._pending_pick)
+            self.assertEqual(got, [])
+
+            # --- 7) decisions are logged to overlay_detect.log ----------------
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("자동선택 확정: id=", text)
+            self.assertIn("자동선택 폐기: 이유=확정 시간 초과", text)
+            self.assertIn("자동선택 폐기: 이유=카드 변경", text)
+            self.assertIn("자동선택 폐기: 이유=초기화", text)
+            self.assertIn("자동선택 보류: 이유=미확정 카드", text)
+            self.assertIn("자동선택 보류: 이유=유예 상태(grace)", text)
+            self.assertIn("자동선택 보류: 이유=새 프레임 확인 중", text)
+            self.assertNotIn("id=1234", text)   # the unconfirmed candidate was never used
+            self.assertNotIn(str(int(1234)), [str(p) for p in got])
 
 
 if __name__ == "__main__":
