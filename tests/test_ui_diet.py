@@ -6,7 +6,7 @@ Covers (이준성님 6가지 요청 + '화면 밖으로 못 나가게' 추가 �
   1. 가로·세로 크기 직접 조절 (테두리/모서리 드래그 + 커서 모양) + 큰/작은 오버레이
      위치·크기(`control_rect` / `item_bar_rect`) settings.json 저장·재실행 복구 + 클램프
      + 드래그/리사이즈 중 모니터 경계 실시간 클램프 (멀티 모니터 포함)
-  2. 초기 세팅 `조우자` 2컬럼 그리드
+  2. 조우자 선택 UI 제거(자동 모드만) · 미니 아이템 바 고정 크기/사방 5px 여백/순서 번호 배지 없음
   3. 챔피언: 초상화만 있는 그리드(텍스트 라벨 없음) · tooltip 은 한글명만 ·
      검색어를 입력했을 때만 작은 결과 목록, 비면 초상화 그리드
   4. `등급` 메뉴 제거 → `증강` 통합 (등급 무관 통합 검색 + 등급 색 배지)
@@ -220,50 +220,60 @@ class UiDietTests(unittest.TestCase):
         w = self._new_window()
         w.apply_monitor({"left": 0, "top": 0, "width": 800, "height": 800})
         bar = w.item_bar
-        # user dragged the bar bigger & moved it
-        bar.setGeometry(60, 600, 320, 90)
-        bar._user_resized = True
+        design = bar._calc_size()
+        self.assertEqual((design.width(), design.height()), (228, 43))
+        # fixed-size bar: dragging changes only the position
+        bar.move(60, 600)
         w._save_settings()
         data = overlay.load_settings()
-        self.assertEqual(data["item_bar_rect"], {"x": 60, "y": 600, "w": 320, "h": 90})
-        # restart: apply_monitor restores the exact rect for the small overlay
+        self.assertEqual(data["item_bar_rect"],
+                         {"x": 60, "y": 600, "w": 228, "h": 43})
+        # restart: apply_monitor restores the position at the locked fixed size
         w2 = self._new_window(settings=data)
         w2.apply_monitor({"left": 0, "top": 0, "width": 800, "height": 800})
         bar2 = w2.item_bar
-        self.assertEqual((bar2.x(), bar2.y(), bar2.width(), bar2.height()), (60, 600, 320, 90))
-        self.assertTrue(bar2._user_resized)
-        # …and a rebuild no longer snaps the user's size back to the design size
+        self.assertEqual((bar2.x(), bar2.y(), bar2.width(), bar2.height()), (60, 600, 228, 43))
+        # a rebuild keeps the fixed size (nothing snaps or stretches)
         w2.choose_champion("Garen")
         self._pump()
-        self.assertEqual((bar2.width(), bar2.height()), (320, 90))
+        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
+        # an old stretched saved rect (320×90 from the resizable version) is not
+        # restored: only x/y matter (bottom edge kept), size comes back fixed
+        data_old = {**data, "item_bar_rect": {"x": 90, "y": 500, "w": 320, "h": 90}}
+        w3 = self._new_window(settings=data_old)
+        w3.apply_monitor({"left": 0, "top": 0, "width": 800, "height": 800})
+        bar3 = w3.item_bar
+        self.assertEqual((bar3.width(), bar3.height()), (228, 43))
+        self.assertEqual(bar3.x(), 90)
+        self.assertEqual(bar3.y() + bar3.height(), 500 + 90)
 
-    def test_legacy_item_bar_rect_migrates_to_compact_design(self):
-        # settings saved before the compact layout (no item_bar_layout key, old
-        # 34px-slot size): the bar keeps its position but switches once to the
-        # new compact design size instead of scaling the old size up
+    def test_old_item_bar_rect_restores_fixed_size_and_records_layout(self):
+        # settings saved by older layouts (larger/scaled rect): the bar keeps
+        # its position (bottom edge anchored) but comes back at the fixed size
         legacy = {"item_bar_rect": {"x": 120, "y": 700, "w": 342, "h": 79}}
         w = self._new_window(settings=legacy)
         w.apply_monitor({"left": 0, "top": 0, "width": 1920, "height": 1080})
         bar = w.item_bar
         design = bar._calc_size()
+        self.assertEqual((design.width(), design.height()), (228, 43))
         self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
-        self.assertFalse(bar._user_resized)
         self.assertEqual(bar.x(), 120)
         self.assertEqual(bar.y() + bar.height(), 700 + 79)   # bottom edge kept
-        # saving now records the new layout generation
+        # saving now records the fixed-size layout generation
         w._save_settings()
-        self.assertEqual(overlay.load_settings()["item_bar_layout"], 2)
+        self.assertEqual(overlay.load_settings()["item_bar_layout"], 3)
 
     def test_item_bar_restore_clamps_offscreen_rect(self):
         scr = self._screen_size()
         w = self._new_window()
         bar = w.item_bar
+        design = bar._calc_size()
         bar.place(QRect(0, 0, scr.width(), scr.height()), 1.0, None,
                   saved_rect={"x": -500, "y": 99999, "w": 300, "h": 80})
         self.assertGreaterEqual(bar.x(), scr.x())
         self.assertLessEqual(bar.x() + bar.width(), scr.x() + scr.width())
         self.assertLessEqual(bar.y() + bar.height(), scr.y() + scr.height())
-        self.assertEqual((bar.width(), bar.height()), (300, 80))
+        self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
         # legacy position-only settings (`item_bar_pos`) still place the bar
         bar.place(QRect(0, 0, 1920, 1080), 1.0, [100, 700])
         self.assertEqual(bar.relative_pos(), [100, 700])
@@ -302,11 +312,12 @@ class UiDietTests(unittest.TestCase):
         w._end_window_drag()
         self.assertIsNone(w._drag_offset)
 
-    def test_item_bar_drag_and_resize_clamped_inside_monitor(self):
+    def test_item_bar_drag_clamped_and_resize_locked_inside_monitor(self):
         scr = self._screen_size()
         w = self._new_window()
         bar = w.item_bar
-        bar.setGeometry(400, 600, 240, 79)
+        design = bar._calc_size()
+        bar.setGeometry(400, 600, design.width(), design.height())
         # --- drag ---
         bar._drag = QPoint(5, 5)
         bar._drag_to(QPoint(-900, -900))
@@ -315,24 +326,26 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual(bar.x() + bar.width(), scr.x() + scr.width())
         self.assertEqual(bar.y() + bar.height(), scr.y() + scr.height())
         bar._drag = None
-        # --- resize: bottom-right corner dragged far past the screen edge ---
-        bar.setGeometry(scr.x() + 200, scr.y() + 200, 240, 79)
+        # --- resize: locked fixed size — edges/corners are not resize zones ---
+        bar.setGeometry(scr.x() + 200, scr.y() + 200, design.width(), design.height())
+        for pt in (QPoint(0, 0), QPoint(bar.width() - 1, bar.height() - 1),
+                   QPoint(bar.width() // 2, 0), QPoint(0, bar.height() // 2)):
+            self.assertEqual(bar._edges_at(pt), Qt.Edge(0))
+            self.assertIsNone(overlay._edge_cursor(bar._edges_at(pt)))
         bar._begin_edge_resize(Qt.RightEdge | Qt.BottomEdge,
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
         bar._apply_edge_resize(QPoint(9000, 9000))
-        self.assertEqual(bar.x() + bar.width(), scr.x() + scr.width())
-        self.assertEqual(bar.y() + bar.height(), scr.y() + scr.height())
-        self.assertTrue(bar._user_resized)
-        # --- resize: left edge dragged past the screen's left border → x pinned ---
-        bar.setGeometry(scr.x() + 100, scr.y() + 200, 240, 79)
-        bar._begin_edge_resize(Qt.LeftEdge, QPoint(bar.x(), bar.y() + 30))
-        bar._apply_edge_resize(QPoint(scr.x() - 500, bar.y() + 30))
-        self.assertEqual(bar.x(), scr.x())
-        self.assertGreater(bar.width(), 240)           # grew to the right, stayed on-screen
-        # --- minimum size is respected ---
-        bar._begin_edge_resize(Qt.RightEdge, QPoint(bar.x() + bar.width(), bar.y() + 30))
-        bar._apply_edge_resize(QPoint(bar.x() - 200, bar.y() + 30))
-        self.assertEqual(bar.width(), bar.minimumWidth())
+        self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
+        self.assertFalse(bar._user_resized)
+        # minimum == maximum == fixed size: it can never shrink or stretch
+        self.assertEqual(bar.minimumWidth(), design.width())
+        self.assertEqual(bar.minimumHeight(), design.height())
+        self.assertEqual(bar.maximumWidth(), design.width())
+        self.assertEqual(bar.maximumHeight(), design.height())
+        bar.resize(10, 10)
+        self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
+        bar.setGeometry(bar.x(), bar.y(), 500, 200)
+        self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
 
     def test_edge_hit_test_and_cursor_shapes(self):
         w = self._new_window()
@@ -361,29 +374,34 @@ class UiDietTests(unittest.TestCase):
         self.assertTrue(w._user_resized)
 
     # ======================================================================== 2
-    def test_encounter_buttons_are_two_columns(self):
+    def test_encounter_ui_removed_from_settings(self):
         w = self._new_window(show=True)
         w.reset_all()
         self._pump()
-        # 조우자 lives inside the ⚙ 설정 page now (2-column grid)
-        self.assertEqual(len(w.enc_buttons), len(overlay.engine.encounter_list()))
-        self.assertEqual(w.enc_grid.columnCount(), 2)
-        encs = overlay.engine.encounter_list()
-        self.assertEqual(w.enc_grid.rowCount(), (len(encs) + 1) // 2)
-        for i, enc in enumerate(encs[:6]):
-            btn = w.enc_buttons[enc["id"]]
-            idx = w.enc_grid.indexOf(btn)
-            self.assertGreaterEqual(idx, 0)
-            row, col, _rs, _cs = w.enc_grid.getItemPosition(idx)
-            self.assertEqual((row, col), (i // 2, i % 2), enc["name"])
-        # single row per pair used to be 14 rows; now it is 7
-        self.assertLess(w.enc_grid.rowCount(), len(encs))
-        # choosing an encounter updates the state + active highlight
-        w.enc_buttons["maestro"].click()
+        # 조우자 selection UI is completely gone (buttons, 2-column grid, note, handlers)
+        for gone in ("enc_buttons", "enc_grid", "enc_note", "enc_grid_widget",
+                     "enc_card", "choose_encounter", "cycle_bonus", "_render_settings_state"):
+            self.assertFalse(hasattr(w, gone), gone)
+        self.assertFalse(hasattr(overlay.engine, "encounter_list"))
+        self.assertFalse(hasattr(overlay.engine, "encounter_by_id"))
+        self.assertFalse(hasattr(overlay.engine, "encounter_rules"))
+        self.assertNotIn("encounter", w.state)
+        self.assertNotIn("encounter", w.view)
+        # ⚙ 설정 page keeps only recognition status + monitor + onnj.gg data
+        settings = w.page_stack.widget(1).widget()
+        labels = [l.text() for l in settings.findChildren(QLabel)]
+        self.assertNotIn("조우자", labels)
+        self.assertIn("모니터 설정", labels)
+        self.assertIn("데이터", labels)
+        self.assertIn("최근 인식: 대기 중", labels)
+        buttons = [b.text() for b in settings.findChildren(QPushButton)]
+        self.assertIn("onnj.gg 최신 데이터 가져오기", buttons)
+        # 자동 모드만: 챔피언을 고르면 바로 증강(offers) 단계
+        w.choose_champion("Garen")
         self._pump()
-        self.assertEqual(w.state["encounter"], "maestro")
-        self.assertEqual(w.enc_buttons["maestro"].property("active"), "true")
-        self.assertEqual(w.enc_buttons["none"].property("active"), "false")
+        self.assertEqual(w.view["step"], "offers")
+        self.assertEqual(w.view["offers"], 3)
+        self.assertEqual(w.view["rounds"], 4)
 
     # ======================================================================== 3
     def test_champion_grid_is_portrait_only_with_korean_tooltip(self):
@@ -480,7 +498,6 @@ class UiDietTests(unittest.TestCase):
         for gone in ("page_rarity", "rarity_buttons", "have_btn_rarity", "step_chips"):
             self.assertFalse(hasattr(w, gone), gone)
         # champion → straight to the 증강 offers step (no grade question in between)
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
         self.assertEqual(w.view["step"], "offers")
@@ -512,7 +529,6 @@ class UiDietTests(unittest.TestCase):
     def test_random_draw_and_offers_work_without_choosing_a_rarity(self):
         w = self._new_window(show=True)
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         self.assertEqual(w.state["rarity"], 0)
         w.random_draw()
@@ -523,7 +539,6 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual(len(w.view["cards"]), 3)
         # detecting cards from the screen needs no rarity either
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Lux")
         pool = self.store.pool_for_rarity(3)
         ids = [int(pool[0]), int(pool[1]), int(pool[2])]
@@ -624,7 +639,7 @@ class UiDietTests(unittest.TestCase):
             self.assertFalse(hasattr(bar_w, gone), gone)
 
     # ======================================================================== extra
-    def test_item_bar_scales_buttons_and_slots_with_window_size(self):
+    def test_item_bar_fixed_size_symmetric_padding_and_no_order_badges(self):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
         items = [
@@ -643,56 +658,80 @@ class UiDietTests(unittest.TestCase):
         bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
                       selected="default", auto="default")
         design = bar._calc_size()
-        self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
-        self.assertEqual(design.height(), bar.SLOT)
-        self.assertEqual(design.width(), 6 * bar.SLOT + 5 * bar.GAP)   # tight, no padding
+        # fixed 33px tiles, 4px gaps, IDENTICAL 5px padding on all four sides
+        self.assertEqual(bar.SLOT, 33)
+        self.assertEqual(bar.GAP, 4)
+        self.assertEqual(bar.PAD, 5)
+        self.assertEqual((design.width(), design.height()), (228, 43))
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
+        self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         self.assertEqual(bar.direction_buttons_state(), [])            # no mini-bar buttons
-        self.assertAlmostEqual(bar._metrics()["slot"], bar.SLOT, delta=0.5)
+        m = bar._metrics()
+        self.assertEqual(m["slot"], 33.0)
+        self.assertEqual(m["gap"], 4.0)
+        self.assertEqual(m["pad_x"], 5.0)
+        slots = [bar._slot_rect(i) for i in range(6)]
+        # left / right / top / bottom padding inside the rounded pill are equal
+        self.assertEqual(slots[0].left(), bar.PAD)
+        self.assertEqual(bar.width() - slots[5].right(), bar.PAD)
+        self.assertEqual(slots[0].top(), bar.PAD)
+        self.assertEqual(bar.height() - slots[0].bottom(), bar.PAD)
+        for i, r in enumerate(slots):
+            self.assertEqual(r.width(), bar.SLOT)
+            self.assertEqual(r.height(), bar.SLOT)
+            if i:
+                self.assertEqual(r.left() - slots[i - 1].right(), bar.GAP)
+            self.assertEqual(bar.slot_at(r.center()), i)
+        # order-number badges are gone: not in the slot state either
+        for st in bar.items_state():
+            self.assertNotIn("order", st)
 
-        # drag the bottom-right corner: the bar doubles in both directions
+        # min == max == fixed size: it can neither shrink nor stretch
+        self.assertEqual(bar.minimumWidth(), 228)
+        self.assertEqual(bar.minimumHeight(), 43)
+        self.assertEqual(bar.maximumWidth(), 228)
+        self.assertEqual(bar.maximumHeight(), 43)
         bar._begin_edge_resize(Qt.RightEdge | Qt.BottomEdge,
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
-        bar._apply_edge_resize(QPoint(bar.x() + design.width() * 2, bar.y() + design.height() * 2))
-        self.assertEqual((bar.width(), bar.height()), (design.width() * 2, design.height() * 2))
-        big = bar._metrics()
-        self.assertGreater(big["slot"], bar.SLOT * 1.5)       # slots scale up
-        self.assertEqual(bar.direction_buttons_state(), [])
-        slots = [bar._slot_rect(i) for i in range(6)]
-        for i, r in enumerate(slots):
-            self.assertGreaterEqual(r.left(), 0.0)
-            self.assertLessEqual(r.right(), bar.width() + 0.01)
-            self.assertLessEqual(r.bottom(), bar.height() + 0.01)
-            self.assertEqual(bar.slot_at(r.center()), i)
-            if i:
-                self.assertGreaterEqual(r.left(), slots[i - 1].right())
-        # paints cleanly at the enlarged size
+        bar._apply_edge_resize(QPoint(bar.x() + 600, bar.y() + 300))
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        bar.resize(60, 20)
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+
+        # fewer than 6 items → still the same fixed 6-slot band (empty slots blank)
+        bar.set_build(items[:3], 2, owned_ids={6631}, directions=directions[:2],
+                      selected="default", auto="default")
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(len(bar.items_state()), 6)
+        self.assertIsNone(bar.items_state()[5]["id"])
+        self.assertEqual(bar._slot_rect(0).left(), bar.PAD)
+
+        # paints cleanly; padding shows the pill background, not a tile
+        bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
+                      selected="default", auto="default")
         pm = QPixmap(bar.width(), bar.height())
         pm.fill(Qt.transparent)
         bar.render(pm)
-        self.assertGreater(pm.toImage().pixelColor(bar.width() // 2, bar.height() // 2).alpha(), 0)
-
-        # a later set_build keeps the user's chosen size (no snap-back to design)
-        bar.set_build(items[:3], 2, owned_ids={6631}, directions=directions[:2],
-                      selected="default", auto="default")
-        self.assertEqual((bar.width(), bar.height()), (design.width() * 2, design.height() * 2))
-        # shrinking to the minimum keeps slots legible / inside the window
-        bar._begin_edge_resize(Qt.RightEdge | Qt.BottomEdge,
-                               QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
-        bar._apply_edge_resize(QPoint(bar.x() - 1000, bar.y() - 1000))
-        self.assertEqual((bar.width(), bar.height()), (bar.minimumWidth(), bar.minimumHeight()))
-        r = bar._slot_rect(5)
-        self.assertLessEqual(r.right(), bar.width() + 0.01)
-        self.assertGreater(r.width(), 3.0)
-        # the icon scale is capped so resizing never balloons the portraits
-        bar._user_resized = False
-        bar.resize(design.width() * 4, design.height() * 4)
-        self._pump()
-        capped = bar._metrics()
-        self.assertLessEqual(capped["slot"], bar.SLOT * bar.MAX_SCALE + 0.01)
-        self.assertGreater(capped["slot"], bar.SLOT * 1.2)
+        img = pm.toImage()
+        self.assertGreater(img.pixelColor(bar.width() // 2, bar.height() // 2).alpha(), 0)
+        pad_px = img.pixelColor(bar.PAD // 2, bar.height() // 2)
+        tile_px = img.pixelColor(bar._slot_rect(5).center().toPoint())
+        self.assertGreater(pad_px.alpha(), 0)
+        self.assertGreater(tile_px.alpha(), 0)
+        self.assertNotEqual((pad_px.red(), pad_px.green(), pad_px.blue()),
+                            (tile_px.red(), tile_px.green(), tile_px.blue()))
+        # no yellow order-number badge pixels anywhere on the bar
+        yellow = 0
+        for y in range(bar.height()):
+            for x in range(bar.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 0 and c.red() > 200 and c.green() > 170 and c.blue() < 110:
+                    yellow += 1
+        self.assertEqual(yellow, 0)
         bar.close()
 
-    def test_item_bar_main_slots_compact_left_aligned_and_right_alts(self):
+    def test_item_bar_main_slots_fixed_and_right_alts(self):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
         items = [
@@ -714,40 +753,41 @@ class UiDietTests(unittest.TestCase):
             {"id": 3139, "name": "헤르메스의 시미터", "short": "제라스",
              "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
         ]
-        # compact slot ratio: 34px before → 24px now (smaller, but legible)
-        self.assertLess(bar.SLOT, 28)
-        self.assertGreaterEqual(bar.SLOT, 20)
+        # fixed tile size matching the reference photo (~33px), never shrinks
+        self.assertEqual(bar.SLOT, 33)
         bar.set_build(items, 6, owned_ids=set(), directions=directions,
                       selected="default", auto="default", alternatives=alts)
         self.assertEqual((bar.width(), bar.height()), (bar._calc_size().width(), bar._calc_size().height()))
-        # main 6 slots share one compact square size and start at the left padding
+        # main 6 slots share one fixed square size and start at the left padding
         m = bar._metrics()
         self.assertAlmostEqual(m["slot"], bar.SLOT, delta=0.01)
         slots = [bar._slot_rect(i) for i in range(6)]
-        self.assertAlmostEqual(slots[0].left(), m["pad_x"], delta=0.01)
-        self.assertLess(slots[0].left(), 10.0)
+        self.assertEqual(slots[0].left(), bar.PAD)
+        self.assertEqual(slots[0].top(), bar.PAD)
         for i in range(1, 6):
             self.assertAlmostEqual(slots[i].width(), slots[0].width(), delta=0.01)
             self.assertAlmostEqual(slots[i].left(), slots[i - 1].right() + bar.GAP, delta=0.01)
-        # widening the window keeps the slots left-anchored and the same size
+        # resizing is blocked: slots stay exactly where they are
         x0 = slots[0].left()
         w0 = slots[0].width()
         bar.resize(bar.width() + 220, bar.height())
         self._pump()
         self.assertAlmostEqual(bar._slot_rect(0).left(), x0, delta=0.01)
         self.assertAlmostEqual(bar._slot_rect(0).width(), w0, delta=0.01)
-        self.assertGreater(bar._slot_rect(5).right(), 0)
-        self.assertLess(bar._slot_rect(5).right(), bar.width() - 200)
         # no direction buttons in the mini bar — only the large InGameView has them
         self.assertEqual(bar.direction_buttons_state(), [])
-        # alternatives sit to the RIGHT of the main 6 slots with a visible gap
+        # alternatives sit to the RIGHT of the main 6 slots with a visible gap and
+        # the same right padding inside the pill
         alts_state = bar.alt_state()
         self.assertEqual([a["id"] for a in alts_state], [3156, 3139])
+        text_right = 0.0
         for a in alts_state:
             self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right() + bar.DIV_GAP)
             self.assertLessEqual(a["icon_rect"].right(), bar.width() + 0.01)
             self.assertNotIn("↑", a["short"])
             self.assertIn("적 AP 위협", a["reason"])
+            text_right = max(text_right, a["text_rect"].right())
+        self.assertEqual(bar.width() - text_right, bar.PAD)
         self.assertEqual([a["short"] for a in alts_state], ["럭스", "제라스"])
         # reason labels are drawn beside the alt icons and the tooltip shows name + reason
         self.assertEqual(bar.tooltip_for_alt(0), "맬모셔스의 아귀 — 적 AP 위협이 커요 — 마법 방어")
@@ -763,15 +803,17 @@ class UiDietTests(unittest.TestCase):
         pm.fill(Qt.transparent)
         bar.render(pm)
         self.assertGreater(pm.toImage().pixelColor(alts_state[0]["icon_rect"].center().toPoint()).alpha(), 0)
-        # no alternatives → main-only, compact tight height, no 대안 area
+        # no alternatives → back to the fixed 6-slot size, same 5px padding
         bar.set_build(items, 6, owned_ids=set(), directions=directions,
                       selected="default", auto="default", alternatives=[])
         self.assertEqual(bar.alt_state(), [])
-        self.assertEqual(bar._calc_size().height(), bar.SLOT)
-        self.assertEqual(bar._calc_size().width(), 6 * bar.SLOT + 5 * bar.GAP)
+        self.assertEqual((bar._calc_size().height(), bar._calc_size().width()), (43, 228))
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar._slot_rect(0).left(), bar.PAD)
+        self.assertEqual(bar.width() - bar._slot_rect(5).right(), bar.PAD)
         bar.close()
 
-    def test_item_bar_main_slots_stay_fixed_while_window_grows_and_shrinks_with_alts(self):
+    def test_item_bar_fixed_size_while_window_grows_and_shrinks_with_alts(self):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
         items = [
@@ -783,10 +825,11 @@ class UiDietTests(unittest.TestCase):
             {"id": 3139, "name": "헤르메스의 시미터", "short": "제라스",
              "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
         ]
-        # no alternatives → exactly the tight 6-slot size
+        # no alternatives → exactly the fixed 6-slot size (33px tiles + 5px pad)
         bar.set_build(items, 6, owned_ids=set(), alternatives=[])
         tight = (bar.width(), bar.height())
-        self.assertEqual(tight, (6 * bar.SLOT + 5 * bar.GAP, bar.SLOT))
+        self.assertEqual(tight, (6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD, bar.SLOT + 2 * bar.PAD))
+        self.assertEqual(tight, (228, 43))
         base_slots = [QRectF(bar._slot_rect(i)) for i in range(6)]
 
         # 1 alt → window grows to the right, height unchanged, 6 slots untouched
@@ -794,6 +837,8 @@ class UiDietTests(unittest.TestCase):
         self.assertGreater(bar.width(), tight[0])
         self.assertEqual(bar.height(), tight[1])
         self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
+        # right padding stays identical to the left padding even with alts
+        self.assertEqual(bar.width() - bar._alt_text_rect(0).right(), bar.PAD)
         one_alt_w = bar.width()
 
         # 2 alts → same width, height grows for the second alt row, 6 slots untouched
@@ -803,37 +848,37 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
         two_alt_size = (bar.width(), bar.height())
 
-        # alts disappear → back to the exact 6-slot tight size, slots still identical
+        # alts disappear → back to the exact 6-slot fixed size, slots still identical
         bar.set_build(items, 6, owned_ids=set(), alternatives=[])
         self.assertEqual((bar.width(), bar.height()), tight)
         self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
 
         # near the right screen edge: window shifts left so 6 slots + alts stay on-screen
-        bar._screen_geo = QRect(0, 0, 400, 300)
-        bar.setGeometry(300, 250, tight[0], tight[1])
+        bar._screen_geo = QRect(0, 0, 600, 400)
+        bar.setGeometry(400, 250, tight[0], tight[1])
         bar.set_build(items, 6, owned_ids=set(), alternatives=alts)
         self.assertEqual((bar.width(), bar.height()), two_alt_size)
-        self.assertLessEqual(bar.x() + bar.width(), 400)
+        self.assertLessEqual(bar.x() + bar.width(), 600)
         self.assertGreaterEqual(bar.x(), 0)
-        self.assertLessEqual(bar.y() + bar.height(), 300)
+        self.assertLessEqual(bar.y() + bar.height(), 400)
         self.assertGreaterEqual(bar.y(), 0)
         self.assertEqual(bar._slot_rect(0).width(), base_slots[0].width())
 
-        # a user-resized (scaled) bar also keeps the 6-slot icon size fixed:
-        # alts grow the window instead of squeezing the main slots
+        # a fixed-size bar cannot be stretched: alts grow the window itself,
+        # never squeeze or scale the main slots
         bar2 = overlay.ItemBarWindow(None)
         self._wins.append(bar2)
         bar2.set_build(items, 6, owned_ids=set(), alternatives=[])
         bar2.setGeometry(50, 400, 318, 48)
-        bar2._user_resized = True
+        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
         slot_before = bar2._metrics()["slot"]
-        self.assertGreater(slot_before, bar2.SLOT * 1.5)
+        self.assertEqual(slot_before, bar2.SLOT)
         bar2.set_build(items, 6, owned_ids=set(), alternatives=alts)
-        self.assertAlmostEqual(bar2._metrics()["slot"], slot_before, delta=0.01)
-        self.assertGreater(bar2.width(), 318)
+        self.assertEqual(bar2._metrics()["slot"], slot_before)
+        self.assertEqual(bar2.width(), one_alt_w)
         bar2.set_build(items, 6, owned_ids=set(), alternatives=[])
-        self.assertAlmostEqual(bar2._metrics()["slot"], slot_before, delta=0.01)
-        self.assertLess(bar2.width(), 318)
+        self.assertEqual(bar2._metrics()["slot"], slot_before)
+        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
 
     def test_control_window_content_reflows_when_resized(self):
         w = self._new_window(show=True)

@@ -12,22 +12,23 @@
                           증강 화면이 없으면 완전히 사라집니다.
   B. ItemBarWindow      — 인게임 아이템 창 위에 붙는 6칸 미니 추천 빌드 바.
                           항상 표시되며 구매한 아이템은 127.0.0.1:2999(Live Client Data)로
-                          자동 체크됩니다. 드래그로 이동, 테두리로 크기 조절.
+                          자동 체크됩니다. 33px 아이콘·사방 5px 여백으로 크기가 고정되어
+                          있고(더 작아지거나 늘어나지 않음) 드래그로만 이동합니다.
   C. ControlWindow      — F7로 여는 콤팩트 수동 패널(항상 위, 헤더만 남기기 접기·닫기 버튼).
                           챔피언 자동 감지, LCU 상점 아이템 세트 자동 반영,
-                          수동 조우자/챔피언/증강 선택 폴백(등급 단계 없음).
-                          1페이지에는 수동 선택 3개(조우자·챔피언·증강)만, 모니터·
+                          수동 챔피언/증강 선택 폴백(등급 단계 없음).
+                          1페이지에는 수동 선택 2개(챔피언·증강)만, 모니터·
                           onnj.gg 최신 데이터 가져오기는 ⚙ 설정 페이지에 숨겨 둔다.
-                          두 오버레이(ControlWindow·ItemBarWindow) 모두 테두리를 드래그해
-                          자유롭게 크기를 바꿀 수 있고, 이동·크기는 data/settings.json의
-                          control_rect / item_bar_rect 로 복구되며 모니터 밖으로 나가지 않는다.
+                          제어 패널은 테두리를 드래그해 자유롭게 크기를 바꿀 수 있고,
+                          이동·크기는 data/settings.json의 control_rect / item_bar_rect 로
+                          복구되며 모니터 밖으로 나가지 않는다.
 
 로컬 Riot 엔드포인트만 사용합니다 (127.0.0.1:2999 Live Client Data, 로컬 LCU).
 게임 메모리에는 절대 개입하지 않습니다.
 
 조작:
   F7  제어 패널 열기/닫기
-  F10 이번 판 초기화 (조우자·챔피언은 유지)
+  F10 이번 판 초기화 (챔피언은 유지)
   Ctrl+Q 종료
 """
 from __future__ import annotations
@@ -921,6 +922,10 @@ class FramelessResizeMixin:
     def _min_size(self) -> tuple[int, int]:
         return (120, 80)
 
+    def _resizable(self) -> bool:
+        """False → edge drags never resize (fixed-size windows, e.g. ItemBar)."""
+        return True
+
     def _window_screens(self) -> list[QRect]:
         return _screen_rects()
 
@@ -930,6 +935,8 @@ class FramelessResizeMixin:
     # -- edge hit test / cursor -----------------------------------------------
     def _edges_at(self, pos: QPoint) -> Any:
         """Resize edges under `pos` (window coordinates) — border strip only."""
+        if not self._resizable():
+            return Qt.Edge(0)
         w, h = self.width(), self.height()
         px, py = int(pos.x()), int(pos.y())
         if px < 0 or py < 0 or px > w or py > h:
@@ -955,6 +962,8 @@ class FramelessResizeMixin:
 
     # -- resize ----------------------------------------------------------------
     def _begin_edge_resize(self, edges: Any, gpos: QPoint) -> None:
+        if not self._resizable() or not edges:
+            return
         self._resize_edges = edges
         self._resize_start_geo = QRect(self.geometry())
         self._resize_start_gpos = QPoint(gpos)
@@ -963,6 +972,8 @@ class FramelessResizeMixin:
             self.setCursor(cur)
 
     def _apply_edge_resize(self, gpos: QPoint) -> None:
+        if not self._resizable():
+            return
         edges = self._resize_edges
         start = self._resize_start_geo
         start_g = self._resize_start_gpos
@@ -1082,8 +1093,6 @@ QPushButton#headerBtn { background: transparent; border: 1px solid rgba(255,255,
 QPushButton#headerBtn:hover { background: rgba(255,255,255,0.14); }
 QPushButton#headerBtn:checked { background: rgba(242,209,58,0.22); border-color: #f2d13a; color: #f2d13a; }
 QPushButton#ghost { background: transparent; border: 1px solid rgba(255,255,255,0.22); color: #d5dcec; font-weight: 600; font-size: 11px; }
-QPushButton#encBtn { text-align: left; padding: 7px 9px; font-size: 11px; }
-QPushButton#encBtn[active="true"] { border: 1.5px solid #f2d13a; background: rgba(242,209,58,0.14); }
 QLineEdit, QComboBox {
     background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.22);
     border-radius: 8px; padding: 5px 7px; color: #f0f3fb; font-size: 12px;
@@ -2923,39 +2932,39 @@ class CardOverlayWindow(QWidget):
 
 
 class ItemBarWindow(FramelessResizeMixin, QWidget):
-    """Layer B: ultra-compact in-game item bar — 6 item icons (+ optional 대안).
+    """Layer B: fixed-size in-game item bar — 6 item icons (+ optional 대안).
 
     * NO archetype/direction button row here: `기본 / 탱커 / AP …` chips live
-      only in the large `InGameView`.  This mini bar is just the tight 6-slot
-      icon band (zero outer padding/margins — it hugs the icons on all sides).
+      only in the large `InGameView`.  This mini bar is just the 6-slot icon
+      band.
+    * Fixed layout: 33px icon tiles, 4px gaps and an IDENTICAL 5px padding on
+      all four sides (top/bottom/left/right) inside the rounded pill.  The
+      window is locked to `6*SLOT + 5*GAP + 2*PAD` × `SLOT + 2*PAD` (228×43 at
+      100% DPI) — it cannot be resized or shrunk smaller, and an old saved
+      oversized rect only restores its position.
+    * No order-number badges: the icons sit clean inside the tile; only the
+      owned ✓ mark is drawn.
     * Hovering a main slot shows ONLY its exact Korean item name.
     * When enemy data yields situational counter items, a thin vertical
       divider separates a right-hand `대안` area: 1–2 alternative item icons
       with the target champion name(s) only beside each icon (no reason text;
-      the full reason stays in the hover tooltip).
-    * Dragging the bar moves it (always clickable — no click-through toggle).
-    * The bar is freely resizable (drag any edge/corner; cursor changes): the
-      icons and alternatives scale proportionally up to MAX_SCALE, and the
-      geometry is kept inside the FULL monitor bounds (taskbar area included,
-      never off-screen) and remembered in settings.json.
+      the full reason stays in the hover tooltip).  The window grows to the
+      right for that area and shrinks back when it disappears.
+    * Dragging the bar moves it (always clickable — no click-through toggle)
+      and the position is kept inside the FULL monitor bounds (taskbar area
+      included, never off-screen) and remembered in settings.json.
     """
 
-    SLOT = 24
-    GAP = 3
-    PAD = 6
-    BTN_H = 16
-    BTN_GAP = 3
-    BTN_MIN_W = 24
-    BTN_PAD_X = 4
+    SLOT = 33     # fixed item tile (아이콘) size in px
+    GAP = 4       # gap between the 6 tiles
+    PAD = 5       # same padding on top, bottom, left and right
     ALT_TEXT_W = 122
     ALT_ICON_GAP = 4
     ALT_MAX_LINES = 2
     ALT_ROW_GAP = 3
     DIV_GAP = 8
-    MIN_W = 110
-    MIN_H = 40
-    MIN_SCALE = 0.75   # smallest scale where buttons + 6 slots still fit
-    MAX_SCALE = 1.6    # resizing never balloons the icons past 1.6× design
+    MIN_W = 2 * PAD + 6 * SLOT + 5 * GAP              # 228
+    MIN_H = 2 * PAD + SLOT                            # 43
 
     direction_clicked = Signal(str)
 
@@ -2994,6 +3003,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self._apply_min_size()
         sz = self._calc_size()
         self.resize(sz)
+        self.setFixedSize(sz)
         if icons is not None:
             icons.updated.connect(self._on_icon_updated)
 
@@ -3001,21 +3011,21 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     def _min_size(self) -> tuple[int, int]:
         return (int(self._cur_min_w), int(self._cur_min_h))
 
-    def _pad(self) -> int:
-        """Outer padding is always 0: the mini bar hugs the 6 item icons.
+    def _resizable(self) -> bool:
+        """Fixed size: edge drags never resize (only dragging moves the bar)."""
+        return False
 
-        Direction/archetype buttons live ONLY in the large InGameView now —
-        the small overlay never draws a button row, so no top/side margins.
-        """
-        return 0
+    def _pad(self) -> int:
+        """Identical padding on all four sides inside the rounded pill."""
+        return int(self.PAD)
 
     def _apply_min_size(self) -> None:
-        """Minimum size that keeps the tight 6-slot band legible at 75%."""
+        """Lock min == max == the exact fixed content size (cannot shrink)."""
         design = self._calc_size()
-        w = max(1, int(round(design.width() * self.MIN_SCALE)))
-        h = max(1, int(round(design.height() * self.MIN_SCALE)))
+        w, h = max(1, design.width()), max(1, design.height())
         self._cur_min_w, self._cur_min_h = w, h
         self.setMinimumSize(w, h)
+        self.setMaximumSize(w, h)
 
     def _on_geometry_committed(self) -> None:
         cb = self.on_geometry_changed
@@ -3039,18 +3049,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self.update()
 
     # -- geometry -----------------------------------------------------------
-    def _design_font(self) -> QFont:
-        return _ui_font(9, True)
-
-    def _button_widths(self) -> list[int]:
-        """Natural archetype-button widths at the default (design) size."""
-        fm = QFontMetrics(self._design_font())
-        out = []
-        for d in self.directions:
-            tw = fm.horizontalAdvance(str(d.get("label", "")))
-            out.append(max(self.BTN_MIN_W, tw + self.BTN_PAD_X * 2))
-        return out
-
     def _main_content_w(self) -> int:
         return 6 * self.SLOT + 5 * self.GAP
 
@@ -3069,57 +3067,39 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         return main
 
     def _calc_size(self) -> QSize:
-        """Default size for the current content (tight: no outer padding)."""
-        w = self._main_content_w() + self._divider_w() + self._alt_col_w()
-        h = self._band_h()
+        """Exact fixed size for the current content — identical PAD on all sides."""
+        w = self.PAD + self._main_content_w() + self._divider_w() + self._alt_col_w() + self.PAD
+        h = self.PAD + self._band_h() + self.PAD
         return QSize(int(w), int(h))
 
     def _metrics(self) -> dict[str, Any]:
-        """Layout metrics for the CURRENT window size — left-anchored and scaled."""
-        design = self._calc_size()
+        """Fixed (unscaled) layout metrics — icons keep the exact SLOT px size."""
         W = float(max(1, self.width()))
         H = float(max(1, self.height()))
-        ux = W / float(max(1, design.width()))
-        uy = H / float(max(1, design.height()))
-        us = max(0.1, min(self.MAX_SCALE, min(ux, uy)))
-        pad = self._pad()
-        pad_x = pad * us
-        has_btn = bool(self.directions)
-        btn_h = self.BTN_H * us if has_btn else 0.0
-        btn_gap = self.BTN_GAP * us if has_btn else 0.0
-        main_w = self._main_content_w() * us
-        band_h = self._band_h() * us
-        content_h = btn_h + btn_gap + band_h
-        top = max(pad * us, (H - content_h) / 2.0)
-        btn_top = top
-        band_top = btn_top + btn_h + btn_gap
-        slot = self.SLOT * us
-        gap = self.GAP * us
-        slots_y = band_top
-        div_w = self._divider_w() * us
-        div_x = pad_x + main_w + self.DIV_GAP * us + 0.5
-        alt_x0 = pad_x + main_w + div_w
-        alt_col_w = self._alt_col_w() * us
-        alt_text_w = self.ALT_TEXT_W * us
+        pad = float(self.PAD)
+        main_w = float(self._main_content_w())
+        band_h = float(self._band_h())
+        slot = float(self.SLOT)
+        gap = float(self.GAP)
+        div_w = float(self._divider_w())
+        div_x = pad + main_w + float(self.DIV_GAP) + 0.5
+        alt_x0 = pad + main_w + div_w
         return {
-            "W": W, "H": H, "ux": ux, "uy": uy, "us": us,
-            "pad_x": pad_x, "main_w": main_w,
-            "btn_top": btn_top, "btn_h": btn_h, "btn_gap": btn_gap, "has_btn": has_btn,
-            "band_top": band_top, "band_h": band_h,
-            "slot": slot, "gap": gap, "slot_x0": pad_x, "slots_y": slots_y,
-            "div_x": div_x, "alt_x0": alt_x0, "alt_col_w": alt_col_w,
-            "alt_text_w": alt_text_w,
-            "alt_icon_gap": self.ALT_ICON_GAP * us,
-            "alt_row_gap": self.ALT_ROW_GAP * us,
-            "btn_font_px": int(max(6, min(20, round(9 * us)))),
-            "slot_font_px": int(max(6, min(22, round(10 * slot / float(self.SLOT))))),
-            "badge_font_px": int(max(6, min(20, round(9 * slot / float(self.SLOT))))),
-            "alt_font_px": int(max(6, min(18, round(9 * us)))),
-            "alt_header_px": int(max(6, min(18, round(9 * us)))),
+            "W": W, "H": H, "ux": 1.0, "uy": 1.0, "us": 1.0,
+            "pad_x": pad, "main_w": main_w,
+            "btn_top": pad, "btn_h": 0.0, "btn_gap": 0.0, "has_btn": False,
+            "band_top": pad, "band_h": band_h,
+            "slot": slot, "gap": gap, "slot_x0": pad, "slots_y": pad,
+            "div_x": div_x, "alt_x0": alt_x0, "alt_col_w": float(self._alt_col_w()),
+            "alt_text_w": float(self.ALT_TEXT_W),
+            "alt_icon_gap": float(self.ALT_ICON_GAP),
+            "alt_row_gap": float(self.ALT_ROW_GAP),
+            "btn_font_px": 9,
+            "slot_font_px": 12,
+            "badge_font_px": 12,
+            "alt_font_px": 9,
+            "alt_header_px": 9,
         }
-
-    def _button_font(self) -> QFont:
-        return _ui_font(int(self._metrics()["btn_font_px"]), True)
 
     def _layout_buttons(self) -> list[tuple[str, str, QRectF]]:
         """The mini bar never draws direction buttons (they live in InGameView)."""
@@ -3204,10 +3184,9 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             self.selected_direction = str(selected)
         if auto is not None:
             self.auto_direction = str(auto)
+        old_n = len(self.alternatives)
+        old_geo = QRect(self.geometry())
         if alternatives is not None:
-            old_n = len(self.alternatives)
-            old_scale = float(self._metrics()["us"])
-            old_geo = QRect(self.geometry())
             self.alternatives = []
             for a in list(alternatives)[:2]:
                 if not isinstance(a, dict) or a.get("id") is None:
@@ -3220,10 +3199,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                     "short": str(a.get("short") or ""),
                     "axis": str(a.get("axis") or ""),
                 })
-        else:
-            old_n = len(self.alternatives)
-            old_scale = float(self._metrics()["us"])
-            old_geo = QRect(self.geometry())
         if self.icons is not None:
             for it in self.items:
                 if it.get("id") is not None:
@@ -3231,58 +3206,44 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             for a in self.alternatives:
                 self.icons.request(int(a["id"]))
         self._apply_min_size()
-        if len(self.alternatives) != old_n:
-            self._resize_for_alt_change(old_n, old_scale, old_geo)
+        if len(self.alternatives) != old_n or self._calc_size() != old_geo.size():
+            self._resize_for_alt_change(old_n, old_geo)
         else:
-            self._resize_keep_anchor()
+            self.update()
 
-    def _resize_for_alt_change(self, old_n: int, scale: float, old_geo: QRect) -> None:
-        """Alternatives appeared/disappeared: keep the main 6-slot size fixed and
-        grow/shrink the window itself around them.
-
-        * alt added   → width grows to the right (shifts left only if the screen
-          edge would be crossed) and height grows upward for a 2nd alt row;
-        * alt removed → window shrinks back to the tight 6-slot size.
+    def _resize_for_alt_change(self, old_n: int, old_geo: QRect) -> None:
+        """Alternatives appeared/disappeared: the main 6 slots keep their exact
+        fixed size and position; the window itself grows to the right for the
+        `대안` area (shifts left only if the screen edge would be crossed) and
+        shrinks back to the fixed 6-slot size when they disappear.
         """
         new = self._calc_size()
         grow = len(self.alternatives) > old_n
-        s = float(max(0.1, min(self.MAX_SCALE, scale or 1.0)))
-        desired_w = max(1, int(math.ceil(new.width() * s - 1e-9)))
-        desired_h = max(1, int(math.ceil(new.height() * s - 1e-9)))
+        nw, nh = int(new.width()), int(new.height())
         if grow:
-            nw = max(int(old_geo.width()), desired_w)
-            nh = max(int(old_geo.height()), desired_h)
-        else:
-            nw, nh = desired_w, desired_h
-        mw, mh = self._min_size()
-        nw, nh = max(nw, int(mw)), max(nh, int(mh))
+            nw = max(nw, int(old_geo.width()))
+            nh = max(nh, int(old_geo.height()))
         x = int(old_geo.x())
         # keep the bottom edge anchored (bar sits above the item HUD)
         y = int(old_geo.y()) + int(old_geo.height()) - nh
         screens = [self._screen_geo] if self._screen_geo is not None else self._window_screens()
         if screens:
-            x, y, nw, nh = _clamp_rect_to_screens(x, y, nw, nh, screens, mw, mh)
+            x, y, nw, nh = _clamp_rect_to_screens(x, y, nw, nh, screens, nw, nh)
         self.setGeometry(int(x), int(y), int(nw), int(nh))
         self.update()
 
     def _resize_keep_anchor(self) -> None:
-        if self._user_resized:
-            # the user chose this size (dragged or restored): keep it and just
-            # re-layout the buttons, slots and alternatives inside it
-            self.update()
-            return
-        old = self.size()
         new = self._calc_size()
-        if new == old:
+        if new == self.size():
             self.update()
             return
         if self.isVisible() and self._screen_geo is not None:
             # keep the bottom edge anchored (bar sits above the item HUD)
-            nx = max(self._screen_geo.x(), min(self._screen_geo.x() + max(0, self._screen_geo.width() - new.width()), self.x()))
-            ny = self.y() - (new.height() - old.height())
+            nx = self.x()
+            ny = self.y() - (new.height() - self.height())
             screens = self._window_screens() or [self._screen_geo]
-            mw, mh = self._min_size()
-            nx, ny, nw, nh = _clamp_rect_to_screens(nx, ny, new.width(), new.height(), screens, mw, mh)
+            nx, ny, nw, nh = _clamp_rect_to_screens(
+                nx, ny, new.width(), new.height(), screens, new.width(), new.height())
             self.setGeometry(int(nx), int(ny), int(nw), int(nh))
         else:
             self.resize(new)
@@ -3308,12 +3269,11 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 out.append({
                     "id": iid,
                     "name": it.get("name", ""),
-                    "order": None if owned else it.get("order"),
                     "dim": False if owned else bool(it.get("dim", False)),
                     "bought": bool(owned or iid in self.owned),
                 })
             else:
-                out.append({"id": None, "name": "", "order": None, "dim": False, "bought": False})
+                out.append({"id": None, "name": "", "dim": False, "bought": False})
         return out
 
     def _alt_lines(self, index: int) -> list[str]:
@@ -3390,64 +3350,27 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
 
     # -- placement / dragging ----------------------------------------------
     def place(self, screen_geo: QRect, dpr: float = 1.0, saved_pos: Optional[list[int]] = None,
-              saved_rect: Optional[Any] = None, legacy_rect: bool = False) -> None:
+              saved_rect: Optional[Any] = None) -> None:
+        """Place the fixed-size bar: saved x/y only, w/h always the locked size.
+
+        Older settings may hold a stretched/oversized rect (e.g. 328×85): its
+        size is ignored and the bar comes back at the exact 6-slot fixed size
+        with the bottom edge kept where it was (the bar sits above the item
+        HUD), clamped fully inside the overlay monitor.
+        """
         self._screen_geo = QRect(screen_geo)
+        design = self._calc_size()
+        screens = self._window_screens() or [self._screen_geo]
+        mw, mh = int(design.width()), int(design.height())
         rect = _rect_from_setting(saved_rect) if saved_rect else None
-        if rect is not None and legacy_rect:
-            # pre-compact-layout saved rect (34px slots): keep the position
-            # (bottom edge anchored) but switch to the new compact design size
-            design = self._calc_size()
+        if rect is not None:
             rx, ry, _rw, rh = rect
             x = rx
             y = ry + (rh - design.height())
-            screens = self._window_screens() or [self._screen_geo]
-            mw, mh = self._min_size()
-            x, y, w, h = _clamp_rect_to_screens(
-                x, y, design.width(), design.height(), screens, mw, mh)
-            self._user_resized = False
+            x, y, w, h = _clamp_rect_to_screens(x, y, mw, mh, screens, mw, mh)
             self.setGeometry(int(x), int(y), int(w), int(h))
             return
-        if rect is not None:
-            # restart: restore the exact saved x/y/w/h, clamped to a monitor
-            screens = self._window_screens() or [self._screen_geo]
-            mw, mh = self._min_size()
-            x, y, w, h = rect
-            design = self._calc_size()
-            # Auto-fitted geometry is saved too.  When the saved size is one of
-            # the auto design sizes (old padded 40/60px bar, tight band, …),
-            # restore only the position (bottom-anchored) and let the bar
-            # re-fit tightly instead of pinning the old margins forever.
-            content_w = self._main_content_w() + self._divider_w() + self._alt_col_w()
-            band = self._band_h()
-            main_w = self._main_content_w()
-            alt_full_w = (self._divider_w() if self.alternatives else
-                          (self.DIV_GAP * 2 + 1 + self.SLOT + self.ALT_ICON_GAP + self.ALT_TEXT_W))
-            alt1_h = self.SLOT
-            alt2_h = 2 * self.SLOT + self.ALT_ROW_GAP
-            auto_sizes = {
-                (design.width(), design.height()),
-                (main_w, self.SLOT),
-                (main_w + alt_full_w, alt1_h),
-                (main_w + alt_full_w, alt2_h),
-                (self.PAD * 2 + content_w, max(self.MIN_H, self.PAD * 2 + band)),       # old padded band
-                (self.PAD * 2 + content_w,
-                 max(self.MIN_H, self.PAD * 2 + self.BTN_H + self.BTN_GAP + band)),
-                # legacy button-row bars (BTN_H 20 / BTN_GAP 4 / PAD 6)
-                (self.PAD * 2 + content_w, self.PAD * 2 + 20 + 4 + band),
-            }
-            if (w, h) in auto_sizes:
-                ny = y + h - design.height()
-                x, y, nw, nh = _clamp_rect_to_screens(
-                    x, ny, design.width(), design.height(), screens, mw, mh)
-                self._user_resized = False
-                self.setGeometry(int(x), int(y), int(nw), int(nh))
-                return
-            x, y, w, h = _clamp_rect_to_screens(x, y, w, h, screens, mw, mh)
-            self._user_resized = (w != design.width() or h != design.height())
-            self.setGeometry(int(x), int(y), int(w), int(h))
-            return
-        w = self.width()
-        h = self.height()
+        w, h = mw, mh
         if saved_pos and len(saved_pos) == 2:
             x = screen_geo.x() + int(saved_pos[0])
             y = screen_geo.y() + int(saved_pos[1])
@@ -3455,7 +3378,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             x = screen_geo.x() + (screen_geo.width() - w) // 2
             y = screen_geo.y() + int(screen_geo.height() * 0.80)
         # default / legacy position: clamped to the overlay monitor itself
-        mw, mh = self._min_size()
         x, y, w2, h2 = _clamp_rect_to_screens(x, y, w, h, [QRect(screen_geo)], mw, mh)
         if (w2, h2) != (w, h):
             self.resize(w2, h2)
@@ -3672,15 +3594,8 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 p.setFont(badge_font)
                 p.setPen(QColor(4, 36, 26))
                 p.drawText(_aligned(QRectF(c.x() - br, c.y() - br, br * 2.0, br * 2.0)), Qt.AlignCenter, "✓")
-            order = st["order"]
-            if order and not bought:
-                c = QPointF(box.left() + br * 0.6, box.top() + br * 0.6)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(242, 209, 58, 255))
-                p.drawEllipse(c, br, br)
-                p.setFont(badge_font)
-                p.setPen(QColor(11, 15, 30))
-                p.drawText(_aligned(QRectF(c.x() - br, c.y() - br, br * 2.0, br * 2.0)), Qt.AlignCenter, str(order))
+            # order-number badges are gone — the player chooses the order.
+
 
         # --- right-side alternatives: divider + 대안 header + reason labels ---
         alts = self.alternatives
@@ -5617,7 +5532,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         main_scroll.setWidget(main_inner)
         self.page_stack.addWidget(main_scroll)
 
-        # ================= page 1: ⚙ 설정 (조우자 · 모니터 · 데이터) =====
+        # ================= page 1: ⚙ 설정 (모니터 · 데이터) =====
         set_scroll = QScrollArea()
         set_scroll.setWidgetResizable(True)
         set_scroll.setFrameShape(QFrame.NoFrame)
@@ -5636,44 +5551,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.detect_status_label.setObjectName("ingameDim")
         self.detect_status_label.setToolTip("최근 화면 인식 결과 (자세한 기록: overlay_detect.log)")
         stl.addWidget(self.detect_status_label)
-
-        # --- 조우자 (2컬럼 선택, 기본은 자동) ---
-        enc_card = QFrame()
-        enc_card.setObjectName("settingsCard")
-        enc_l = QVBoxLayout(enc_card)
-        enc_l.setContentsMargins(10, 9, 10, 9)
-        enc_l.setSpacing(6)
-        enc_title = QLabel("조우자")
-        enc_title.setObjectName("sectionTitle")
-        enc_l.addWidget(enc_title)
-        enc_hint = QLabel("기본은 자동 — 화면에 뜬 카드 수(3·4장)와 라운드를 알아서 읽습니다")
-        enc_hint.setObjectName("ingameDim")
-        enc_hint.setWordWrap(True)
-        enc_hint.setMinimumWidth(0)
-        enc_l.addWidget(enc_hint)
-        self.enc_grid = QGridLayout()
-        self.enc_grid.setSpacing(4)
-        self.enc_buttons: dict[str, QPushButton] = {}
-        self.enc_grid_widget = QWidget()
-        self.enc_grid_widget.setLayout(self.enc_grid)
-        for i, enc in enumerate(engine.encounter_list()):
-            b = QPushButton(str(enc["name"]))
-            b.setObjectName("encBtn")
-            b.setToolTip(str(enc.get("effect", "")))
-            b.setCursor(QCursor(Qt.PointingHandCursor))
-            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            b.clicked.connect(lambda checked=False, eid=enc["id"]: self.choose_encounter(eid))
-            self.enc_grid.addWidget(b, i // 2, i % 2)
-            self.enc_buttons[enc["id"]] = b
-        for c in range(2):
-            self.enc_grid.setColumnStretch(c, 1)
-        enc_l.addWidget(self.enc_grid_widget)
-        self.enc_note = QLabel("")
-        self.enc_note.setObjectName("small")
-        self.enc_note.setWordWrap(True)
-        self.enc_note.setMinimumWidth(0)
-        enc_l.addWidget(self.enc_note)
-        stl.addWidget(enc_card)
 
         # --- 모니터 설정 ---
         st_card = QFrame()
@@ -5994,30 +5871,10 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         if self.capture_worker is not None:
             self.capture_worker.set_picked(self.state.get("picks") or [])
         self._render_header()
-        self._render_settings_state()
         self._update_item_bar()
         self._render_card_overlay()
         self._render_main_view()
         self._sync_item_set()
-
-    def _render_settings_state(self) -> None:
-        """Paint the ⚙ 설정 page's 조우자 selection (2-column buttons + note)."""
-        enc_id = self.state.get("encounter") or "none"
-        for eid, b in getattr(self, "enc_buttons", {}).items():
-            b.setProperty("active", "true" if eid == enc_id else "false")
-            try:
-                b.style().unpolish(b)
-                b.style().polish(b)
-            except Exception:
-                pass
-        note = getattr(self, "enc_note", None)
-        if note is None:
-            return
-        if enc_id == "none":
-            note.setText("자동 모드 — 화면에 뜬 카드 수(3·4장)와 라운드를 알아서 읽습니다")
-        else:
-            cur = next((e for e in engine.encounter_list() if e["id"] == enc_id), None)
-            note.setText(f"{cur['name']}: {cur.get('effect', '')}" if cur else "조우자를 고르세요")
 
     # -- dynamic directions / owned items (#2 #4 #8) ------------------------
     def _apply_recommendation(self) -> None:
@@ -6107,15 +5964,12 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
     # -- selected augment editing (#6) ---------------------------------------
     def add_pick(self, aug_id: int, *, notify: bool = True, source: str = "manual") -> bool:
-        enc = engine.encounter_by_id(self.state.get("encounter"))
-        _, Z, _ = engine.encounter_rules(enc)
         aug_id = int(aug_id)
         picks = [int(p) for p in (self.state.get("picks") or [])]
-        auto = engine.is_auto_encounter(self.state)
-        if aug_id in picks or ((not auto) and len(picks) >= Z):
+        if aug_id in picks:
             return False
         picks.append(aug_id)
-        self.state = {**self.state, "picks": picks, "having": len(picks) < Z - 1}
+        self.state = {**self.state, "picks": picks, "having": len(picks) < engine.ROUND_COUNT - 1}
         self.panel_step = None
         self._note = f"{self.store.augment_name(aug_id)} 선택됨 ({len(picks)}개)"
         self._note_is_warn = False
@@ -6251,19 +6105,17 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self,
         *,
         champion: Any = _KEEP,
-        encounter: Any = _KEEP,
         enemies: Optional[list[dict[str, Any]]] = None,
         owned: Optional[list[int]] = None,
         refresh: bool = True,
     ) -> None:
         """Clear one round's leftovers (picks / offers / overlays) cleanly.
 
-        `champion`/`encounter` default to keeping the current value; pass
-        `None` to clear.  Used by game start, game end and F10 (new_game).
+        `champion` defaults to keeping the current value; pass `None` to clear.
+        Used by game start, game end and F10 (new_game).
         """
-        enc = self.state.get("encounter") if encounter is _KEEP else encounter
         ch = self.state.get("champion") if champion is _KEEP else champion
-        self.state = engine.empty_state(encounter=enc, champion=ch)
+        self.state = engine.empty_state(champion=ch)
         self.selected_direction = None
         self.panel_step = None
         self._note = None
@@ -6329,8 +6181,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
                 # rerolled_slots / enemies / detection) but keep the freshly
                 # detected champion, then switch the main view to the HUD
                 keep = key or self.state.get("champion")
-                enc = self.state.get("encounter") or "none"
-                self._reset_round_state(champion=keep, encounter=enc, enemies=enemies, owned=owned)
+                self._reset_round_state(champion=keep, enemies=enemies, owned=owned)
                 if self.current_page != 0:
                     self.show_page(0)
             elif key and self.state.get("champion") != key:
@@ -6528,13 +6379,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             return
         self._screen, self._screen_geo, self._dpr = best
         self.card_overlay.configure(self._monitor_rect, self._screen_geo, self._dpr)
-        # item bar: restore its saved rect (x/y/w/h) when present, else place
-        # inside the overlay monitor — both clamped on-screen inside place()
-        saved_rect = self.settings.get("item_bar_rect")
-        legacy_rect = bool(saved_rect) and int(self.settings.get("item_bar_layout", 1) or 1) < 2
+        # item bar: fixed-size bar — restore its saved position when present,
+        # else place inside the overlay monitor (both clamped on-screen)
         self.item_bar.place(
             self._screen_geo, self._dpr, self.settings.get("item_bar_pos"),
-            saved_rect=saved_rect, legacy_rect=legacy_rect,
+            saved_rect=self.settings.get("item_bar_rect"),
         )
 
     def _update_item_bar(self) -> None:
@@ -6596,23 +6445,12 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._schedule_geometry_save()
 
     # -- actions called by widgets/panel ------------------------------------
-    def choose_encounter(self, eid: str) -> None:
-        """Pick an encounter for this game (`none` = auto: 3/4 cards & any round)."""
-        st = engine.empty_state(encounter=eid, champion=self.state.get("champion"), build=self.state.get("build"))
-        self._note = None
-        self.set_state(st, panel_step="champion" if st["champion"] is None else None)
-        self._try_apply_last_detection()
-        if st["champion"] is None:
-            # no champion yet → back to the main view with the picker open
-            self.open_champion_picker()
-
     def choose_champion(self, cid: str) -> None:
         if not self.store.champion(cid):
             return
         if self.state.get("champion") != cid:
             self.selected_direction = None
-        # default encounter `none` = auto mode (screen drives 3/4 cards & rounds)
-        st = {**engine.empty_state(), "encounter": self.state.get("encounter") or "none", "champion": cid}
+        st = {**engine.empty_state(), "champion": cid}
         self._note = None
         self.set_state(st, panel_step=None)
         self._try_apply_last_detection()
@@ -6715,17 +6553,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.card_overlay.clear()
         self.refresh()
 
-    def cycle_bonus(self, index: int) -> None:
-        enc = engine.encounter_by_id(self.state.get("encounter"))
-        labels = enc.get("bonus") or []
-        if not labels:
-            return
-        slots = [dict(s) for s in self.state.get("slots", [])]
-        if 0 <= index < len(slots):
-            slots[index]["bonus"] = (int(slots[index].get("bonus", 0)) + 1) % (len(labels) + 1)
-            self.state = {**self.state, "slots": slots}
-            self.refresh()
-
     def set_having(self, on: bool) -> None:
         self.state = {**self.state, "having": bool(on)}
         self.panel_step = None
@@ -6735,14 +6562,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.add_pick(int(aug_id), notify=False, source="manual")
 
     def jump_step(self, key: str) -> None:
-        """Legacy navigation helper: champion → picker, encounter → ⚙ 설정, offers → main."""
+        """Legacy navigation helper: champion → picker, offers → main."""
         if not self.isVisible():
             self.toggle_manual()
         st = self.state
-        if key == "encounter":
-            self.set_state(engine.empty_state(champion=st.get("champion"), build=st.get("build")), panel_step="encounter")
-            self.show_page(1)
-        elif key == "champion":
+        if key == "champion":
             self.open_champion_picker()
         elif key == "offers":
             self.panel_step = "offers"
@@ -6754,9 +6578,8 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.refresh()
 
     def new_game(self) -> None:
-        """F10: 이번 판(증강 선택)만 초기화. 조우자·챔피언은 유지 (same reset as game end)."""
+        """F10: 이번 판(증강 선택)만 초기화. 챔피언은 유지 (same reset as game end)."""
         st = engine.empty_state(
-            encounter=self.state.get("encounter"),
             champion=self.state.get("champion"),
             build=self.state.get("build"),
         )
@@ -6773,7 +6596,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._note = None
         self.last_detection = None
         self.card_overlay.clear()
-        self.set_state(engine.empty_state(), panel_step="encounter")
+        self.set_state(engine.empty_state())
 
     def _on_item_icon(self, _iid: int) -> None:
         QTimer.singleShot(0, self._render_build_icons)
@@ -7016,9 +6839,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             # positions + sizes of both overlays survive a restart
             "control_rect": {"x": int(g.x()), "y": int(g.y()), "w": int(g.width()), "h": saved_h},
             "item_bar_rect": {"x": int(ib.x()), "y": int(ib.y()), "w": int(ib.width()), "h": int(ib.height())},
-            # layout generation of the item bar: 2 = compact left-aligned slots
-            # (24px) + right-side alternatives; older saved rects migrate once
-            "item_bar_layout": 2,
+            # layout generation of the item bar: 3 = fixed 33px slots with the
+            # same 5px padding on all four sides and no order-number badges
+            "item_bar_layout": 3,
         })
         pos = self.item_bar.relative_pos()
         if pos:

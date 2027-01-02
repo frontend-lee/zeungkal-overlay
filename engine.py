@@ -75,119 +75,11 @@ EXCLUSIVE_GROUP_NAMES: list[str] = [
     "Annul", "Blight", "Fatality", "Hydra", "Immolate", "Lifeline", "Manaflow", "Spellblade",
 ]
 
-# Headliners ("encounters"). `rule` is the tiny badge text, `bonus` the
-# sticker labels cycled by the bonus button (HEARTSTEEL / Debonair).
-ENCOUNTERS: list[dict[str, Any]] = [
-    {
-        "id": "maestro",
-        "name": "마에스트로 진",
-        "effect": "증강 4개 중 하나를 고른다",
-        "rule": "증강 4장",
-        "offers": 4,
-        "color": "205 45 60",
-    },
-    {
-        "id": "commandline",
-        "name": "커맨드 라인",
-        "effect": "프로젝트 · 첫 리롤은 한 등급 위로",
-        "rule": "첫 리롤 등급 상승",
-        "hacked": True,
-        "color": "240 90 50",
-    },
-    {
-        "id": "kda",
-        "name": "K/DA",
-        "effect": "포토카드 4장을 모으면 증강 추가",
-        "rule": "증강 +1",
-        "rounds": 5,
-        "color": "225 60 120",
-    },
-    {
-        "id": "worlds",
-        "name": "열혈 팬",
-        "effect": "21레벨에 증강 추가",
-        "rule": "증강 +1",
-        "rounds": 5,
-        "color": "60 145 230",
-    },
-    {
-        "id": "heartsteel",
-        "name": "HEARTSTEEL",
-        "effect": "스티커 붙은 증강은 추가 효과",
-        "rule": "스티커",
-        "bonus": ["스티커"],
-        "color": "190 205 70",
-    },
-    {
-        "id": "debonair",
-        "name": "연미복",
-        "effect": "증강마다 추가 골드",
-        "rule": "추가 골드",
-        "bonus": ["200골드", "350골드", "500골드", "750골드"],
-        "color": "110 195 50",
-    },
-    {
-        "id": "pentakill",
-        "name": "펜타킬",
-        "effect": "스킬 하나를 강화",
-        "color": "205 165 85",
-    },
-    {
-        "id": "truedamage",
-        "name": "True Damage",
-        "effect": "다중 킬·포탑으로 모루 획득",
-        "color": "20 200 185",
-    },
-    {
-        "id": "disco",
-        "name": "우주 그루브",
-        "effect": "무대에서 춤추면 1,000골드",
-        "color": "165 110 255",
-    },
-    {
-        "id": "arcade",
-        "name": "비트 러시",
-        "effect": "토큰 4개로 부활",
-        "color": "255 95 180",
-    },
-    {
-        "id": "cafecuties",
-        "name": "귀염둥이 카페",
-        "effect": "체력 유물 강화",
-        "color": "255 150 195",
-    },
-    {
-        "id": "bees",
-        "name": "꿀벌 유랑단",
-        "effect": "꿀은 줍고 벌은 피하기",
-        "color": "245 180 50",
-    },
-    {
-        "id": "lailusion",
-        "name": "망자의 환영",
-        "effect": "죽은 아군의 양초가 보호막",
-        "color": "140 110 255",
-    },
-]
-
-NO_ENCOUNTER: dict[str, Any] = {
-    "id": "none",
-    "name": "모르겠어요",
-    "effect": "보통 규칙으로",
-    "color": "110 120 140",
-}
-
-_ENCOUNTER_BY_ID = {e["id"]: e for e in ENCOUNTERS}
-_ENCOUNTER_BY_ID[NO_ENCOUNTER["id"]] = NO_ENCOUNTER
-
-
-def encounter_by_id(encounter_id: Optional[str]) -> dict[str, Any]:
-    """Return the encounter definition (falls back to '모르겠어요' / none)."""
-    return _ENCOUNTER_BY_ID.get(encounter_id or "none", NO_ENCOUNTER)
-
-
-def encounter_list() -> list[dict[str, Any]]:
-    return [*ENCOUNTERS, NO_ENCOUNTER]
+# Auto mode is the only mode: the screen itself is the source of truth.
+# Standard rules — offers of up to 3 cards, 4 augment rounds — while detected
+# rows of 3 or 4 cards are accepted as-is and the round count follows the picks.
+STANDARD_OFFERS = 3
+ROUND_COUNT = 4
 
 
 def rarity_label(rarity: int) -> str:
@@ -583,16 +475,14 @@ def score_cards(
     picked: Iterable[int],
     tiers: list[list[int]],
     synergy: dict[int, list[list[int]]],
-    bonus: Optional[dict[int, int]] = None,
 ) -> list[dict[str, Any]]:
     """Score offered augments and sort them exactly like the site does.
 
-    Sort order: (score asc, bonus desc, raw asc, tier-list index asc).
+    Sort order: (score asc, raw asc, tier-list index asc).
     `score` is 0..4 (0=S .. 4=D); augments that are not in the champion's tier
     list get score 5, tier None and raw Infinity.
     """
     picks = [int(p) for p in picked]
-    bonus = bonus or {}
     flat: list[int] = []
     for row in tiers:
         for x in row:
@@ -652,7 +542,6 @@ def score_cards(
     def _key(e: dict[str, Any]):
         return (
             e["score"],
-            -int(bonus.get(e["id"], 0)),
             e["raw"],
             pos.get(e["id"], math.inf),
         )
@@ -672,14 +561,11 @@ def verdict(
     tiers: list[list[int]],
     synergy: dict[int, list[list[int]]],
     pool: Iterable[int],
-    upgrade: bool = False,
 ) -> dict[str, Any]:
     """Decide `take` (one augment id) or `reroll` (list of augment ids).
 
-    `slots`: [{id, left, rarity, bonus?}] – the offered cards.
+    `slots`: [{id, left, rarity}] – the offered cards.
     `pool` : augment ids that could show up after a reroll (listed, same rarity).
-    `upgrade`: True when the next reroll is guaranteed one rarity higher
-               (PROJECT / 커맨드 라인, first reroll only).
     """
     picks = [int(p) for p in picked]
     slots = [
@@ -687,12 +573,10 @@ def verdict(
             "id": int(s["id"]),
             "left": int(s.get("left", 0)),
             "rarity": int(s.get("rarity", 0)),
-            "bonus": int(s.get("bonus", 0)),
         }
         for s in slots
     ]
-    bonus = {s["id"]: 10 * s["rarity"] + s["bonus"] for s in slots}
-    ranked = score_cards([s["id"] for s in slots], picks, tiers, synergy, bonus)
+    ranked = score_cards([s["id"] for s in slots], picks, tiers, synergy)
 
     taken = set(picks) | {s["id"] for s in slots}
     pool_scores = [
@@ -706,8 +590,6 @@ def verdict(
     left_map = {s["id"]: s["left"] for s in slots}
     rerollable = [e for e in ranked[1:] if left_map.get(e["id"], 0) > 0]
 
-    if upgrade and rerollable:
-        return {**meta, "take": None, "reroll": [rerollable[-1]["id"]]}
     if better == 0:
         return {**meta, "take": top["id"], "reroll": []}
     if rerollable:
@@ -1005,12 +887,11 @@ def build_for_picks(
 
 def empty_state(**kw: Any) -> dict[str, Any]:
     s: dict[str, Any] = {
-        "encounter": None,
         "champion": None,
         "build": None,
         "picks": [],
         "rarity": 0,
-        "slots": [],          # [{id, left, bonus}]
+        "slots": [],          # [{id, left}]
         "rerolled_slots": [], # [bool] per slot: this slot was already rerolled
         "replacing": None,    # slot index being rerolled
         "rerolls": 0,
@@ -1019,25 +900,6 @@ def empty_state(**kw: Any) -> dict[str, Any]:
     }
     s.update(kw)
     return s
-
-
-def encounter_rules(encounter: dict[str, Any]) -> tuple[int, int, bool]:
-    """(offers X, rounds Z, hacked)"""
-    return int(encounter.get("offers", 3)), int(encounter.get("rounds", 4)), bool(encounter.get("hacked"))
-
-
-def is_auto_encounter(state: dict[str, Any]) -> bool:
-    """Default encounter (`none` / unset) → auto mode.
-
-    In auto mode the overlay never asks the player to pick an encounter: the
-    screen itself is the source of truth.  Whichever row shows up (3 cards, 4
-    cards) becomes the offer, the actual card rarities drive the next-reroll
-    rarity (so PROJECT's first-reroll upgrade needs no manual choice), and the
-    round count follows the picks already taken instead of locking out at Z.
-    Explicitly chosen encounters keep their strict `encounter_rules`.
-    """
-    eid = state.get("encounter")
-    return (not eid) or str(eid) == NO_ENCOUNTER["id"]
 
 
 def state_rarity(store: DataStore, state: dict[str, Any]) -> int:
@@ -1081,25 +943,17 @@ def slot_reroll_flags(state: dict[str, Any]) -> list[bool]:
 
 
 def current_step(store: DataStore, state: dict[str, Any]) -> str:
-    enc = encounter_by_id(state.get("encounter"))
-    X, Z, _ = encounter_rules(enc)
+    """Auto mode: the screen is the source of truth.
+
+    Any non-empty detected row (3 or 4 cards) is judged as-is and picks never
+    lock the round counter — keep recommending past the 4th round.
+    """
     ch = store.champion(state.get("champion"))
-    if not state.get("encounter"):
-        return "encounter"
     if not ch:
         return "champion"
     if state.get("having"):
         return "have"
-    if is_auto_encounter(state):
-        # auto: any non-empty detected row (3 or 4 cards) is judged as-is and
-        # picks never lock the round counter — keep recommending past round Z
-        if state.get("replacing") is not None or not (state.get("slots") or []):
-            return "offers"
-        return "verdict"
-    if len(state.get("picks", [])) >= Z:
-        return "done"
-    # no rarity gate: a missing grade goes straight to the unified 증강 offers
-    if state.get("replacing") is not None or len(state.get("slots", [])) < X:
+    if state.get("replacing") is not None or not (state.get("slots") or []):
         return "offers"
     return "verdict"
 
@@ -1441,22 +1295,17 @@ def build_shop_item_set(
 
 def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
     """Everything the overlay needs to draw the current screen."""
-    enc = encounter_by_id(state.get("encounter"))
-    X, Z, hacked = encounter_rules(enc)
-    auto = is_auto_encounter(state)
+    X = STANDARD_OFFERS
+    Z = ROUND_COUNT
     step = current_step(store, state)
     ch = store.champion(state.get("champion"))
     picks = [int(p) for p in state.get("picks", [])]
     slots = state.get("slots", []) or []
     rarity = state_rarity(store, state)
-    rerolls = int(state.get("rerolls", 0) or 0)
     build_type = state.get("build")
-    upgrade = hacked and rerolls == 0
-    picks_done = max(0, Z - len(picks)) <= 1  # cannot add "already have" at the last round
 
     view: dict[str, Any] = {
         "step": step,
-        "encounter": enc,
         "offers": X,
         "rounds": Z,
         "champion": {"id": ch["id"], "name": ch["name"]} if ch else None,
@@ -1464,7 +1313,6 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
         "build_options": [],
         "rarity": rarity,
         "rarity_label": rarity_label(rarity),
-        "upgrade": upgrade,
         "picks": [
             {
                 "id": p,
@@ -1499,11 +1347,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
             "weapon_hint": rec_view["weapon_hint"],
         }
 
-    if step == "encounter":
-        view["headline"] = "이번 판 조우자는?"
-        return view
     if step == "champion":
-        view["headline"] = enc["name"]
         view["subline"] = "내 챔피언은?"
         return view
     if step == "have":
@@ -1532,7 +1376,7 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
 
     if step == "offers":
         replacing = state.get("replacing")
-        eff = rarity + 1 if (replacing is not None and (upgrade or state.get("golden"))) else rarity
+        eff = rarity + 1 if (replacing is not None and state.get("golden")) else rarity
         if replacing is None:
             view["headline"] = f"나온 증강 {X}개를 눌러 주세요"
         else:
@@ -1543,33 +1387,18 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
         view["show_have_button"] = len(picks) < Z - 1
         return view
 
-    if step == "done":
-        builds = build_for_picks(ch, picks, build_type)
-        mb = _build_view(store, builds)
-        if build_type:
-            label = f"{BUILD_TYPE_LABELS.get(build_type, build_type)} 추천 빌드"
-        elif any(str(p) in (ch.get("with") or {}) for p in picks):
-            label = "고른 증강에 맞는 추천 코어 아이템"
-        else:
-            label = "챔피언 기본 빌드"
-        view["main_build"] = {"title": label, **mb}
-        view["headline"] = "증강 완성!"
-        view["subline"] = ch["name"]
-        return view
-
     # ---- verdict ----
     slot_objs = [
         {
             "id": int(s["id"]),
             "left": int(s.get("left", 0)),
-            "bonus": int(s.get("bonus", 0)),
             "rarity": store.rarity_of(int(s["id"])) or rarity,
         }
         for s in slots
     ]
-    pool_rarity = rarity + 1 if upgrade else rarity
+    pool_rarity = rarity
     pool = store.pool_for_rarity(pool_rarity)
-    v = verdict(slot_objs, picks, tiers, synergy, pool, upgrade=upgrade)
+    v = verdict(slot_objs, picks, tiers, synergy, pool)
     reroll_flags = slot_reroll_flags(state)
     no_rerolls_left = not any(s["left"] > 0 for s in slot_objs)
     view["offers_rarity"] = pool_rarity
@@ -1587,27 +1416,21 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
     take = v["take"]
     reroll = v["reroll"]
     names = lambda ids: " · ".join(store.augment_name(i) for i in ids)  # noqa: E731
-    eff_label = rarity_label(rarity + 1 if upgrade else rarity)
+    eff_label = rarity_label(rarity)
     if take is not None:
         view["headline"] = f"{names([take])} 고르세요!"
     elif len(reroll) == 1 and reroll[0] == top_id:
         view["headline"] = "이것도 리롤해 보세요"
-    elif upgrade:
-        view["headline"] = f"{names(reroll)} 먼저 리롤!"
     else:
         view["headline"] = f"{names([top_id])} 남기고 리롤!"
     if take is None:
-        if upgrade:
-            view["subline"] = f"첫 리롤은 {eff_label} 증강이 나와요"
-        else:
-            view["subline"] = f"티어가 더 높은 {eff_label} 증강: {v['total']}개 중 {v['better']}개"
+        view["subline"] = f"티어가 더 높은 {eff_label} 증강: {v['total']}개 중 {v['better']}개"
     elif no_rerolls_left:
         view["subline"] = "더 이상 리롤할 수 없어요"
     else:
         view["subline"] = None
 
     rounds_left = max(0, Z - len(picks) - 1)
-    bonus_labels = enc.get("bonus") or []
     cards = []
     for idx, s in enumerate(slot_objs):
         sid = s["id"]
@@ -1713,14 +1536,9 @@ def compute_view(store: DataStore, state: dict[str, Any]) -> dict[str, Any]:
                 "action_label": action_label,
                 "rerolled": bool((idx < len(reroll_flags) and reroll_flags[idx]) or s["left"] <= 0),
                 "left": s["left"],
-                "bonus": s["bonus"],
-                "bonus_label": bonus_labels[s["bonus"] - 1] if bonus_labels and 0 < s["bonus"] <= len(bonus_labels) else None,
-                "has_bonus_button": bool(bonus_labels),
-                "bonus_rule": enc.get("rule", ""),
                 "build_label": b_label,
                 "build": b_view["builds"],
                 "weapon_hint": b_view["weapon_hint"],
-                "upgrade_note": upgrade and s["left"] > 0,
             }
         )
     view["cards"] = cards
@@ -1756,8 +1574,6 @@ def default_slot_left(picks: list[int]) -> int:
 
 def pick_offer_augment(store: DataStore, state: dict[str, Any], aug_id: int) -> dict[str, Any]:
     """User selected an augment in the offer/reroll picker."""
-    enc = encounter_by_id(state.get("encounter"))
-    X, Z, _ = encounter_rules(enc)
     st = {
         **state,
         "picks": list(state.get("picks", [])),
@@ -1766,15 +1582,15 @@ def pick_offer_augment(store: DataStore, state: dict[str, Any], aug_id: int) -> 
     }
     aug_id = int(aug_id)
     if st.get("replacing") is None:
-        if len(st["slots"]) >= X:
+        if len(st["slots"]) >= STANDARD_OFFERS:
             return st
-        st["slots"].append({"id": aug_id, "left": default_slot_left(st["picks"]), "bonus": 0})
+        st["slots"].append({"id": aug_id, "left": default_slot_left(st["picks"])})
         st["rerolled_slots"].append(False)
     else:
         idx = int(st["replacing"])
         if 0 <= idx < len(st["slots"]):
             old = st["slots"][idx]
-            st["slots"][idx] = {"id": aug_id, "left": max(0, int(old.get("left", 0)) - 1), "bonus": 0}
+            st["slots"][idx] = {"id": aug_id, "left": max(0, int(old.get("left", 0)) - 1)}
             if idx < len(st["rerolled_slots"]):
                 st["rerolled_slots"][idx] = True
         st["replacing"] = None
@@ -1785,15 +1601,10 @@ def pick_offer_augment(store: DataStore, state: dict[str, Any], aug_id: int) -> 
 
 def take_card(store: DataStore, state: dict[str, Any], aug_id: int) -> dict[str, Any]:
     """`이걸로 골랐어요`: add the card to picks and reset the offer."""
-    enc = encounter_by_id(state.get("encounter"))
-    X, Z, _ = encounter_rules(enc)
     if aug_id not in [int(s["id"]) for s in state.get("slots", [])]:
-        return state
-    if not is_auto_encounter(state) and len(state.get("picks", [])) >= Z:
         return state
     return {
         **empty_state(),
-        "encounter": state.get("encounter"),
         "champion": state.get("champion"),
         "build": state.get("build"),
         "picks": list(state.get("picks", [])) + [int(aug_id)],
@@ -1811,8 +1622,8 @@ def start_reroll(state: dict[str, Any], slot_index: int) -> dict[str, Any]:
 def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]) -> Optional[dict[str, Any]]:
     """Apply a screen-read set of 3-4 augment ids (ONNJ live-read behaviour).
 
-    Default (`none`/unset) encounters are auto: whatever row is on screen is
-    accepted whole — 3 cards or 4 cards, and any round count (picks past Z).
+    The screen is the source of truth: whatever row is on screen is accepted
+    whole — 3 cards or 4 cards, and any round count (picks past round 4).
 
     Also detects per-slot rerolls from the screen diff:
     * same set re-read/reordered → keep every slot's state (idempotent)
@@ -1823,21 +1634,14 @@ def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]
     Returns the new state or None when the detection does not fit the current
     state (e.g. containing an augment that was already picked).
     """
-    enc = encounter_by_id(state.get("encounter"))
-    X, Z, _ = encounter_rules(enc)
-    auto = is_auto_encounter(state)
     ch = store.champion(state.get("champion"))
     if not ch:
         return None
     ids = [int(i) for i in ids]
     picks = [int(p) for p in state.get("picks", [])]
-    # auto mode keeps recommending after Z picks (5th, 6th … offer) — an
-    # explicit encounter keeps its strict round limit
-    if not auto and len(picks) >= Z:
-        return None
     if any(i in picks for i in ids):
         return None
-    if len(ids) < X and all(any(i == int(s["id"]) for s in state.get("slots", [])) for i in ids):
+    if len(ids) < STANDARD_OFFERS and all(any(i == int(s["id"]) for s in state.get("slots", [])) for i in ids):
         return None
     old_slots = state.get("slots", []) or []
     old_ids = [int(s["id"]) for s in old_slots]
@@ -1857,7 +1661,6 @@ def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]
             new_slots.append({
                 "id": i,
                 "left": int(prev.get("left", 0)),
-                "bonus": int(prev.get("bonus", 0)),
             })
             new_flags.append(bool(flag_by_id.get(i, False)))
             continue
@@ -1871,17 +1674,16 @@ def apply_detected_cards(store: DataStore, state: dict[str, Any], ids: list[int]
                 prev_left = int(base.get("left", 0)) if base is not None else default_slot_left(picks)
                 left = max(0, prev_left - 1)
                 flag = True
-            new_slots.append({"id": i, "left": left, "bonus": 0})
+            new_slots.append({"id": i, "left": left})
             new_flags.append(flag)
         else:
             # first offer of this round (or a completely new round)
-            new_slots.append({"id": i, "left": default_slot_left(picks), "bonus": 0})
+            new_slots.append({"id": i, "left": default_slot_left(picks)})
             new_flags.append(False)
 
     reroll_event = partial and not same_set and any(o != n for o, n in zip(old_ids, ids))
     new_state = {
         **state,
-        "encounter": state.get("encounter") or "none",
         "picks": picks,
         "rarity": rarity,
         "slots": new_slots,
@@ -1900,16 +1702,14 @@ def random_draw(store: DataStore, state: dict[str, Any], rng=None) -> dict[str, 
     import random
 
     rng = rng or random
-    enc = encounter_by_id(state.get("encounter"))
-    X, Z, hacked = encounter_rules(enc)
+    X = STANDARD_OFFERS
     ch = store.champion(state.get("champion"))
     if not ch:
         return state
     rarity = int(state.get("rarity", 0))
     rerolls = int(state.get("rerolls", 0))
     replacing = state.get("replacing")
-    upgrade = hacked and rerolls == 0
-    eff = rarity + 1 if (replacing is not None and (upgrade or state.get("golden"))) else rarity
+    eff = rarity + 1 if (replacing is not None and state.get("golden")) else rarity
     taken = set(int(p) for p in state.get("picks", [])) | {int(s["id"]) for s in state.get("slots", [])}
     pool = [int(a["id"]) for a in store.listed_augments if int(a.get("rarity", 0)) == eff and int(a["id"]) not in taken]
     tier = store.tier_set(ch)
@@ -1939,10 +1739,10 @@ if __name__ == "__main__":
     store = DataStore.load()
     print(f"data version {store.version}, champions {len(store.champions)}, augments {len(store.augments)} (listed {len(store.listed_augments)})")
     garen = store.champion("Garen")
-    state = empty_state(encounter="none", champion="Garen", rarity=2)
+    state = empty_state(champion="Garen", rarity=2)
     slots = [940, 2100]  # placeholder ids replaced below
     pool = store.pool_for_rarity(2)
-    slots = [{"id": pool[0], "left": 1, "bonus": 0}, {"id": pool[1], "left": 1, "bonus": 0}, {"id": pool[2], "left": 1, "bonus": 0}]
+    slots = [{"id": pool[0], "left": 1}, {"id": pool[1], "left": 1}, {"id": pool[2], "left": 1}]
     st = {**state, "slots": slots}
     view = compute_view(store, st)
     print("headline:", view["headline"])

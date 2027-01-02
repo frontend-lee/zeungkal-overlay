@@ -109,26 +109,25 @@ class SingleViewAndTopicTests(unittest.TestCase):
         self.assertIsNotNone(main_inner.findChild(overlay.WaitingView))
         self.assertIsNotNone(main_inner.findChild(overlay.InGameView))
         self.assertTrue(w.champ_picker.isHidden())
-        # ⚙ 설정 has 조우자 (2 columns), 모니터 설정, onnj.gg 최신 데이터 가져오기
+        # ⚙ 설정 has 모니터 설정 + onnj.gg 최신 데이터 가져오기 (+ 최근 인식 상태), no 조우자
         settings = w.page_stack.widget(1).widget()
         self.assertEqual(w.current_page, 0)
-        self.assertIsInstance(w.enc_grid, QGridLayout)
-        self.assertEqual(w.enc_grid.columnCount(), 2)
-        self.assertEqual(len(w.enc_buttons), len(overlay.engine.encounter_list()))
+        for gone in ("enc_grid", "enc_buttons", "enc_note", "choose_encounter"):
+            self.assertFalse(hasattr(w, gone), gone)
         buttons = settings.findChildren(QPushButton)
-        for b in w.enc_buttons.values():
-            self.assertIn(b, buttons)
         self.assertIn(w.btn_sync, buttons)
         self.assertEqual(w.btn_sync.text(), "onnj.gg 최신 데이터 가져오기")
         self.assertIn(w.monitor_combo, settings.findChildren(type(w.monitor_combo)))
         labels = [l.text() for l in settings.findChildren(QLabel)]
-        self.assertIn("조우자", labels)
+        self.assertNotIn("조우자", labels)
         self.assertIn("모니터 설정", labels)
+        self.assertIn("최근 인식: 대기 중", labels)
         # ⚙ toggles 설정 and back to the single main view
         w.btn_settings.click()
         self._pump()
         self.assertEqual(w.current_page, 1)
-        self.assertTrue(w.enc_buttons["none"].isVisible())
+        self.assertTrue(w.btn_sync.isVisible())
+        self.assertTrue(w.detect_status_label.isVisible())
         w.btn_settings.click()
         self._pump()
         self.assertEqual(w.current_page, 0)
@@ -173,7 +172,6 @@ class SingleViewAndTopicTests(unittest.TestCase):
     def test_game_start_resets_previous_round_and_shows_hud(self):
         from tests.test_overlay_smoke import _fake_detection
         w = self._window()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         pool = [int(x) for x in self.store.pool_for_rarity(2)]
         # simulate leftovers of a previous round
@@ -507,8 +505,8 @@ class SingleViewAndTopicTests(unittest.TestCase):
         bar = w.item_bar
         # the mini bar has no direction buttons at all
         self.assertEqual(bar.direction_buttons_state(), [])
-        self.assertEqual(bar._pad(), 0)
-        self.assertEqual(bar.height(), bar.SLOT)
+        self.assertEqual(bar._pad(), 5)
+        self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         w.in_game = True
         w._render_main_view()
         self._pump()
@@ -530,42 +528,44 @@ class SingleViewAndTopicTests(unittest.TestCase):
         self._pump()
         bar = w.item_bar
         self.assertEqual(bar.direction_buttons_state(), [])
-        self.assertEqual(bar._pad(), 0)
-        self.assertEqual(bar.height(), bar.SLOT)
-        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP)
-        self.assertEqual(bar._metrics()["pad_x"], 0.0)
-        self.assertEqual(bar._slot_rect(0).top(), 0.0)
-        self.assertEqual(bar._slot_rect(0).left(), 0.0)
-        self.assertEqual(bar._slot_rect(5).bottom(), float(bar.height()))
-        self.assertEqual(bar._slot_rect(5).right(), float(bar.width()))
-        self.assertEqual(bar._min_size(), (int(round(bar.width() * bar.MIN_SCALE)),
-                                           int(round(bar.height() * bar.MIN_SCALE))))
-        # a legacy padded saved rect (171x40) is not pinned — it re-fits tightly
+        self.assertEqual(bar._pad(), 5)
+        self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
+        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar._metrics()["pad_x"], 5.0)
+        self.assertEqual(bar._slot_rect(0).top(), float(bar.PAD))
+        self.assertEqual(bar._slot_rect(0).left(), float(bar.PAD))
+        self.assertEqual(bar._slot_rect(5).bottom(), float(bar.height() - bar.PAD))
+        self.assertEqual(bar._slot_rect(5).right(), float(bar.width() - bar.PAD))
+        # fixed size: min == max == the locked 6-slot size (cannot shrink)
+        self.assertEqual(bar._min_size(), (228, 43))
+        self.assertEqual((bar.minimumWidth(), bar.minimumHeight()), (228, 43))
+        self.assertEqual((bar.maximumWidth(), bar.maximumHeight()), (228, 43))
+        # an old padded saved rect (171x40) is not pinned — it comes back at the
+        # fixed size with the bottom edge kept
         bar2 = overlay.ItemBarWindow(None)
         bar2.set_build([{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)],
                        6, owned_ids=set(), directions=[], selected="", auto="")
         bar2.place(QRect(0, 0, 1920, 1080), 1.0, None,
                    saved_rect={"x": 300, "y": 600, "w": 171, "h": 40})
-        self.assertEqual((bar2.width(), bar2.height()), (159, 24))
+        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
         self.assertEqual(bar2.y() + bar2.height(), 640)      # bottom edge kept
-        self.assertFalse(bar2._user_resized)
         # direction lists passed for a multi-build champion are ignored: the mini
-        # bar stays a tight icon band (buttons live only in InGameView)
-        bar2._user_resized = False
+        # bar stays a fixed 6-slot icon band (buttons live only in InGameView)
         bar2.set_build([{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)],
                        6, owned_ids=set(),
                        directions=[{"id": "default", "label": "기본", "auto": True},
                                    {"id": "tank", "label": "탱커", "auto": False}],
                        selected="default", auto="default")
-        self.assertEqual(bar2._pad(), 0)
+        self.assertEqual(bar2._pad(), 5)
         self.assertEqual(bar2.direction_buttons_state(), [])
-        self.assertEqual(bar2.height(), bar2.SLOT)
-        self.assertEqual(bar2._slot_rect(0).top(), 0.0)
+        self.assertEqual(bar2.height(), bar2.SLOT + 2 * bar2.PAD)
+        self.assertEqual(bar2._slot_rect(0).top(), float(bar2.PAD))
         for i in range(6):
             r = bar2._slot_rect(i)
-            self.assertGreaterEqual(r.left(), 0.0)
-            self.assertLessEqual(r.right(), bar2.width() + 0.01)
-            self.assertLessEqual(r.bottom(), bar2.height() + 0.01)
+            self.assertEqual(r.left(), float(bar2.PAD) + i * (bar2.SLOT + bar2.GAP))
+            self.assertLessEqual(r.right(), bar2.width() - bar2.PAD + 0.01)
+            self.assertLessEqual(r.bottom(), bar2.height() - bar2.PAD + 0.01)
 
     # --------------------------------------------- no empty states / no arrows
     def test_no_empty_state_text_and_no_arrow_glyphs(self):
@@ -778,7 +778,6 @@ class SingleViewAndTopicTests(unittest.TestCase):
     def test_unresolved_minus_one_card_still_shows_card_overlay_fallback(self):
         from tests.test_overlay_smoke import _fake_detection
         w = self._window()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
         pool = [int(x) for x in self.store.pool_for_rarity(2)]

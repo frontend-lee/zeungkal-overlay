@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """Offscreen tests for the slim UI round:
 
-  * page 1 exposes ONLY the 3 manual menus (조우자 / 챔피언 / 증강), the old
-    `이미 고른 증강` section + `설정·도구` section + 랜덤 뽑기 are gone
+  * the single main view exposes the manual menus (챔피언 / 증강) only — 조우자
+    selection is gone; the old `이미 고른 증강` section + `설정·도구` section +
+    랜덤 뽑기 are gone
   * selected-augment chips (individual remove + 전체 초기화) and the ONE unified
     search box live together inside the 증강 menu
   * tiny ⚙ button opens the hidden 설정 page (모니터 설정 + onnj.gg 최신 데이터
     가져오기) and closes it back to the previous page; `상점 세트 반영` is gone
     from the panel AND the tray menu
-  * ControlWindow / ItemBarWindow minimum sizes: default width never clips the
-    top-bar right buttons; drag-resize stops at the real content minimum
+  * ControlWindow minimum size: default width never clips the top-bar right
+    buttons; drag-resize stops at the real content minimum. ItemBarWindow is
+    locked to its fixed 33px-icon size (228×43, same 5px padding on all sides)
   * font sharpness: Malgun Gothic first, full hinting + quality antialiasing,
     integer pixel sizes, brighter dim text, pixel-aligned text rects
   * ChampionIconStore / ItemIconStore: ThreadPoolExecutor parallel downloads,
@@ -325,7 +327,7 @@ class SlimUiRoundTests(unittest.TestCase):
                 out.append(x.toolTip() or "")
         return out
 
-    # -- single main view: no tabs, only ⚙ 설정 for encounter/monitor/data -----
+    # -- single main view: no tabs, only ⚙ 설정 for monitor/data ------------
     def test_single_main_view_and_settings_contents(self):
         w = self._window()
         # the old manual panel and its step chips are gone
@@ -356,24 +358,21 @@ class SlimUiRoundTests(unittest.TestCase):
         self.assertNotIn("F6", hot)
         self.assertNotIn("F8", hot)
         self.assertNotIn("F9", hot)
-        # the main page has no combo box; 설정 holds 조우자 + 모니터 + onnj.gg sync
+        # the main page has no combo box; 설정 holds 모니터 + onnj.gg sync (no 조우자)
         from PySide6.QtWidgets import QComboBox, QPushButton
         self.assertEqual(main_inner.findChildren(QComboBox), [])
         settings = w.page_stack.widget(1).widget()
         self.assertIn(w.monitor_combo, settings.findChildren(QComboBox))
         self.assertIn(w.btn_sync, settings.findChildren(QPushButton))
-        self.assertEqual(len(w.enc_buttons), len(overlay.engine.encounter_list()))
-        for b in w.enc_buttons.values():
-            self.assertIn(b, settings.findChildren(QPushButton))
-        self.assertEqual(w.enc_grid.columnCount(), 2)
+        for gone in ("enc_buttons", "enc_grid", "enc_note", "choose_encounter"):
+            self.assertFalse(hasattr(w, gone), gone)
         labels = [l.text() for l in settings.findChildren(QLabel)]
-        self.assertIn("조우자", labels)
+        self.assertNotIn("조우자", labels)
         self.assertIn("모니터 설정", labels)
 
     # -- 증강 editing lives in the main view: chips + clear + ONE search -------
     def test_augment_editing_has_pick_chips_clear_and_single_search(self):
         w = self._window()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
         ing = w.ingame_view
@@ -419,17 +418,15 @@ class SlimUiRoundTests(unittest.TestCase):
         self.assertIsNot(w.page_stack.currentWidget(), w.page_stack.widget(1))
         self.assertFalse(w.btn_sync.isVisible())
         self.assertFalse(w.monitor_combo.isVisible())
-        # the settings page holds: 조우자 + monitor setting + onnj.gg latest data
+        # the settings page holds: monitor setting + onnj.gg latest data
         self.assertEqual(w.btn_sync.text(), "onnj.gg 최신 데이터 가져오기")
         settings_page = w.page_stack.widget(1).widget()
         self.assertIsNotNone(settings_page.findChild(type(w.monitor_combo)))
         self.assertIn(w.monitor_combo, settings_page.findChildren(type(w.monitor_combo)))
         self.assertIn(w.btn_sync, settings_page.findChildren(QPushButton))
-        for b in w.enc_buttons.values():
-            self.assertIn(b, settings_page.findChildren(QPushButton))
         labels = [l.text() for l in settings_page.findChildren(QLabel)]
         self.assertIn("모니터 설정", labels)
-        self.assertIn("조우자", labels)
+        self.assertNotIn("조우자", labels)
         # click ⚙ → 설정 page visible; click again → back to the single main view
         w.btn_settings.click()
         self._pump()
@@ -438,7 +435,7 @@ class SlimUiRoundTests(unittest.TestCase):
         self.assertTrue(w.btn_settings.isChecked())
         self.assertTrue(w.btn_sync.isVisible())
         self.assertTrue(w.monitor_combo.isVisible())
-        self.assertTrue(w.enc_buttons["none"].isVisible())
+        self.assertTrue(w.detect_status_label.isVisible())
         w.btn_settings.click()
         self._pump()
         self.assertEqual(w.current_page, 0)
@@ -585,7 +582,7 @@ class SlimUiRoundTests(unittest.TestCase):
         self.assertGreaterEqual(w.height(), w.minimumHeight())
         self.assertEqual((w.x(), w.y()), (5, 5))
 
-    def test_item_bar_min_size_keeps_buttons_and_slots_intact(self):
+    def test_item_bar_fixed_min_size_keeps_slots_intact(self):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
         directions = [
@@ -607,28 +604,31 @@ class SlimUiRoundTests(unittest.TestCase):
                       selected="default", auto="default")
         design = bar._calc_size()
         self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
-        self.assertGreaterEqual(bar.minimumWidth(), int(design.width() * bar.MIN_SCALE) - 1)
-        self.assertGreaterEqual(bar.minimumHeight(), int(design.height() * bar.MIN_SCALE) - 1)
-        # user tries to drag the corner far below the minimum → stops at the minimum
+        # fixed size: minimum == maximum == the exact 6-slot content size
+        self.assertEqual((design.width(), design.height()), (228, 43))
+        self.assertEqual((bar.minimumWidth(), bar.minimumHeight()), (228, 43))
+        self.assertEqual((bar.maximumWidth(), bar.maximumHeight()), (228, 43))
+        # user tries to drag the corner far below the minimum → nothing changes
         bar._begin_edge_resize(Qt.RightEdge | Qt.BottomEdge,
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
         bar._apply_edge_resize(QPoint(bar.x() - 2000, bar.y() - 2000))
-        self.assertEqual((bar.width(), bar.height()), (bar.minimumWidth(), bar.minimumHeight()))
-        self.assertGreaterEqual(bar.minimumWidth(), 115)   # compact 6 slots at 75%, no padding
-        self.assertGreaterEqual(bar.minimumHeight(), 17)   # tight slot band at 75%
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar.minimumWidth(), 228)
+        self.assertEqual(bar.minimumHeight(), 43)
         # the mini bar has NO direction buttons — they live only in InGameView
         self.assertEqual(bar.direction_buttons_state(), [])
-        # at the minimum size nothing overflows the window
+        # symmetric 5px padding on all four sides; every slot is the fixed 33px tile
         for i in range(6):
             r = bar._slot_rect(i)
-            self.assertGreaterEqual(r.left(), 0.0)
-            self.assertLessEqual(r.right(), bar.width() + 0.01)
-            self.assertLessEqual(r.bottom(), bar.height() + 0.01)
-            self.assertGreater(r.width(), 10.0)
+            self.assertEqual(r.width(), 33.0)
+            self.assertEqual(r.height(), 33.0)
+            self.assertEqual(r.left(), float(bar.PAD) + i * (bar.SLOT + bar.GAP))
+            self.assertEqual(r.top(), float(bar.PAD))
+            self.assertLessEqual(r.right(), bar.width() - bar.PAD + 0.01)
+            self.assertLessEqual(r.bottom(), bar.height() - bar.PAD + 0.01)
         # a plain resize() below the minimum is ignored/clamped by Qt
         bar.resize(10, 10)
-        self.assertGreaterEqual(bar.width(), bar.minimumWidth())
-        self.assertGreaterEqual(bar.height(), bar.minimumHeight())
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
         bar.close()
 
 

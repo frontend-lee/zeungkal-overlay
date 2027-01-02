@@ -143,7 +143,6 @@ class OverlaySmokeTests(unittest.TestCase):
     def _verdict_garen(self, rarity=2):
         w = self.win
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         w.choose_rarity(rarity)
         w.random_draw()
@@ -154,9 +153,9 @@ class OverlaySmokeTests(unittest.TestCase):
     def test_01_full_manual_flow(self):
         w = self.win
         w.reset_all()
-        self.assertEqual(w.view["step"], "encounter")
-        w.choose_encounter("none")
         self.assertEqual(w.view["step"], "champion")
+        self.assertNotIn("encounter", w.state)
+        self.assertNotIn("encounter", w.view)
         w.choose_champion("Garen")
         # 등급 step removed → the champion goes straight to the 증강 (offers) step
         self.assertEqual(w.view["step"], "offers")
@@ -196,7 +195,6 @@ class OverlaySmokeTests(unittest.TestCase):
     def test_02_reroll_flow_ui(self):
         w = self.win
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         w.choose_rarity(2)
         w.random_draw()
@@ -214,25 +212,19 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.state["rerolls"], 1)
 
     # ------------------------------------------------------------------ 03
-    def test_03_project_upgrade_and_golden(self):
+    def test_03_golden_reroll_raises_offer_rarity(self):
         w = self.win
         w.reset_all()
-        w.choose_encounter("commandline")
         w.choose_champion("Garen")
         w.choose_rarity(2)
         w.random_draw()
-        self.assertTrue(w.view["upgrade"])
-        idx = next(c["index"] for c in w.view["cards"] if c["left"] > 0 and c["action"] == "reroll")
-        w.reroll(idx)
-        self.assertEqual(w.view["offers_rarity"], 3)   # first reroll goes up a rarity
-        self.assertTrue(w.view["upgrade"])              # automatic, no manual toggle
-        w.cancel_replace()
-        w.choose_rarity(2)
-        w.random_draw()
+        # no encounter-driven first-reroll upgrade any more
+        self.assertNotIn("upgrade", w.view)
         idx = next(c["index"] for c in w.view["cards"] if c["left"] > 0)
         w.reroll(idx)
+        self.assertEqual(w.view["offers_rarity"], 2)   # normal reroll keeps the rarity
         w.set_golden(True)
-        self.assertEqual(w.view["offers_rarity"], 3)
+        self.assertEqual(w.view["offers_rarity"], 3)   # golden toggle still bumps it
 
     # ------------------------------------------------------------------ 04
     def _garen_cards(self):
@@ -261,7 +253,7 @@ class OverlaySmokeTests(unittest.TestCase):
                 candidates.append(x)
             if len(candidates) == 3:
                 break
-        st = overlay.engine.empty_state(encounter="none", champion="Garen", rarity=rarity, picks=[p_id])
+        st = overlay.engine.empty_state(champion="Garen", rarity=rarity, picks=[p_id])
         for x in candidates:
             st = overlay.engine.pick_offer_augment(store, st, x)
         w.state = st
@@ -612,14 +604,17 @@ class OverlaySmokeTests(unittest.TestCase):
         bar = w.item_bar
         # the mini bar has NO direction buttons — they live only in InGameView
         self.assertEqual(bar.direction_buttons_state(), [])
-        self.assertEqual(bar._pad(), 0)
+        self.assertEqual(bar._pad(), 5)
         self.assertEqual(w.ingame_view.arch_buttons and [b.text() for b in w.ingame_view.arch_buttons],
                          [o["label"] for o in rec["options"]])
-        # 6 compact main slots (left aligned, zero padding) + right-side 대안 = champ names only
+        # 6 fixed-size main slots with the same 5px padding on every side + right-side 대안
         self.assertEqual(len(bar.items_state()), 6)
-        self.assertLessEqual(bar.SLOT, 25)
-        self.assertEqual(bar._slot_rect(0).left(), 0.0)
-        self.assertEqual(bar._slot_rect(0).top(), 0.0)
+        self.assertEqual(bar.SLOT, 33)
+        self.assertEqual(bar._slot_rect(0).left(), float(bar.PAD))
+        self.assertEqual(bar._slot_rect(0).top(), float(bar.PAD))
+        # right padding inside the pill is the same 5px after the 대안 column
+        last_right = max([bar._slot_rect(5).right()] + [a["text_rect"].right() for a in bar.alt_state()])
+        self.assertEqual(bar.width() - last_right, bar.PAD)
         self.assertTrue(bar.items_state()[0]["bought"])
         self.assertEqual(bar.items_state()[0]["id"], 3036)
         self.assertEqual(bar.tooltip_for_slot(0), "도미닉 경의 인사")
@@ -637,8 +632,8 @@ class OverlaySmokeTests(unittest.TestCase):
                 self.assertNotIn("높음", line)
             self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right())
             self.assertIn(a["reason"], bar.tooltip_for_alt(alts.index(a)))
-        # the bar height is just the slot band (stacked alt rows may make it taller)
-        self.assertEqual(bar.height(), max(bar.SLOT,
+        # the bar height is the padded slot band (stacked alt rows may make it taller)
+        self.assertEqual(bar.height(), 2 * bar.PAD + max(bar.SLOT,
                                             len(alts) * bar.SLOT + (len(alts) - 1) * bar.ALT_ROW_GAP))
 
         # user presses another archetype button (InGameView chip) → selection persists,
@@ -729,8 +724,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual([o["label"] for o in w.directions["options"]], ["기본", "치명타", "방관"])
         self.assertTrue(all("대응" not in o["label"] for o in w.directions["options"]))
         self.assertEqual(w.item_bar.alt_state(), [])
-        self.assertEqual(w.item_bar.height(), w.item_bar.SLOT)
-        self.assertEqual(w.item_bar.width(), 6 * w.item_bar.SLOT + 5 * w.item_bar.GAP)
+        self.assertEqual(w.item_bar.height(), w.item_bar.SLOT + 2 * w.item_bar.PAD)
+        self.assertEqual(w.item_bar.width(), 6 * w.item_bar.SLOT + 5 * w.item_bar.GAP + 2 * w.item_bar.PAD)
 
 
 
@@ -753,20 +748,20 @@ class OverlaySmokeTests(unittest.TestCase):
         bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
                       selected="default", auto="default")
         self.assertEqual(bar.items_state(), [
-            {"id": 6631, "name": "발걸음 분쇄기", "order": None, "dim": False, "bought": True},
-            {"id": 3046, "name": "유령 무희", "order": None, "dim": False, "bought": True},
-            {"id": 3036, "name": "도미닉 경의 인사", "order": 1, "dim": False, "bought": False},
-            {"id": 3031, "name": "무한의 대검", "order": 2, "dim": False, "bought": False},
-            {"id": 6676, "name": "징수의 총", "order": 3, "dim": False, "bought": False},
-            {"id": 3083, "name": "경계의 와드", "order": 4, "dim": False, "bought": False},
+            {"id": 6631, "name": "발걸음 분쇄기", "dim": False, "bought": True},
+            {"id": 3046, "name": "유령 무희", "dim": False, "bought": True},
+            {"id": 3036, "name": "도미닉 경의 인사", "dim": False, "bought": False},
+            {"id": 3031, "name": "무한의 대검", "dim": False, "bought": False},
+            {"id": 6676, "name": "징수의 총", "dim": False, "bought": False},
+            {"id": 3083, "name": "경계의 와드", "dim": False, "bought": False},
         ])
-        # the mini bar draws ONLY the 6-slotted item band — no direction buttons,
-        # no padding: it hugs the icons on all four sides
+        # the mini bar draws ONLY the fixed 6-slotted item band — no direction
+        # buttons, no order-number badges, and the same 5px padding on all sides
         for gone in ("hint_text", "hint_state", "pick_count", "lcu_status", "set_hint", "set_lcu_status"):
             self.assertFalse(hasattr(bar, gone), gone)
-        self.assertEqual(bar.height(), bar.SLOT)
-        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP)
-        self.assertEqual(bar._pad(), 0)
+        self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
+        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
+        self.assertEqual(bar._pad(), 5)
         self.assertEqual(bar.direction_buttons_state(), [])
         # clicking inside the bar never emits a direction (buttons live in InGameView)
         connected = []
@@ -807,18 +802,18 @@ class OverlaySmokeTests(unittest.TestCase):
         # bought items update live without rebuilding the bar
         bar.set_owned({3036})
         self.assertTrue(bar.items_state()[2]["bought"])
-        self.assertIsNone(bar.items_state()[2]["order"])
+        self.assertNotIn("order", bar.items_state()[2])
         # click-through flag
         bar.set_click_through(True)
         self.assertTrue(bool(bar.windowFlags() & Qt.WindowTransparentForInput))
         bar.set_click_through(False)
         self.assertFalse(bool(bar.windowFlags() & Qt.WindowTransparentForInput))
-        # paints without crash and puts pixels on the bar (slots)
+        # paints without crash and puts pixels on the bar (pill padding + slots)
         pm = QPixmap(bar._calc_size())
         pm.fill(Qt.transparent)
         bar.render(pm)
         img = pm.toImage()
-        self.assertGreater(img.pixelColor(4, 4).alpha(), 0)
+        self.assertGreater(img.pixelColor(2, bar.height() // 2).alpha(), 0)        # left padding (pill)
         self.assertGreater(img.pixelColor(bar.width() // 2, bar.height() // 2).alpha(), 0)
         self.assertGreater(img.pixelColor(bar.SLOT + 4, bar.SLOT // 2).alpha(), 0)
         bar.close()
@@ -828,7 +823,6 @@ class OverlaySmokeTests(unittest.TestCase):
         w = self.win
         store = w.store
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         pool = store.pool_for_rarity(2)
         ids = pool[:3]
@@ -1052,20 +1046,19 @@ class OverlaySmokeTests(unittest.TestCase):
                      "btn_capture", "btn_click", "btn_push", "main_build"):
             self.assertFalse(hasattr(w, gone), gone)
         self.assertIsNotNone(w.monitor_combo)   # lives on the hidden 설정 page
-        # ⚙ 설정 page holds 조우자 + 모니터 설정 + onnj.gg 최신 데이터 가져오기
+        # ⚙ 설정 page holds only 최근 인식 상태 + 모니터 설정 + onnj.gg 최신 데이터 가져오기
+        # (조우자 selection UI is gone)
         self.assertEqual(w.btn_sync.text(), "onnj.gg 최신 데이터 가져오기")
         self.assertGreaterEqual(w.monitor_combo.count(), 1)
         settings_page = w.page_stack.widget(1).widget()
         settings_buttons = settings_page.findChildren(QPushButton)
         self.assertIn(w.btn_sync, settings_buttons)
-        for eid, b in w.enc_buttons.items():
-            self.assertIn(b, settings_buttons, eid)
-        self.assertEqual(len(w.enc_buttons), len(overlay.engine.encounter_list()))
-        self.assertIsInstance(w.enc_grid, QGridLayout)
-        self.assertEqual(w.enc_grid.columnCount(), 2)
+        for gone in ("enc_buttons", "enc_grid", "enc_note", "enc_grid_widget", "choose_encounter"):
+            self.assertFalse(hasattr(w, gone), gone)
         labels = [l.text() for l in settings_page.findChildren(QLabel)]
-        self.assertIn("조우자", labels)
+        self.assertNotIn("조우자", labels)
         self.assertIn("모니터 설정", labels)
+        self.assertIn("최근 인식: 대기 중", labels)
         # old bottom texts are gone
         for gone in ("hotkey_label", "ocr_label", "lcu_label", "footer", "live_chip"):
             self.assertFalse(hasattr(w, gone), gone)
@@ -1079,7 +1072,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.page_stack.currentIndex(), 1)
         self.assertTrue(w.btn_settings.isChecked())
         self.assertTrue(w.btn_sync.isVisible())
-        self.assertTrue(w.enc_buttons["none"].isVisible())
+        self.assertTrue(w.detect_status_label.isVisible())
         w.btn_settings.click()
         self._pump()
         self.assertEqual(w.current_page, 0)
@@ -1157,7 +1150,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(bar.isVisible())
         # the mini item bar shows only the 6-slot band (no direction buttons)
         self.assertEqual(bar.direction_buttons_state(), [])
-        self.assertEqual(bar.height(), bar.SLOT)
+        self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         # direction buttons (기본/탱커/AP …) exist only in the large InGameView
         w.in_game = True
         w._render_main_view()
@@ -1245,7 +1238,6 @@ class OverlaySmokeTests(unittest.TestCase):
         from PySide6.QtWidgets import QLineEdit
         w = self.win
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
         # the old multi-step ManualPanel is gone; augment editing lives in the main view
@@ -1427,7 +1419,6 @@ class OverlaySmokeTests(unittest.TestCase):
         rarity = s.rarity_of(unranked) or 2
         others = [x for x in s.pool_for_rarity(rarity) if x not in (unranked, blank)][:2]
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         st = eng.empty_state(encounter="none", champion="Garen", rarity=rarity)
         for x in [unranked] + others:
@@ -1859,18 +1850,18 @@ class OverlaySmokeTests(unittest.TestCase):
         bar = w.item_bar
         self.assertEqual(bar.direction_buttons_state(), [])
         self.assertEqual(bar._layout_buttons(), [])
-        # no button row in the bar: the 6-slot band hugs the icons with ZERO padding
-        self.assertEqual(bar._pad(), 0)
-        self.assertEqual(bar._calc_size().height(), bar.SLOT)
-        self.assertEqual(bar._calc_size().width(), 6 * bar.SLOT + 5 * bar.GAP)
+        # no button row in the bar: the fixed 6-slot band has the same 5px padding everywhere
+        self.assertEqual(bar._pad(), 5)
+        self.assertEqual(bar._calc_size().height(), bar.SLOT + 2 * bar.PAD)
+        self.assertEqual(bar._calc_size().width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
         bar._user_resized = False
         w._update_item_bar()
         self._pump()
         self.assertEqual(bar.height(), bar._calc_size().height())
-        self.assertEqual(bar._slot_rect(0).left(), 0.0)
-        self.assertEqual(bar._slot_rect(0).top(), 0.0)
-        self.assertEqual(bar._slot_rect(5).right(), float(bar.width()))
-        self.assertEqual(bar._slot_rect(5).bottom(), float(bar.height()))
+        self.assertEqual(bar._slot_rect(0).left(), float(bar.PAD))
+        self.assertEqual(bar._slot_rect(0).top(), float(bar.PAD))
+        self.assertEqual(bar._slot_rect(5).right(), float(bar.width() - bar.PAD))
+        self.assertEqual(bar._slot_rect(5).bottom(), float(bar.height() - bar.PAD))
         self.assertEqual(len(bar.items_state()), 6)
         self.assertTrue(any(s["id"] is not None for s in bar.items_state()))
         # in-game view: no arch row / no `기본` label, 6-slot tree only
@@ -1895,7 +1886,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(labels[0], "기본")
         # the mini bar never draws direction buttons (only the large view does)
         self.assertEqual(w.item_bar.direction_buttons_state(), [])
-        self.assertEqual(w.item_bar.height(), w.item_bar.SLOT)
+        self.assertEqual(w.item_bar.height(), w.item_bar.SLOT + 2 * w.item_bar.PAD)
         self.assertEqual(w.item_bar.tooltip_for_button("default"), "")
         w.in_game = True
         w._render_main_view()
@@ -2000,7 +1991,6 @@ class OverlaySmokeTests(unittest.TestCase):
 
         # --- immediate clear: auto-pick / manual new game / game end ---
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
         det = _fake_detection(pool[:3], store=store)
@@ -2091,7 +2081,6 @@ class OverlaySmokeTests(unittest.TestCase):
             return det
 
         w.reset_all()
-        w.choose_encounter("none")
         w.choose_champion("Garen")
         self._pump()
 

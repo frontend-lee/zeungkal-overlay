@@ -101,21 +101,18 @@ class TempDataTests(unittest.TestCase):
         self.assertEqual({r["id"] for r in rows[:2]}, {7, 8})
 
     def test_sorting_tiebreakers(self):
-        # Same score (base C=3 for both 7 and 8, no synergy): bonus decides
-        rows = engine.score_cards([7, 8], [], self.tiers, self.synergy, bonus={7: 30, 8: 31})
-        self.assertEqual([r["id"] for r in rows], [8, 7])
-        # Same score and same bonus: raw equal; tier-list index decides (7 before 8)
-        rows = engine.score_cards([8, 7], [], self.tiers, self.synergy, bonus={7: 30, 8: 30})
+        # Same score and same raw: tier-list index decides (7 before 8)
+        rows = engine.score_cards([8, 7], [], self.tiers, self.synergy)
         self.assertEqual([r["id"] for r in rows], [7, 8])
         # raw tie-break: 5 (B, raw 2) vs 8 (C, raw 3)? scores differ. Construct raw tie:
         # 5 with pick 7 -> raw 3 score 3; 8 raw 3 score 3 -> tie on score & raw; 5 is earlier
         # in the flattened tier list so 5 wins.
-        rows = engine.score_cards([8, 5], [7], self.tiers, self.synergy, bonus={5: 0, 8: 0})
+        rows = engine.score_cards([8, 5], [7], self.tiers, self.synergy)
         self.assertEqual(rows[0]["id"], 5)
         self.assertEqual(rows[0]["raw"], 3)
         self.assertEqual(rows[1]["raw"], 3)
         # lower (better) score always first
-        rows = engine.score_cards([1, 9], [], self.tiers, self.synergy, bonus={9: 99})
+        rows = engine.score_cards([1, 9], [], self.tiers, self.synergy)
         self.assertEqual([r["id"] for r in rows], [1, 9])
 
     def test_verdict_take_best_when_nothing_better(self):
@@ -125,7 +122,7 @@ class TempDataTests(unittest.TestCase):
             {"id": 7, "left": 1, "rarity": 3, "bonus": 0},
             {"id": 9, "left": 1, "rarity": 3, "bonus": 0},
         ]
-        v = engine.verdict(slots, [], self.tiers, self.synergy, [2, 3, 4, 5, 6], upgrade=False)
+        v = engine.verdict(slots, [], self.tiers, self.synergy, [2, 3, 4, 5, 6])
         self.assertEqual(v["take"], 1)
         self.assertEqual(v["reroll"], [])
         self.assertEqual(v["better"], 0)
@@ -137,25 +134,11 @@ class TempDataTests(unittest.TestCase):
             {"id": 7, "left": 1, "rarity": 2, "bonus": 0},
             {"id": 9, "left": 1, "rarity": 2, "bonus": 0},
         ]
-        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 2, 3], upgrade=False)
+        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 2, 3])
         self.assertIsNone(v["take"])
         self.assertEqual(v["reroll"], [7, 9])
         self.assertEqual(v["better"], 3)
         self.assertEqual(v["total"], 3)
-
-    def test_verdict_upgrade_first_reroll_only_worst_non_top(self):
-        slots = [
-            {"id": 5, "left": 0, "rarity": 2, "bonus": 0},
-            {"id": 7, "left": 1, "rarity": 2, "bonus": 0},
-            {"id": 9, "left": 1, "rarity": 2, "bonus": 0},
-        ]
-        v = engine.verdict(slots, [], self.tiers, self.synergy, [1], upgrade=True)
-        # PROJECT first reroll: reroll only the last (worst ranked) non-top slot with rerolls left
-        self.assertIsNone(v["take"])
-        self.assertEqual(len(v["reroll"]), 1)
-        self.assertIn(v["reroll"][0], (7, 9))
-        # ranked order among 7 & 9: both C/D base? 7=base C(3), 9=base D(4) -> 9 is last
-        self.assertEqual(v["reroll"], [9])
 
     def test_verdict_reroll_top_only_when_ev_positive(self):
         # Only the top card has a reroll left; top = 5 (B=2), second = 7 (C=3)
@@ -165,7 +148,7 @@ class TempDataTests(unittest.TestCase):
             {"id": 7, "left": 0, "rarity": 2, "bonus": 0},
             {"id": 8, "left": 0, "rarity": 2, "bonus": 0},
         ]
-        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 3], upgrade=False)
+        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 3])
         self.assertIsNone(v["take"])
         self.assertEqual(v["reroll"], [5])
 
@@ -182,7 +165,7 @@ class TempDataTests(unittest.TestCase):
             {"id": 7, "left": 0, "rarity": 2, "bonus": 0},
             {"id": 8, "left": 0, "rarity": 2, "bonus": 0},
         ]
-        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 3], upgrade=False)
+        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 3])
         self.assertEqual(v["take"], 5)
         self.assertEqual(v["reroll"], [])
 
@@ -203,11 +186,11 @@ class TempDataTests(unittest.TestCase):
             {"id": 7, "left": 0, "rarity": 2, "bonus": 0},
             {"id": 8, "left": 0, "rarity": 2, "bonus": 0},
         ]
-        v = engine.verdict(slots, [], self.tiers, self.synergy, [6], upgrade=False)
+        v = engine.verdict(slots, [], self.tiers, self.synergy, [6])
         # better = 0 (6 has score 2 == top score 2) -> take top
         self.assertEqual(v["take"], 5)
         # now add something better: pool [1 (0), 6 (2)] -> better=1, EV=(0+2)/2=1 < 2 -> reroll top
-        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 6], upgrade=False)
+        v = engine.verdict(slots, [], self.tiers, self.synergy, [1, 6])
         self.assertIsNone(v["take"])
         self.assertEqual(v["reroll"], [5])
 
@@ -218,7 +201,7 @@ class TempDataTests(unittest.TestCase):
             {"id": 7, "left": 1, "rarity": 2, "bonus": 0},
             {"id": 10, "left": 1, "rarity": 2, "bonus": 0},
         ]
-        v = engine.verdict(slots, [3], self.tiers, self.synergy, [1, 2], upgrade=False)
+        v = engine.verdict(slots, [3], self.tiers, self.synergy, [1, 2])
         top = v["ranked"][0]
         self.assertEqual(top["id"], 5)
         self.assertEqual(top["tier"], "S")
@@ -380,13 +363,11 @@ class TempDataTests(unittest.TestCase):
         self.assertEqual(engine.default_slot_left([1004]), 1)
         self.assertEqual(engine.default_slot_left([1004, 1402]), 2)
 
-    def test_encounter_rules(self):
-        self.assertEqual(engine.encounter_rules(engine.encounter_by_id("maestro"))[:2], (4, 4))
-        self.assertEqual(engine.encounter_rules(engine.encounter_by_id("kda"))[:2], (3, 5))
-        self.assertEqual(engine.encounter_rules(engine.encounter_by_id("worlds"))[:2], (3, 5))
-        self.assertEqual(engine.encounter_rules(engine.encounter_by_id("commandline"))[2], True)
-        self.assertEqual(engine.encounter_rules(engine.encounter_by_id(None))[:2], (3, 4))
-        self.assertEqual(len(engine.encounter_list()), 14)
+    def test_rarity_labels(self):
+        self.assertEqual(engine.STANDARD_OFFERS, 3)
+        self.assertEqual(engine.ROUND_COUNT, 4)
+        self.assertFalse(hasattr(engine, "encounter_list"))
+        self.assertFalse(hasattr(engine, "encounter_by_id"))
         self.assertEqual(engine.rarity_label(1), "실버")
         self.assertEqual(engine.rarity_label(2), "골드")
         self.assertEqual(engine.rarity_label(3), "프리즘")
@@ -697,16 +678,15 @@ class RealDataTests(unittest.TestCase):
             {"id": 3075, "left": 0, "bonus": 0, "rarity": 2},
         ]
         pool3 = s.pool_for_rarity(3)
-        for upgrade in (False, True):
-            v = engine.verdict(slots, [], garen["tiers"], s.synergy, pool3, upgrade=upgrade)
-            self.assertEqual(v["better"], 40)
-            self.assertEqual(v["total"], 47)
-            self.assertIsNone(v["take"])
-            self.assertEqual(v["reroll"], [3063])
-            self.assertEqual(
-                [(e["id"], e["base"], e["tier"], e["score"]) for e in v["ranked"]],
-                [(2100, "D", "D", 4), (3063, "D", "D", 4), (3075, None, None, 5)],
-            )
+        v = engine.verdict(slots, [], garen["tiers"], s.synergy, pool3)
+        self.assertEqual(v["better"], 40)
+        self.assertEqual(v["total"], 47)
+        self.assertIsNone(v["take"])
+        self.assertEqual(v["reroll"], [3063])
+        self.assertEqual(
+            [(e["id"], e["base"], e["tier"], e["score"]) for e in v["ranked"]],
+            [(2100, "D", "D", 4), (3063, "D", "D", 4), (3075, None, None, 5)],
+        )
 
     def test_golden_build_matches_site_js(self):
         """These outputs were produced by the original ONNJ client chunk, now
@@ -794,8 +774,6 @@ class RealDataTests(unittest.TestCase):
     def test_view_model_flow(self):
         s = self.store
         st = engine.empty_state()
-        self.assertEqual(engine.current_step(s, st), "encounter")
-        st["encounter"] = "none"
         self.assertEqual(engine.current_step(s, st), "champion")
         st["champion"] = "Garen"
         # 등급 step removed: the champion leads straight to the unified 증강 offers
@@ -834,7 +812,7 @@ class RealDataTests(unittest.TestCase):
         """No 등급 step: rarity 0 + offered slots → rarity from the slots themselves."""
         s = self.store
         pool = s.pool_for_rarity(2)
-        st = engine.empty_state(encounter="none", champion="Garen")
+        st = engine.empty_state(champion="Garen")
         for aid in pool[:3]:
             st = engine.pick_offer_augment(s, st, aid)
         self.assertEqual(st["rarity"], 0)
@@ -845,23 +823,23 @@ class RealDataTests(unittest.TestCase):
         self.assertEqual(len(view["cards"]), 3)
         # mixed rarities: the most common one wins
         pooled = list(s.pool_for_rarity(2)[:2]) + list(s.pool_for_rarity(3)[:1])
-        st2 = engine.empty_state(encounter="none", champion="Garen")
+        st2 = engine.empty_state(champion="Garen")
         for aid in pooled:
             st2 = engine.pick_offer_augment(s, st2, aid)
         self.assertEqual(engine.state_rarity(s, st2), 2)
         # no slots and no rarity → still 0 (offers page, nothing to judge yet)
-        self.assertEqual(engine.state_rarity(s, engine.empty_state(encounter="none", champion="Garen")), 0)
+        self.assertEqual(engine.state_rarity(s, engine.empty_state(champion="Garen")), 0)
 
     def test_reroll_flow(self):
         s = self.store
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        st = engine.empty_state(champion="Garen", rarity=2)
         pool = s.pool_for_rarity(2)
         for aid in pool[:3]:
             st = engine.pick_offer_augment(s, st, aid)
         st = engine.start_reroll(st, 1)
         self.assertEqual(st["replacing"], 1)
         self.assertEqual(engine.current_step(s, st), "offers")
-        # after reroll, offers are from the next rarity (no upgrade for 'none')
+        # after reroll, offers stay at the same rarity (no automatic upgrade)
         view = engine.compute_view(s, st)
         self.assertEqual(view["offers_rarity"], 2)
         new_aug = s.pool_for_rarity(2)[10]
@@ -871,32 +849,27 @@ class RealDataTests(unittest.TestCase):
         self.assertEqual(st["slots"][1]["id"], new_aug)
         self.assertEqual(st["slots"][1]["left"], 0)
 
-    def test_project_upgrade_rarity(self):
+    def test_offers_are_capped_at_three_cards(self):
         s = self.store
-        st = engine.empty_state(encounter="commandline", champion="Garen", rarity=2)
+        st = engine.empty_state(champion="Garen", rarity=2)
         pool = s.pool_for_rarity(2)
-        for aid in pool[:3]:
+        for aid in pool[:4]:
             st = engine.pick_offer_augment(s, st, aid)
-        view = engine.compute_view(s, st)
-        self.assertTrue(view["upgrade"])
-        self.assertEqual(view["offers_rarity"], 3)  # 첫 리롤은 다음 등급(프리즘)
-        self.assertIn("첫 리롤은 프리즘", view["subline"] or "")
-        # no 등급 gate: even without a rarity chosen the next step is offers
-        st2 = engine.empty_state(encounter="commandline", champion="Garen")
-        self.assertEqual(engine.current_step(s, st2), "offers")
-        self.assertEqual(engine.compute_view(s, st2)["step"], "offers")
+        self.assertEqual(len(st["slots"]), engine.STANDARD_OFFERS)
+        self.assertEqual(engine.compute_view(s, st)["offers"], 3)
+        self.assertEqual(engine.compute_view(s, st)["rounds"], engine.ROUND_COUNT)
 
     def test_random_draw_and_detection_apply(self):
         s = self.store
         rng = random.Random(7)
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        st = engine.empty_state(champion="Garen", rarity=2)
         st = engine.random_draw(s, st, rng)
         self.assertEqual(len(st["slots"]), 3)
         self.assertEqual(len({x["id"] for x in st["slots"]}), 3)
         for x in st["slots"]:
             self.assertEqual(s.rarity_of(x["id"]), 2)
         # apply detection: new set of 3 augments (rarity 2), one of them was on the table
-        seeded = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        seeded = engine.empty_state(champion="Garen", rarity=2)
         pool2 = s.pool_for_rarity(2)
         for aid in pool2[:3]:
             seeded = engine.pick_offer_augment(s, seeded, aid)
@@ -924,7 +897,7 @@ class RealDataTests(unittest.TestCase):
 
     def test_risky_text_in_view(self):
         s = self.store
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=1)
+        st = engine.empty_state(champion="Garen", rarity=1)
         # put 1392 (C tier for Garen) on the table along with 2 others
         pool1 = s.pool_for_rarity(1)
         others = [a for a in pool1 if a != 1392][:2]
@@ -965,7 +938,7 @@ class RealDataTests(unittest.TestCase):
         a_id, p_id = found_good
         rarity = s.rarity_of(a_id) or 2
         same_rarity = [x for x in s.pool_for_rarity(rarity) if x not in (a_id, p_id)][:2]
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=rarity, picks=[p_id])
+        st = engine.empty_state(champion="Garen", rarity=rarity, picks=[p_id])
         for aid in [a_id] + same_rarity:
             st = engine.pick_offer_augment(s, st, aid)
         view = engine.compute_view(s, st)
@@ -1000,7 +973,7 @@ class RealDataTests(unittest.TestCase):
         ch, btype, aid, delta = target
         rarity = s.rarity_of(aid) or 2
         others = [x for x in s.pool_for_rarity(rarity) if x != aid][:2]
-        st = engine.empty_state(encounter="none", champion=ch["id"], build=btype, rarity=rarity)
+        st = engine.empty_state(champion=ch["id"], build=btype, rarity=rarity)
         for x in [aid] + others:
             st = engine.pick_offer_augment(s, st, x)
         view = engine.compute_view(s, st)
@@ -1016,7 +989,7 @@ class RealDataTests(unittest.TestCase):
 
         # fixed item line from the B map (2141 -> 3074, 3748, 6698) on a card
         garen = s.champion("Garen")
-        st2 = engine.empty_state(encounter="none", champion="Garen", rarity=s.rarity_of(2141) or 2)
+        st2 = engine.empty_state(champion="Garen", rarity=s.rarity_of(2141) or 2)
         for x in [2141] + [p for p in s.pool_for_rarity(s.rarity_of(2141) or 2) if p != 2141][:2]:
             st2 = engine.pick_offer_augment(s, st2, x)
         view2 = engine.compute_view(s, st2)
@@ -1035,7 +1008,7 @@ class RealDataTests(unittest.TestCase):
         unknown = next(int(a["id"]) for a in s.listed_augments if int(a["id"]) not in known)
         rarity = s.rarity_of(unknown) or 2
         others = [x for x in s.pool_for_rarity(rarity) if x != unknown][:2]
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=rarity)
+        st = engine.empty_state(champion="Garen", rarity=rarity)
         for x in [unknown] + others:
             st = engine.pick_offer_augment(s, st, x)
         view = engine.compute_view(s, st)
@@ -1084,7 +1057,7 @@ class RealDataTests(unittest.TestCase):
     def test_recommended_and_item_set_real_data(self):
         s = self.store
         garen = s.champion("Garen")
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        st = engine.empty_state(champion="Garen", rarity=2)
         view = engine.compute_view(s, st)
         # recommended build is available from the start (before any pick)
         self.assertIn("recommended", view)
@@ -1098,11 +1071,12 @@ class RealDataTests(unittest.TestCase):
         self.assertTrue(all(b["items"] for b in item_set["blocks"]))
 
         # golden build case: fixed Hydra/Immolate duplicates are now filtered out
-        # (explicit encounter keeps the strict round count → 4 picks = done;
-        # default `none` is auto and keeps recommending past round 4)
-        st2 = engine.empty_state(encounter="commandline", champion="Garen", rarity=2, picks=[1152, 2141, 3081, 1392])
+        # (auto mode keeps recommending past round 4 → 4 picks still give the
+        # same recommended build / shop item set)
+        st2 = engine.empty_state(champion="Garen", rarity=2, picks=[1152, 2141, 3081, 1392])
         view2 = engine.compute_view(s, st2)
-        self.assertEqual(view2["step"], "done")
+        self.assertEqual(view2["step"], "offers")
+        self.assertNotIn("encounter", view2)
         item_set2 = engine.build_shop_item_set(view2, garen["key"], garen["name"])
         self.assertIsNotNone(item_set2)
         ids2 = [i["id"] for b in item_set2["blocks"] for i in b["items"]]
@@ -1126,7 +1100,7 @@ class RerollDetectionTests(unittest.TestCase):
     def _garen_state(self):
         s = self.store
         pool = s.pool_for_rarity(2)
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        st = engine.empty_state(champion="Garen", rarity=2)
         for i in (0, 10, 20):
             st = engine.pick_offer_augment(s, st, pool[i])
         return st, pool
@@ -1160,7 +1134,7 @@ class RerollDetectionTests(unittest.TestCase):
         gets a 유지 / keep badge — even when it is the top-ranked card."""
         s = self.store
         pool = s.pool_for_rarity(2)
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        st = engine.empty_state(champion="Garen", rarity=2)
         for i in (0, 10, 20):
             st = engine.pick_offer_augment(s, st, pool[i])
         # reroll ONLY slot 1 → its card is rerolled=True/left=0 while slots 0,2
@@ -1271,55 +1245,51 @@ class RerollDetectionTests(unittest.TestCase):
         self.assertEqual(st["rerolled_slots"], [False, True, False])
         self.assertEqual(st["slots"][1]["left"], 0)
 
-    # ------------------------------------------------------------------ auto encounter
-    def test_auto_encounter_accepts_three_or_four_card_offers(self):
-        """Default encounter (`none`/unset): 3 or 4 detected cards all become offers."""
+    # ------------------------------------------------------------------ auto mode
+    def test_auto_mode_accepts_three_or_four_card_offers(self):
+        """The screen is the source of truth: 3 or 4 detected cards all become offers."""
         s = self.store
         pool = [int(x) for x in s.pool_for_rarity(2)]
         ids4 = pool[40:44]
-        # explicit default `none`
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=2)
+        st = engine.empty_state(champion="Garen", rarity=2)
         st2 = engine.apply_detected_cards(s, st, ids4)
         self.assertIsNotNone(st2)
         self.assertEqual([x["id"] for x in st2["slots"]], ids4)
-        self.assertEqual(len(st2["slots"]), 4)          # never truncated to X=3
+        self.assertEqual(len(st2["slots"]), 4)          # never truncated to 3
         view = engine.compute_view(s, st2)
         self.assertEqual(view["step"], "verdict")
         self.assertEqual(len(view["cards"]), 4)
         self.assertEqual(sorted(c["id"] for c in view["cards"]), sorted(ids4))
-        # unset encounter is auto as well
-        st_unset = engine.empty_state(champion="Garen", rarity=2)
-        st_unset2 = engine.apply_detected_cards(s, st_unset, ids4)
-        self.assertIsNotNone(st_unset2)
-        self.assertEqual(st_unset2["encounter"], "none")
-        self.assertEqual([x["id"] for x in st_unset2["slots"]], ids4)
+        self.assertEqual(view["rounds"], 4)
+        # state has no encounter key any more
+        self.assertNotIn("encounter", st2)
         # 3-card row works unchanged
         st3 = engine.apply_detected_cards(
-            s, engine.empty_state(encounter="none", champion="Garen", rarity=2), ids4[:3])
+            s, engine.empty_state(champion="Garen", rarity=2), ids4[:3])
         self.assertIsNotNone(st3)
         self.assertEqual(len(st3["slots"]), 3)
         self.assertEqual(len(engine.compute_view(s, st3)["cards"]), 3)
-        # actual card rarities drive the round automatically (no encounter choice):
-        # a prismatic row detected after a reroll updates rarity without hacking
+        # actual card rarities drive the round automatically:
+        # a prismatic row detected after a reroll updates rarity without a manual choice
         p3 = [int(x) for x in s.pool_for_rarity(3)][:3]
         st_r = engine.apply_detected_cards(
-            s, engine.empty_state(encounter="none", champion="Garen"), p3)
+            s, engine.empty_state(champion="Garen"), p3)
         self.assertIsNotNone(st_r)
         self.assertEqual(st_r["rarity"], 3)
         view_r = engine.compute_view(s, st_r)
         self.assertEqual(view_r["offers_rarity"], 3)
         self.assertEqual(view_r["rarity_label"], "프리즘")
 
-    def test_auto_encounter_keeps_recommending_past_round_limit(self):
-        """Default encounter: picks already at Z (4) do not block the 5th offer."""
+    def test_auto_mode_keeps_recommending_past_round_limit(self):
+        """Picks already at 4 do not block the 5th offer (no strict round lock)."""
         s = self.store
         pool = [int(x) for x in s.pool_for_rarity(2)]
         picks = pool[50:54]
         ids = pool[60:63]
-        st = engine.empty_state(encounter="none", champion="Garen", rarity=2, picks=picks)
-        self.assertEqual(len(picks), 4)                  # == default Z
+        st = engine.empty_state(champion="Garen", rarity=2, picks=picks)
+        self.assertEqual(len(picks), 4)                  # == default ROUND_COUNT
         st2 = engine.apply_detected_cards(s, st, ids)
-        self.assertIsNotNone(st2)                        # was None before (len(picks) >= Z)
+        self.assertIsNotNone(st2)
         self.assertEqual([x["id"] for x in st2["slots"]], ids)
         view = engine.compute_view(s, st2)
         self.assertEqual(view["step"], "verdict")
@@ -1332,14 +1302,8 @@ class RerollDetectionTests(unittest.TestCase):
         # taking the 5th pick is allowed as well
         st3 = engine.take_card(s, st2, ids[0])
         self.assertEqual(st3["picks"], picks + [ids[0]])
-        # an explicitly chosen encounter keeps its strict round limit
-        st_exp = engine.empty_state(encounter="maestro", champion="Garen", rarity=2, picks=picks)
-        self.assertIsNone(engine.apply_detected_cards(s, st_exp, ids))
-        blocked = engine.take_card(s, {
-            **engine.empty_state(encounter="maestro", champion="Garen", rarity=2, picks=picks),
-            "slots": [{"id": ids[0], "left": 1, "bonus": 0}],
-        }, ids[0])
-        self.assertEqual(blocked["picks"], picks)
+        self.assertEqual(st3["slots"], [])
+        self.assertEqual(engine.current_step(s, st3), "offers")
 
 
 @unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
