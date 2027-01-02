@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """ARAM: Mayhem Blitz.gg-style 로컬 오버레이 (PySide6, Windows 친화).
 
-3개 레이어로 동작합니다.
+단일 미니 바 UI 로 동작합니다.
 
   A. CardOverlayWindow  — 증강 3~4장이 화면에 뜬 순간에만 나타나는 투명 클릭통과
                           오버레이. 실제 게임 카드 바로 위의 통합 패널 하나에 티어·
@@ -10,24 +10,25 @@
                           한 줄(시너지·역시너지·빌드 궁합·고정템·고점)을 전부 그립니다. 카드 아래
                           (카드 하단·리롤 버튼·Blitz.gg 영역)에는 아무것도 그리지 않으며
                           증강 화면이 없으면 완전히 사라집니다.
-  B. ItemBarWindow      — 인게임 아이템 창 위에 붙는 6칸 미니 추천 빌드 바.
-                          항상 표시되며 구매한 아이템은 127.0.0.1:2999(Live Client Data)로
-                          자동 체크됩니다. 33px 아이콘·사방 5px 여백으로 크기가 고정되어
-                          있고(더 작아지거나 늘어나지 않음) 드래그로만 이동합니다.
-  C. ControlWindow      — F7로 여는 콤팩트 수동 패널(항상 위, 헤더만 남기기 접기·닫기 버튼).
-                          챔피언 자동 감지, LCU 상점 아이템 세트 자동 반영,
-                          수동 챔피언/증강 선택 폴백(등급 단계 없음).
-                          1페이지에는 수동 선택 2개(챔피언·증강)만, 모니터·
-                          onnj.gg 최신 데이터 가져오기는 ⚙ 설정 페이지에 숨겨 둔다.
-                          제어 패널은 테두리를 드래그해 자유롭게 크기를 바꿀 수 있고,
-                          이동·크기는 data/settings.json의 control_rect / item_bar_rect 로
-                          복구되며 모니터 밖으로 나가지 않는다.
+  B. ItemBarWindow      — 화면에 남는 유일한 항상 위 미니 바. 왼쪽에 6칸 아이템
+                          (33px 아이콘·4px 간격·사방 5px 여백, 높이 43px 고정)을 두고,
+                          오른쪽으로 구분선 + 템 컨셉(빌드 방향) 버튼 + 구분선 + `증강` +
+                          `⚙` + `✕` 가 붙어 내용에 맞춰 가로로 늘어납니다. 게임 밖에서는
+                          `대기 중 | 증강 ⚙ ✕` 슬림 알약으로 줄어듭니다.
+                          구매한 아이템은 127.0.0.1:2999(Live Client Data)로 자동 체크,
+                          드래그로만 이동하며 위치는 모니터 안으로 클램프됩니다.
+                          `증강` 을 누르면 바 위로 증강 편집 팝오버(선택 칩 + 통합 검색),
+                          `⚙` 을 누르면 모니터/데이터/인식 상태 팝오버가 열립니다.
+  C. ControlWindow      — 상태·워커·LCU 오케스트레이션을 담당하는 숨겨진 컨트롤러.
+                          큰 제어판 창은 화면에 절대 띄우지 않습니다(시작·픽창·인게임
+                          모두 미니 바만 표시). 챔피언 자동 감지, LCU 상점 아이템 세트
+                          자동 반영, 카드 인식, 설정 저장을 담당합니다.
 
 로컬 Riot 엔드포인트만 사용합니다 (127.0.0.1:2999 Live Client Data, 로컬 LCU).
 게임 메모리에는 절대 개입하지 않습니다.
 
 조작:
-  F7  제어 패널 열기/닫기
+  F7  증강 편집 팝오버 열기/닫기 (미니 바의 `증강` 버튼과 같음)
   F10 이번 판 초기화 (챔피언은 유지)
   Ctrl+Q 종료
 """
@@ -49,8 +50,8 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import (
-    QAbstractNativeEventFilter, QCoreApplication, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread,
-    QTimer, Signal,
+    QAbstractNativeEventFilter, QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
+    QThread, QTimer, Signal,
 )
 from PySide6.QtGui import (
     QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter,
@@ -1086,6 +1087,17 @@ QPushButton#augResult[rarity="2"] { border-left: 3px solid #d6aa48; color: #f7d7
 QPushButton#augResult[rarity="3"] { border-left: 3px solid #a778dc; color: #e3ceff; }
 QPushButton#pickChip { background: rgba(242,209,58,0.16); border: 1px solid #f2d13a; color: #f2d13a; border-radius: 9px; padding: 2px 6px; font-size: 11px; font-weight: 700; }
 QPushButton#pickChip:hover { background: rgba(244,63,94,0.25); border-color: #fb7185; color: #ffd7dd; }
+QPushButton#barDir { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.20); border-radius: 8px; padding: 0px; font-size: 10px; font-weight: 800; color: #c6cfe0; }
+QPushButton#barDir:hover { background: rgba(255,255,255,0.15); color: #f0f3fb; }
+QPushButton#barDir[active="true"] { background: #f2d13a; border: 1px solid #f2d13a; color: #0b0f1e; }
+QPushButton#barAug { background: rgba(242,209,58,0.14); border: 1px solid rgba(242,209,58,0.70); border-radius: 8px; padding: 0px; font-size: 10px; font-weight: 800; color: #f2d13a; }
+QPushButton#barAug:hover { background: rgba(242,209,58,0.28); }
+QPushButton#barAug[open="true"] { background: #f2d13a; border: 1px solid #f2d13a; color: #0b0f1e; }
+QPushButton#barIconBtn { background: transparent; border: 1px solid rgba(255,255,255,0.20); border-radius: 8px; padding: 0px; color: #c6cfe0; font-size: 12px; font-weight: 700; }
+QPushButton#barIconBtn:hover { background: rgba(255,255,255,0.14); color: #f0f3fb; }
+QPushButton#barIconBtn[open="true"] { background: rgba(242,209,58,0.22); border-color: #f2d13a; color: #f2d13a; }
+QPushButton#barCloseBtn { background: transparent; border: 1px solid rgba(255,255,255,0.20); border-radius: 8px; padding: 0px; color: #c6cfe0; font-size: 12px; font-weight: 700; }
+QPushButton#barCloseBtn:hover { background: rgba(244,63,94,0.30); border-color: #fb7185; color: #ffd7dd; }
 QLabel#sectionTitle { color: #b4bfd4; font-size: 11px; font-weight: 800; letter-spacing: .5px; }
 QLabel#ingameText { color: #e8edf8; font-size: 11px; }
 QLabel#ingameDim { color: #b4bfd4; font-size: 10px; }
@@ -2789,7 +2801,8 @@ class CardOverlayWindow(QWidget):
             global_tier = str(card.get("global_tier") or "")
             if global_tier in TIER_STYLE:
                 # no champion-specific tier → show the whole-roster average confidently
-                specs.append(("tier_global", f"전체 평균 {global_tier}", TIER_STYLE[global_tier]))
+                # no champion-specific tier → tier letter only (`C`, `B`, `S` …)
+                specs.append(("tier_global", global_tier, TIER_STYLE[global_tier]))
             # no aggregate data either → no tier pill (card stays clean)
         action = card.get("action")
         if action and action in ACTION_STYLE:
@@ -3045,29 +3058,40 @@ class CardOverlayWindow(QWidget):
 
 
 class ItemBarWindow(FramelessResizeMixin, QWidget):
-    """Layer B: fixed-size in-game item bar — strictly 6 item icons.
+    """Layer B: the single always-on-top floating overlay bar.
 
-    * NO archetype/direction buttons and NO right-side `대안` area: the build
-      chips live only in the large `InGameView`; this mini bar is just the
-      6-slot icon band.
-    * Fixed layout: 33px icon tiles, 4px gaps and an IDENTICAL 5px padding on
-      all four sides (top/bottom/left/right) inside the rounded pill.  The
-      window is locked to `6*SLOT + 5*GAP + 2*PAD` × `SLOT + 2*PAD` (228×43 at
-      100% DPI) — it cannot be resized or shrunk smaller, and an old saved
-      oversized rect only restores its position.
-    * No order-number badges: the icons sit clean inside the tile; only the
-      owned ✓ mark is drawn.
-    * Hovering a slot shows ONLY its exact Korean item name.
-    * Dragging the bar moves it (always clickable — no click-through toggle)
-      and the position is kept inside the FULL monitor bounds (taskbar area
-      included, never off-screen) and remembered in settings.json.
+    * Left: the 6 fixed item slots — 33px tiles, 4px gaps and the SAME 5px
+      padding on all four sides (top/bottom/left/right).
+    * Right of the slots (after a subtle 1px divider): the onnj.gg
+      build-direction pills (`기본` + the champion's `builds[].type` options,
+      e.g. AP / AD / 치명타 / 공속 / 관통 / 탱커), a second divider, the `증강`
+      button (opens the upward augment editor popover), `⚙` (compact settings
+      popover) and `✕` (quits immediately — no tray, no minimize).
+    * The height is locked to exactly 43px (min == max) while the width fits
+      the content and grows horizontally (`6 slots + divider + directions +
+      divider + 증강 + ⚙ + ✕` with symmetric 5px outer padding).
+    * In the lobby / before a champion is known the same 43px pill shrinks to
+      a compact `대기 중 | 증강 ⚙ ✕` strip.
+    * No order-number badges (green ✓ border/badge for owned items, exact
+      Korean name tooltip on hover). Dragging any non-button surface moves the
+      bar; the position is stored as x·y (`item_bar_rect`) and always clamped
+      inside the monitor (taskbar area included) so expanding right never
+      pushes the buttons off-screen.
     """
 
     SLOT = 33     # fixed item tile (아이콘) size in px
     GAP = 4       # gap between the 6 tiles
     PAD = 5       # same padding on top, bottom, left and right
-    MIN_W = 2 * PAD + 6 * SLOT + 5 * GAP              # 228
-    MIN_H = 2 * PAD + SLOT                            # 43
+    MIN_W = 2 * PAD + 6 * SLOT + 5 * GAP              # 228 (6-slot band incl. padding)
+    MIN_H = 2 * PAD + SLOT                            # 43 (locked height)
+    DIV_GAP = 5   # gap on each side of a divider
+    DIV_W = 1     # divider line width
+    BTN_H = 25    # pill / icon button height (vertically centred in 43px)
+    BTN_GAP = 4   # gap between adjacent buttons
+    BTN_PAD_X = 6 # horizontal text padding inside a pill button
+    BTN_FONT_PX = 10
+    ICON_BTN_W = 25
+    STATUS_FONT_PX = 11
 
     def __init__(self, icons: Optional[ItemIconStore] = None, parent=None):
         super().__init__(parent)
@@ -3081,8 +3105,24 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self._screen_geo: Optional[QRect] = None
         self._hover_item: Optional[int] = None
         self._last_tooltip = ""
-        self.on_moved = None  # callback(x, y) when dragged
-        self.on_geometry_changed = None  # callback(x, y, w, h) after a move settles
+        # single-bar modes: "build" (6 slots + controls) / "waiting" (slim pill)
+        self.mode = "build"
+        self.status_text = "대기 중"
+        self.pick_count = 0
+        self._direction_options: list[dict[str, Any]] = []
+        self._direction_selected: Optional[str] = None
+        self._direction_auto: Optional[str] = None
+        self._dir_sig: list[tuple[str, str]] = []
+        self._dir_buttons: list[QPushButton] = []
+        self._aug_open = False
+        self._settings_open = False
+        # callbacks wired by ControlWindow
+        self.on_moved = None              # callback(x, y) when dragged
+        self.on_geometry_changed = None   # callback(x, y, w, h) after a move settles
+        self.on_direction = None          # callback(direction_id)
+        self.on_augments_clicked = None   # callback()
+        self.on_settings_clicked = None   # callback()
+        self.on_quit = None               # callback()
         self.setWindowTitle("ARAM Mayhem Item Bar")
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
@@ -3092,34 +3132,77 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.NoFocus)
         self.setMouseTracking(True)
-        self._cur_min_w = self.MIN_W
-        self._cur_min_h = self.MIN_H
+
+        # child buttons: 증강 / ⚙ / ✕ (direction pills are built dynamically)
+        self.btn_augments = QPushButton(self._aug_label(), self)
+        self.btn_augments.setObjectName("barAug")
+        self.btn_augments.setFont(_ui_font(self.BTN_FONT_PX, True))
+        self.btn_augments.setFocusPolicy(Qt.NoFocus)
+        self.btn_augments.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_augments.setToolTip("증강 수정 (누르면 위로 편집창이 열립니다)")
+        self.btn_augments.clicked.connect(lambda checked=False: self._augments_clicked())
+        self.btn_settings = QPushButton("⚙", self)
+        self.btn_settings.setObjectName("barIconBtn")
+        self.btn_settings.setFont(_ui_font(12, True))
+        self.btn_settings.setFocusPolicy(Qt.NoFocus)
+        self.btn_settings.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_settings.setToolTip("설정")
+        self.btn_settings.clicked.connect(lambda checked=False: self._settings_clicked())
+        self.btn_close = QPushButton("✕", self)
+        self.btn_close.setObjectName("barCloseBtn")
+        self.btn_close.setFont(_ui_font(12, True))
+        self.btn_close.setFocusPolicy(Qt.NoFocus)
+        self.btn_close.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_close.setToolTip("종료 (Ctrl+Q)")
+        self.btn_close.clicked.connect(lambda checked=False: self._close_clicked())
+        for b in (self.btn_augments, self.btn_settings, self.btn_close):
+            b.show()
+
+        self._cur_min_w = self._calc_size().width()
+        self._cur_min_h = self._calc_size().height()
         self._apply_min_size()
         sz = self._calc_size()
         self.resize(sz)
-        self.setFixedSize(sz)
         if icons is not None:
             icons.updated.connect(self._on_icon_updated)
+
+    # -- button callbacks ----------------------------------------------------
+    def _augments_clicked(self) -> None:
+        cb = self.on_augments_clicked
+        if cb is not None:
+            cb()
+
+    def _settings_clicked(self) -> None:
+        cb = self.on_settings_clicked
+        if cb is not None:
+            cb()
+
+    def _close_clicked(self) -> None:
+        cb = self.on_quit
+        if cb is not None:
+            cb()
+
+    def _direction_clicked(self, did: str) -> None:
+        did = str(did)
+        if not any(str(o.get("id")) == did for o in self._direction_options):
+            return
+        self._direction_selected = did
+        self._rebuild_direction_buttons()
+        cb = self.on_direction
+        if cb is not None:
+            cb(did)
 
     # -- frameless geometry hooks --------------------------------------------
     def _min_size(self) -> tuple[int, int]:
         return (int(self._cur_min_w), int(self._cur_min_h))
 
     def _resizable(self) -> bool:
-        """Fixed size: edge drags never resize (only dragging moves the bar)."""
+        """Edge drags never resize (only dragging moves the bar)."""
         return False
 
     def _pad(self) -> int:
         """Identical padding on all four sides inside the rounded pill."""
         return int(self.PAD)
-
-    def _apply_min_size(self) -> None:
-        """Lock min == max == the exact fixed content size (cannot shrink)."""
-        design = self._calc_size()
-        w, h = max(1, design.width()), max(1, design.height())
-        self._cur_min_w, self._cur_min_h = w, h
-        self.setMinimumSize(w, h)
-        self.setMaximumSize(w, h)
 
     def _on_geometry_committed(self) -> None:
         cb = self.on_geometry_changed
@@ -3133,6 +3216,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
         self._schedule_geometry_save()
+        self._sync_buttons_geometry(self._layout_spec())
         self.update()
 
     def hideEvent(self, e):  # noqa: N802
@@ -3142,47 +3226,246 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     def _on_icon_updated(self, _iid: int) -> None:
         self.update()
 
-    # -- geometry -----------------------------------------------------------
+    # -- exact content layout (pure, recomputed from state) ------------------
     def _main_content_w(self) -> int:
         return 6 * self.SLOT + 5 * self.GAP
 
+    def _pill_w(self, text: str) -> int:
+        fm = QFontMetrics(_ui_font(self.BTN_FONT_PX, True))
+        return max(22, int(fm.horizontalAdvance(str(text or ""))) + 2 * self.BTN_PAD_X)
+
+    def _aug_label(self) -> str:
+        return f"증강 {int(self.pick_count)}" if int(self.pick_count or 0) > 0 else "증강"
+
+    def _divider_rect(self, x: float, H: float) -> QRectF:
+        return QRectF(float(x), float(self.PAD + 4), float(self.DIV_W), float(self.SLOT - 8))
+
+    def _layout_spec(self) -> dict[str, Any]:
+        """Exact pixel layout for the current mode/options (single source of truth)."""
+        H = float(self.PAD + self.SLOT + self.PAD)                 # 43
+        btn_y = (H - float(self.BTN_H)) / 2.0                      # 9
+        x = float(self.PAD)
+        spec: dict[str, Any] = {
+            "W": 0.0, "H": H, "btn_y": btn_y,
+            "slots": [], "dividers": [], "directions": [], "buttons": {},
+            "status": None,
+        }
+        if self.mode == "build":
+            for i in range(6):
+                spec["slots"].append(QRectF(
+                    x + float(i) * (self.SLOT + self.GAP), float(self.PAD),
+                    float(self.SLOT), float(self.SLOT)))
+            x += float(6 * self.SLOT + 5 * self.GAP)
+        else:
+            fm = QFontMetrics(_ui_font(self.STATUS_FONT_PX, True))
+            txt = str(self.status_text or "대기 중")
+            tw = float(max(18, fm.horizontalAdvance(txt)))
+            spec["status"] = {"text": txt, "rect": QRectF(x, float(self.PAD), tw, float(self.SLOT))}
+            x += tw
+        dirs = self._direction_options if (self.mode == "build" and self._direction_options) else []
+        if dirs:
+            x += float(self.DIV_GAP)
+            spec["dividers"].append(self._divider_rect(x, H))
+            x += float(self.DIV_W + self.DIV_GAP)
+            for i, o in enumerate(dirs):
+                if i > 0:
+                    x += float(self.BTN_GAP)
+                label = str(o.get("label") or o.get("id") or "")
+                w = float(self._pill_w(label))
+                spec["directions"].append({
+                    "id": str(o.get("id")), "label": label,
+                    "rect": QRectF(x, btn_y, w, float(self.BTN_H)),
+                })
+                x += w
+        # divider before 증강 (always)
+        x += float(self.DIV_GAP)
+        spec["dividers"].append(self._divider_rect(x, H))
+        x += float(self.DIV_W + self.DIV_GAP)
+        aw = float(self._pill_w(self._aug_label()))
+        spec["buttons"]["aug"] = QRectF(x, btn_y, aw, float(self.BTN_H))
+        x += aw + float(self.BTN_GAP)
+        spec["buttons"]["settings"] = QRectF(x, btn_y, float(self.ICON_BTN_W), float(self.BTN_H))
+        x += float(self.ICON_BTN_W + self.BTN_GAP)
+        spec["buttons"]["close"] = QRectF(x, btn_y, float(self.ICON_BTN_W), float(self.BTN_H))
+        x += float(self.ICON_BTN_W)
+        x += float(self.PAD)                                       # symmetric right padding
+        spec["W"] = x
+        return spec
+
     def _calc_size(self) -> QSize:
-        """Exact fixed 6-slot size — identical PAD on all sides (228×43)."""
-        w = self.PAD + self._main_content_w() + self.PAD
-        h = self.PAD + self.SLOT + self.PAD
-        return QSize(int(w), int(h))
+        """Exact content-fitted size: dynamic width, locked 43px height."""
+        spec = self._layout_spec()
+        return QSize(int(round(spec["W"])), int(round(spec["H"])))
+
+    def _apply_min_size(self) -> None:
+        """Lock height to 43px and keep min == max == exact current content size."""
+        design = self._calc_size()
+        w, h = max(1, design.width()), max(1, design.height())
+        old_w, old_h = self.width(), self.height()
+        self._cur_min_w, self._cur_min_h = w, h
+        # unlock both bounds first: a growing width must not be clamped by the
+        # old maximum, and setMinimumSize must not pre-grow the window before
+        # the clamped geometry is applied
+        self.setMaximumSize(16777215, 16777215)
+        self.setMinimumSize(1, 1)
+        if old_w != w or old_h != h:
+            if self.isVisible() and self._screen_geo is not None:
+                screens = self._window_screens() or [self._screen_geo]
+                nx, ny, _nw, _nh = _clamp_rect_to_screens(
+                    self.x(), self.y(), w, h, screens, w, h)
+                self.setGeometry(int(nx), int(ny), int(w), int(h))
+            else:
+                self.resize(w, h)
+        self.setMinimumSize(w, h)
+        self.setMaximumSize(w, h)
+        self._sync_buttons_geometry(self._layout_spec())
+        self.update()
 
     def _metrics(self) -> dict[str, Any]:
-        """Fixed (unscaled) layout metrics — icons keep the exact SLOT px size."""
-        W = float(max(1, self.width()))
-        H = float(max(1, self.height()))
-        pad = float(self.PAD)
-        main_w = float(self._main_content_w())
+        """Fixed (unscaled) slot band metrics — icons keep the exact SLOT px size."""
         slot = float(self.SLOT)
         gap = float(self.GAP)
+        pad = float(self.PAD)
         return {
-            "W": W, "H": H, "ux": 1.0, "uy": 1.0, "us": 1.0,
-            "pad_x": pad, "main_w": main_w,
+            "W": float(max(1, self.width())), "H": float(max(1, self.height())),
+            "ux": 1.0, "uy": 1.0, "us": 1.0,
+            "pad_x": pad, "main_w": float(self._main_content_w()),
             "band_top": pad, "band_h": slot,
             "slot": slot, "gap": gap, "slot_x0": pad, "slots_y": pad,
-            "slot_font_px": 12,
-            "badge_font_px": 12,
+            "slot_font_px": 12, "badge_font_px": 12,
+            "design_w": float(self._calc_size().width()),
         }
 
     def _slot_rect(self, index: int) -> QRectF:
-        m = self._metrics()
-        slot = float(m["slot"])
-        return QRectF(float(m["slot_x0"]) + float(index) * (slot + float(m["gap"])),
-                      float(m["slots_y"]), slot, slot)
+        slot = float(self.SLOT)
+        pad = float(self.PAD)
+        return QRectF(pad + float(index) * (slot + float(self.GAP)),
+                      pad, slot, slot)
 
     def slot_at(self, pos: QPointF) -> Optional[int]:
         """Index (0..5) of the main item slot under `pos`, or None."""
+        if self.mode != "build":
+            return None
         for i in range(6):
             if self._slot_rect(i).contains(pos):
                 return i
         return None
 
-    # -- content ------------------------------------------------------------
+    # -- buttons -------------------------------------------------------------
+    def _rebuild_direction_buttons(self) -> None:
+        sig = [(str(o.get("id")), str(o.get("label") or o.get("id") or ""))
+               for o in self._direction_options]
+        if sig == self._dir_sig and len(self._dir_buttons) == len(sig):
+            for btn, o in zip(self._dir_buttons, self._direction_options):
+                did = str(o.get("id"))
+                active = "true" if (self.mode == "build" and did == str(self._direction_selected)) else "false"
+                auto = "true" if o.get("auto") else "false"
+                changed = False
+                if btn.property("active") != active:
+                    btn.setProperty("active", active); changed = True
+                if btn.property("auto") != auto:
+                    btn.setProperty("auto", auto); changed = True
+                if changed:
+                    _repolish(btn)
+            return
+        for b in self._dir_buttons:
+            b.setParent(None)
+            b.deleteLater()
+        self._dir_buttons = []
+        self._dir_sig = sig
+        for o in self._direction_options:
+            did = str(o.get("id"))
+            label = str(o.get("label") or did)
+            btn = QPushButton(label, self)
+            btn.setObjectName("barDir")
+            btn.setFont(_ui_font(self.BTN_FONT_PX, True))
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setToolTip(str(o.get("title") or label))
+            btn.setProperty("active", "true" if (self.mode == "build" and did == str(self._direction_selected)) else "false")
+            btn.setProperty("auto", "true" if o.get("auto") else "false")
+            btn.clicked.connect(lambda checked=False, x=did: self._direction_clicked(x))
+            btn.show()
+            self._dir_buttons.append(btn)
+
+    def _sync_buttons_geometry(self, spec: dict[str, Any]) -> None:
+        dirs = spec.get("directions") or []
+        for btn, d in zip(self._dir_buttons, dirs):
+            r = d["rect"].toRect()
+            if btn.geometry() != r:
+                btn.setGeometry(r)
+            btn.setVisible(True)
+        for btn in self._dir_buttons[len(dirs):]:
+            btn.hide()
+        btns = spec.get("buttons") or {}
+        for name, widget in (("aug", self.btn_augments), ("settings", self.btn_settings),
+                             ("close", self.btn_close)):
+            rect = btns.get(name)
+            if rect is None:
+                continue
+            r = rect.toRect()
+            if widget.geometry() != r:
+                widget.setGeometry(r)
+
+    def _repolish_aug(self) -> None:
+        self.btn_augments.setText(self._aug_label())
+        self.btn_augments.setProperty("open", "true" if self._aug_open else "false")
+        _repolish(self.btn_augments)
+
+    def _repolish_settings(self) -> None:
+        self.btn_settings.setProperty("open", "true" if self._settings_open else "false")
+        _repolish(self.btn_settings)
+
+    # -- content / state -----------------------------------------------------
+    def set_mode(self, mode: str) -> None:
+        m = "build" if str(mode) == "build" else "waiting"
+        if m != self.mode:
+            self.mode = m
+            if m != "build":
+                self._hover_item = None
+        self._rebuild_direction_buttons()
+        self._apply_min_size()
+
+    def set_status(self, text: str) -> None:
+        self.status_text = str(text or "대기 중")
+        self._apply_min_size()
+
+    def set_directions(self, options: Optional[list[dict[str, Any]]] = None,
+                       selected: Optional[str] = None,
+                       auto: Optional[str] = None) -> None:
+        self._direction_options = [dict(o) for o in (options or []) if isinstance(o, dict)]
+        self._direction_selected = str(selected) if selected is not None else None
+        self._direction_auto = str(auto) if auto is not None else None
+        self._rebuild_direction_buttons()
+        self._apply_min_size()
+
+    def set_pick_count(self, count: int) -> None:
+        self.pick_count = max(0, int(count or 0))
+        self._repolish_aug()
+        self._apply_min_size()
+
+    def set_augments_open(self, on: bool) -> None:
+        self._aug_open = bool(on)
+        self._repolish_aug()
+        self.update()
+
+    def set_settings_open(self, on: bool) -> None:
+        self._settings_open = bool(on)
+        self._repolish_settings()
+        self.update()
+
+    def direction_buttons_state(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for o, b in zip(self._direction_options, self._dir_buttons):
+            out.append({
+                "id": str(o.get("id")),
+                "label": str(o.get("label") or o.get("id") or ""),
+                "active": b.property("active") == "true",
+                "auto": bool(o.get("auto")),
+                "rect": QRectF(b.geometry()),
+            })
+        return out
+
     def set_build(
         self,
         items: list[dict[str, Any]],
@@ -3204,24 +3487,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 if it.get("id") is not None:
                     self.icons.request(int(it["id"]))
         self._apply_min_size()
-        self.update()
-
-    def _resize_keep_anchor(self) -> None:
-        new = self._calc_size()
-        if new == self.size():
-            self.update()
-            return
-        if self.isVisible() and self._screen_geo is not None:
-            # keep the bottom edge anchored (bar sits above the item HUD)
-            nx = self.x()
-            ny = self.y() - (new.height() - self.height())
-            screens = self._window_screens() or [self._screen_geo]
-            nx, ny, nw, nh = _clamp_rect_to_screens(
-                nx, ny, new.width(), new.height(), screens, new.width(), new.height())
-            self.setGeometry(int(nx), int(ny), int(nw), int(nh))
-        else:
-            self.resize(new)
-        self.update()
 
     def set_owned(self, owned_ids: set[int] | list[int]) -> None:
         new = {int(x) for x in owned_ids}
@@ -3260,23 +3525,23 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             return ""
         return str(row["name"] or row["id"])
 
-    def _resize_keep_anchor(self) -> None:
-        new = self._calc_size()
-        if new == self.size():
-            self.update()
-            return
-        self.resize(new)
-        self.update()
+    def augments_button_rect_global(self) -> QRect:
+        b = self.btn_augments
+        return QRect(b.mapToGlobal(QPoint(0, 0)), b.size())
+
+    def settings_button_rect_global(self) -> QRect:
+        b = self.btn_settings
+        return QRect(b.mapToGlobal(QPoint(0, 0)), b.size())
 
     # -- placement / dragging ----------------------------------------------
     def place(self, screen_geo: QRect, dpr: float = 1.0, saved_pos: Optional[list[int]] = None,
               saved_rect: Optional[Any] = None) -> None:
-        """Place the fixed-size bar: saved x/y only, w/h always the locked size.
+        """Place the bar: saved x·y only, size is always the exact dynamic size.
 
-        Older settings may hold a stretched/oversized rect (e.g. 328×85): its
-        size is ignored and the bar comes back at the exact 6-slot fixed size
-        with the bottom edge kept where it was (the bar sits above the item
-        HUD), clamped fully inside the overlay monitor.
+        Older settings may hold a stretched/oversized rect: its width is
+        ignored and the bar comes back at the exact content size with the
+        bottom edge kept where it was (the bar sits above the item HUD),
+        clamped fully inside the overlay monitor.
         """
         self._screen_geo = QRect(screen_geo)
         design = self._calc_size()
@@ -3286,22 +3551,19 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         if rect is not None:
             rx, ry, _rw, rh = rect
             x = rx
-            y = ry + (rh - design.height())
+            y = ry + (rh - mh)
             x, y, w, h = _clamp_rect_to_screens(x, y, mw, mh, screens, mw, mh)
             self.setGeometry(int(x), int(y), int(w), int(h))
             return
-        w, h = mw, mh
         if saved_pos and len(saved_pos) == 2:
             x = screen_geo.x() + int(saved_pos[0])
             y = screen_geo.y() + int(saved_pos[1])
         else:
-            x = screen_geo.x() + (screen_geo.width() - w) // 2
+            x = screen_geo.x() + (screen_geo.width() - mw) // 2
             y = screen_geo.y() + int(screen_geo.height() * 0.80)
         # default / legacy position: clamped to the overlay monitor itself
-        x, y, w2, h2 = _clamp_rect_to_screens(x, y, w, h, [QRect(screen_geo)], mw, mh)
-        if (w2, h2) != (w, h):
-            self.resize(w2, h2)
-        self.move(int(x), int(y))
+        x, y, w2, h2 = _clamp_rect_to_screens(x, y, mw, mh, [QRect(screen_geo)], mw, mh)
+        self.setGeometry(int(x), int(y), int(w2), int(h2))
 
     def relative_pos(self) -> Optional[list[int]]:
         if self._screen_geo is None:
@@ -3359,12 +3621,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     def mousePressEvent(self, e):  # noqa: N802
         if e.button() != Qt.LeftButton or self.click_through:
             return
-        pos = e.position().toPoint()
-        edges = self._edges_at(pos)
-        if edges:
-            self._begin_edge_resize(edges, e.globalPosition().toPoint())
-            e.accept()
-            return
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
         e.accept()
 
@@ -3384,23 +3640,13 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             self.move(target)
 
     def mouseMoveEvent(self, e):  # noqa: N802
-        if self._resize_edges and (e.buttons() & Qt.LeftButton):
-            self._apply_edge_resize(e.globalPosition().toPoint())
-            e.accept()
-            return
         if self._drag is not None and (e.buttons() & Qt.LeftButton):
             self._drag_to(e.globalPosition().toPoint())
             e.accept()
             return
-        self._update_hover_cursor(e.position().toPoint())
         self._update_hover(e.position())
 
     def mouseReleaseEvent(self, e):  # noqa: N802
-        if self._resize_edges:
-            self._resize_edges = Qt.Edge(0)
-            self._resize_start_geo = None
-            self._resize_start_gpos = None
-            self._schedule_geometry_save()
         if self._drag is not None:
             self._drag = None
             if self.on_moved is not None:
@@ -3430,9 +3676,26 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
 
+        spec = self._layout_spec()
         m = self._metrics()
 
-        # --- 6 fixed item slots (left aligned, compact) ---
+        # --- subtle vertical dividers ---
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 34))
+        for d in spec.get("dividers") or []:
+            p.drawRoundedRect(d, 0.5, 0.5)
+
+        # --- slim waiting pill: compact status text ---
+        if self.mode != "build":
+            st = spec.get("status")
+            if st:
+                p.setFont(_ui_font(self.STATUS_FONT_PX, True))
+                p.setPen(QColor(232, 237, 248))
+                p.drawText(_aligned(st["rect"]), Qt.AlignVCenter | Qt.AlignLeft, st["text"])
+            p.end()
+            return
+
+        # --- 6 fixed item slots (left aligned) ---
         states = self.items_state()
         slot = float(m["slot"])
         rad = max(2.0, min(7.0, slot * 0.2))
@@ -3493,6 +3756,477 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 p.drawText(_aligned(QRectF(c.x() - br, c.y() - br, br * 2.0, br * 2.0)), Qt.AlignCenter, "✓")
             # order-number badges are gone — the player chooses the order.
         p.end()
+
+
+def _repolish(widget: Any) -> None:
+    """Re-apply the QSS property selectors after a dynamic property change."""
+    try:
+        st = widget.style()
+        st.unpolish(widget)
+        st.polish(widget)
+        widget.update()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Upward popovers anchored to the single bar (`증강` editor · `⚙` settings)
+# ---------------------------------------------------------------------------
+
+
+class _BarPopover(QWidget):
+    """Shared frameless glass popover that opens ABOVE the single item bar.
+
+    Closes on Escape, on a click outside (except the bar button that toggles
+    it) and via `close_popover()` when the same bar button is pressed again.
+    """
+
+    POPOVER_W = 280
+    ANCHOR_GAP = 6
+    MIN_H = 40
+
+    def __init__(self, bar: "ItemBarWindow", parent=None):
+        super().__init__(parent)
+        self.bar = bar
+        self.on_closed = None
+        self._anchor = QRect()
+        self._filt_on = False
+        self._watch_ticks = 0
+        self._was_active = False
+        # Windows-only watchdog: clicking the game (another process) makes
+        # activeWindow() leave us — close the popover then.
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(200)
+        self._watch_timer.timeout.connect(self._watch_activation)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    # -- overridable ---------------------------------------------------------
+    def anchor_rect(self) -> QRect:
+        return QRect(self._anchor)
+
+    def refresh_content(self) -> None:  # pragma: no cover - overridden
+        pass
+
+    # -- geometry / show -----------------------------------------------------
+    def _content_height(self, w: int) -> int:
+        lay = self.layout()
+        if lay is None:
+            return self.MIN_H
+        lay.activate()
+        try:
+            if lay.hasHeightForWidth():
+                h = int(lay.totalHeightForWidth(int(w)))
+            else:
+                h = int(lay.sizeHint().height())
+        except Exception:
+            h = int(lay.sizeHint().height())
+        return max(self.MIN_H, h)
+
+    def _fit_and_place(self) -> None:
+        w = int(self.POPOVER_W)
+        h = self._content_height(w)
+        anchor = self.anchor_rect()
+        if anchor.isNull():
+            anchor = QRect(self.x(), self.y(), 1, 1)
+        # sit strictly ABOVE the bar's top edge (the anchor button is centred in
+        # the 43px bar, so its own top is inside the bar)
+        anchor_top = anchor.top()
+        try:
+            if self.bar is not None and self.bar.isVisible():
+                anchor_top = min(anchor_top, self.bar.mapToGlobal(QPoint(0, 0)).y())
+        except Exception:
+            pass
+        screens = _screen_rects()
+        scr = _screen_for_rect(anchor, screens) if screens else None
+        x = anchor.center().x() - w // 2
+        y = anchor_top - h - int(self.ANCHOR_GAP)
+        if scr is not None:
+            x = max(scr.left() + 2, min(x, scr.left() + scr.width() - w - 2))
+            y = max(scr.top() + 2, y)
+        self.setGeometry(int(x), int(y), w, h)
+
+    def show_above(self, anchor_global: Optional[QRect] = None) -> None:
+        if anchor_global is not None and not anchor_global.isNull():
+            self._anchor = QRect(anchor_global)
+        self.refresh_content()
+        self._fit_and_place()
+        if not self.isVisible():
+            self.show()
+        try:
+            self.raise_()
+        except Exception:
+            pass
+        try:
+            self.activateWindow()
+        except Exception:
+            pass
+        self._focus_default()
+
+    def _focus_default(self) -> None:
+        pass
+
+    def close_popover(self) -> None:
+        if self.isVisible():
+            self.hide()
+        cb = self.on_closed
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _watch_activation(self) -> None:
+        if not self.isVisible():
+            self._watch_timer.stop()
+            return
+        self._watch_ticks += 1
+        if self._watch_ticks < 2:        # allow the open/activateWindow to settle
+            return
+        try:
+            if QApplication.activePopupWidget() is not None:
+                return
+            if QApplication.activeWindow() is self:
+                self._was_active = True
+            elif self._was_active:
+                self._was_active = False
+                self.close_popover()
+        except Exception:
+            pass
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        app = QApplication.instance()
+        if app is not None and not self._filt_on:
+            app.installEventFilter(self)
+            self._filt_on = True
+        if sys.platform == "win32":
+            self._watch_ticks = 0
+            self._was_active = False
+            self._watch_timer.start()
+
+    def hideEvent(self, e):  # noqa: N802
+        self._watch_timer.stop()
+        app = QApplication.instance()
+        if app is not None and self._filt_on:
+            app.removeEventFilter(self)
+            self._filt_on = False
+        super().hideEvent(e)
+
+    def keyPressEvent(self, e):  # noqa: N802
+        if e.key() == Qt.Key_Escape:
+            self.close_popover()
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    def eventFilter(self, obj, ev):  # noqa: N802
+        try:
+            if not self.isVisible():
+                return False
+            t = ev.type()
+            if t == QEvent.MouseButtonPress:
+                gp = ev.globalPosition().toPoint()
+                if self.geometry().contains(gp):
+                    return False
+                anchor = self.anchor_rect()
+                if not anchor.isNull() and anchor.contains(gp):
+                    return False       # the bar's own button toggles this popover
+                if QApplication.activePopupWidget() is not None:
+                    return False       # combo-box dropdown etc.
+                wgt = QApplication.widgetAt(gp)
+                if wgt is not None and (wgt is self or self.isAncestorOf(wgt)):
+                    return False
+                self.close_popover()
+                return False
+            if t == QEvent.KeyPress:
+                if ev.key() == Qt.Key_Escape:
+                    self.close_popover()
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def paintEvent(self, e):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        W = float(self.width())
+        H = float(self.height())
+        rect = QRectF(0.5, 0.5, W - 1.0, H - 1.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 12.0, 12.0)
+        shadow = QPainterPath()
+        shadow.addRoundedRect(rect.translated(0.0, 2.0), 12.0, 12.0)
+        p.fillPath(shadow, QColor(0, 0, 0, 90))
+        p.fillPath(path, QColor(8, 12, 24, 238))
+        pen = QPen(QColor(255, 255, 255, 44))
+        pen.setWidthF(1.0)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        p.end()
+
+
+class AugmentPopover(_BarPopover):
+    """`증강` upward popover: picked chips (click to remove) + unified search."""
+
+    POPOVER_W = 280
+    MAX_RESULTS = 8
+    RESULTS_MAX_H = 152
+    ROW_H = 28
+
+    def __init__(self, owner: Any, bar: "ItemBarWindow", parent=None):
+        super().__init__(bar, parent)
+        self.owner = owner
+        self.setWindowTitle("증강 수정")
+        self.results: list[dict[str, Any]] = []
+        self.result_buttons: list[QPushButton] = []
+        self.chip_buttons: list[QPushButton] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+        self.chips_host, self.chips_layout = _flow_row(hspacing=4, vspacing=4)
+        lay.addWidget(self.chips_host)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("증강 검색 (등급 무관 · 초성 가능)")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(0)
+        self.search.textChanged.connect(self._fill_results)
+        self.search.returnPressed.connect(self._add_first)
+        lay.addWidget(self.search)
+        self.results_host = QWidget()
+        self.results_layout = QVBoxLayout(self.results_host)
+        self.results_layout.setContentsMargins(0, 0, 0, 0)
+        self.results_layout.setSpacing(3)
+        self.results_scroll = QScrollArea()
+        self.results_scroll.setFrameShape(QFrame.NoFrame)
+        self.results_scroll.setWidgetResizable(True)
+        self.results_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.results_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"
+        )
+        self.results_scroll.setWidget(self.results_host)
+        self.results_scroll.setVisible(False)
+        lay.addWidget(self.results_scroll)
+        self.setFixedWidth(self.POPOVER_W)
+
+    def anchor_rect(self) -> QRect:
+        if self.bar is not None and self.bar.isVisible():
+            r = self.bar.augments_button_rect_global()
+            if not r.isNull():
+                return r
+        return QRect(self._anchor)
+
+    def _focus_default(self) -> None:
+        try:
+            self.search.setFocus(Qt.PopupFocusReason)
+        except Exception:
+            pass
+
+    # -- content -------------------------------------------------------------
+    def _excluded(self) -> set[int]:
+        """Only already-picked augments are hidden from search (offered cards stay)."""
+        st = getattr(self.owner, "state", {}) or {}
+        return {int(x) for x in (st.get("picks") or [])}
+
+    def refresh_content(self) -> None:
+        owner = self.owner
+        if owner is None:
+            return
+        picks = [p for p in (getattr(owner, "view", {}) or {}).get("picks") or [] if isinstance(p, dict)]
+        _take_all(self.chips_layout)
+        self.chip_buttons = []
+        for p in picks:
+            aid = int(p.get("id") or 0)
+            name = str(p.get("name") or aid)
+            btn = _pick_chip_button(owner, aid, name, p.get("cell"), self._remove_pick,
+                                    max_name_px=120)
+            self.chips_layout.addWidget(btn)
+            self.chip_buttons.append(btn)
+        self.chips_host.setVisible(bool(picks))
+        self._fill_results()
+
+    def _fill_results(self, *_args) -> None:
+        if self.owner is None:
+            return
+        _take_all(self.results_layout)
+        self.result_buttons = []
+        self.results = []
+        q = self.search.text().strip()
+        if not q:
+            self.results_scroll.setVisible(False)
+            self._relayout_self()
+            return
+        try:
+            rows = list(self.owner.store.search_augments_unified(
+                q, exclude=self._excluded(), limit=self.MAX_RESULTS))
+        except Exception:
+            rows = []
+        self.results = rows
+        for row in rows:
+            btn = _augment_result_button(self.owner, row, self._add_augment, icon_size=20)
+            self.results_layout.addWidget(btn)
+            self.result_buttons.append(btn)
+        if rows:
+            n = len(rows)
+            spacing = max(0, int(self.results_layout.spacing()))
+            h = min(self.RESULTS_MAX_H, n * self.ROW_H + max(0, n - 1) * spacing)
+            self.results_scroll.setFixedHeight(int(h) + 2)
+            self.results_scroll.setVisible(True)
+        else:
+            self.results_scroll.setVisible(False)
+        self._relayout_self()
+
+    def _relayout_self(self) -> None:
+        if self.isVisible():
+            self._fit_and_place()
+
+    def _add_augment(self, aug_id: int) -> None:
+        owner = self.owner
+        if owner is None:
+            return
+        if self.search.text():
+            self.search.blockSignals(True)
+            self.search.clear()
+            self.search.blockSignals(False)
+        try:
+            owner.add_pick(int(aug_id), notify=False, source="manual")
+        except Exception:
+            pass
+        self.refresh_content()
+        self._relayout_self()
+
+    def _add_first(self) -> None:
+        if self.results:
+            self._add_augment(int(self.results[0]["id"]))
+
+    def _remove_pick(self, aug_id: int) -> None:
+        owner = self.owner
+        if owner is None:
+            return
+        try:
+            owner.remove_pick(int(aug_id))
+        except Exception:
+            pass
+        self.refresh_content()
+        self._relayout_self()
+
+
+class SettingsPopover(_BarPopover):
+    """`⚙` upward popover: monitor choice (if >1), onnj.gg sync, OCR status."""
+
+    POPOVER_W = 236
+
+    def __init__(self, owner: Any, bar: "ItemBarWindow", parent=None):
+        super().__init__(bar, parent)
+        self.owner = owner
+        self.setWindowTitle("설정")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+        # monitor row — only shown when more than one screen exists
+        self.monitor_row = QWidget()
+        mrow = QHBoxLayout(self.monitor_row)
+        mrow.setContentsMargins(0, 0, 0, 0)
+        mrow.setSpacing(6)
+        mon_lbl = QLabel("모니터")
+        mon_lbl.setObjectName("small")
+        mrow.addWidget(mon_lbl)
+        self.monitor_combo = QComboBox()
+        screens = QApplication.screens() if QApplication.instance() is not None else []
+        for i in range(max(1, len(screens))):
+            self.monitor_combo.addItem(f"{i + 1}번", i + 1)
+        try:
+            cur = max(1, int(getattr(owner, "monitor", 1) or 1))
+            self.monitor_combo.setCurrentIndex(max(0, min(self.monitor_combo.count() - 1, cur - 1)))
+        except Exception:
+            pass
+        self.monitor_combo.currentIndexChanged.connect(self._on_monitor)
+        mrow.addWidget(self.monitor_combo, 1)
+        lay.addWidget(self.monitor_row)
+        self.monitor_row.setVisible(len(screens) > 1)
+        self.btn_sync = QPushButton("최신 데이터 가져오기")
+        self.btn_sync.setObjectName("headerBtn")
+        self.btn_sync.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_sync.setToolTip("새 패치 때 onnj.gg에서 최신 데이터를 지금 다시 받습니다")
+        self.btn_sync.clicked.connect(self._sync)
+        lay.addWidget(self.btn_sync)
+        self.status_label = QLabel("최근 인식: 대기 중")
+        self.status_label.setObjectName("ingameDim")
+        self.status_label.setWordWrap(True)
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_label.setToolTip("최근 화면 인식 결과 (자세한 기록: overlay_detect.log)")
+        lay.addWidget(self.status_label)
+        self.log_hint = QLabel("자세한 기록: overlay_detect.log")
+        self.log_hint.setObjectName("ingameDim")
+        self.log_hint.setWordWrap(True)
+        self.log_hint.setMinimumWidth(0)
+        self.log_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lay.addWidget(self.log_hint)
+        self.setFixedWidth(self.POPOVER_W)
+
+    def anchor_rect(self) -> QRect:
+        if self.bar is not None and self.bar.isVisible():
+            r = self.bar.settings_button_rect_global()
+            if not r.isNull():
+                return r
+        return QRect(self._anchor)
+
+    def refresh_content(self) -> None:
+        owner = self.owner
+        if owner is None:
+            return
+        syncing = getattr(owner, "sync_worker", None) is not None
+        self.btn_sync.setEnabled(not syncing)
+        self.btn_sync.setText("동기화 중…" if syncing else "최신 데이터 가져오기")
+        lbl = getattr(owner, "detect_status_label", None)
+        if lbl is not None:
+            self.status_label.setText(lbl.text() or "최근 인식: 대기 중")
+        try:
+            cur = max(1, int(getattr(owner, "monitor", 1) or 1))
+            idx = max(0, min(self.monitor_combo.count() - 1, cur - 1))
+            if self.monitor_combo.currentIndex() != idx:
+                self.monitor_combo.blockSignals(True)
+                self.monitor_combo.setCurrentIndex(idx)
+                self.monitor_combo.blockSignals(False)
+        except Exception:
+            pass
+
+    def _on_monitor(self, idx: int) -> None:
+        owner = self.owner
+        if owner is None:
+            return
+        try:
+            mon = int(self.monitor_combo.itemData(int(idx)) or (int(idx) + 1))
+        except Exception:
+            mon = int(idx) + 1
+        try:
+            owner.set_monitor(mon)
+        except Exception:
+            pass
+
+    def _sync(self) -> None:
+        owner = self.owner
+        if owner is None:
+            return
+        try:
+            owner.start_sync()
+        except Exception:
+            pass
+        self.refresh_content()
+        self._relayout_self()
+
+    def _relayout_self(self) -> None:
+        if self.isVisible():
+            self._fit_and_place()
+
+
 
 # ---------------------------------------------------------------------------
 # Toast (#1) — short click-through recognition feedback at the top of the screen
@@ -4488,6 +5222,10 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.item_bar_visible = True   # always-on item bar (no toggle)
         self.item_bar.on_moved = self._on_item_bar_moved
         self.item_bar.on_geometry_changed = self._on_item_bar_geometry_changed
+        self.item_bar.on_direction = self.choose_direction
+        self.item_bar.on_augments_clicked = self.toggle_augments_popover
+        self.item_bar.on_settings_clicked = self.toggle_settings_popover
+        self.item_bar.on_quit = self.quit_app
         self.toast = ToastWindow(parent=None)
 
         self.setWindowTitle(APP_NAME)
@@ -4503,6 +5241,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
         self._build_ui()
         self._restore_geometry()
+        # upward popovers anchored to the single item bar (`증강` / `⚙`)
+        self.aug_popover = AugmentPopover(self, self.item_bar, parent=None)
+        self.aug_popover.on_closed = lambda: self.item_bar.set_augments_open(False)
+        self.settings_popover = SettingsPopover(self, self.item_bar, parent=None)
+        self.settings_popover.on_closed = lambda: self.item_bar.set_settings_open(False)
         self._install_shortcuts()
         self.item_icons.updated.connect(self._on_item_icon)
         self.champ_icons.updated.connect(self.champ_picker.refresh_icon)
@@ -4798,12 +5541,39 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
     def _on_monitor_changed(self, idx: int) -> None:
         try:
-            self.monitor = max(1, int(self.monitor_combo.itemData(int(idx)) or (int(idx) + 1)))
+            mon = max(1, int(self.monitor_combo.itemData(int(idx)) or (int(idx) + 1)))
         except Exception:
-            self.monitor = max(1, int(idx) + 1)
+            mon = max(1, int(idx) + 1)
+        self.set_monitor(mon)
+
+    def set_monitor(self, monitor: int) -> bool:
+        """Switch the overlay monitor (single-bar ⚙ popover or hidden 설정 page)."""
+        mon = max(1, int(monitor))
+        if mon == int(self.monitor or 0):
+            return False
+        self.monitor = mon
+        try:
+            idx = max(0, min(self.monitor_combo.count() - 1, mon - 1))
+            if self.monitor_combo.currentIndex() != idx:
+                self.monitor_combo.blockSignals(True)
+                self.monitor_combo.setCurrentIndex(idx)
+                self.monitor_combo.blockSignals(False)
+        except Exception:
+            pass
+        try:
+            if self.settings_popover is not None:
+                self.settings_popover.refresh_content()
+        except Exception:
+            pass
         self._monitor_rect = None
         self._last_live_key = None
         self._save_settings()
+        try:
+            self._ensure_overlay_screen()
+            self._update_item_bar()
+        except Exception:
+            pass
+        return True
 
     def show_page(self, index: int) -> None:
         """Switch the control window between the single main view (0) and ⚙ 설정 (1)."""
@@ -4901,27 +5671,29 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             app.quit()
 
     def _bring_to_front(self) -> None:
-        """Show the control window and bring it to the foreground."""
+        """Bring the single floating item bar (the only visible UI) to the front."""
         try:
-            if self.isMinimized():
-                self.showNormal()
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            if self.item_bar_visible:
+                self._update_item_bar()
+                self.item_bar.show_overlay()
+                self.item_bar.raise_()
         except Exception:
             pass
         if sys.platform == "win32":
             try:
                 import ctypes
-                hwnd = int(self.winId())
-                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                hwnd = int(self.item_bar.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 5)  # SW_SHOW
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
             except Exception:
                 pass
 
     def activate_from_second_instance(self) -> None:
-        """Another launch asked this running instance to come to the front."""
-        self.manual_open = True
+        """Another launch asked this running instance to come to the front.
+
+        The large control window no longer exists on screen — the single item
+        bar is focused instead.
+        """
         self._panel_user_opened = True
         self._bring_to_front()
 
@@ -5000,7 +5772,18 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._update_item_bar()
         self._render_card_overlay()
         self._render_main_view()
+        self._render_popovers()
         self._sync_item_set()
+
+    def _render_popovers(self) -> None:
+        """Keep an open upward popover (`증강` / `⚙`) in sync with state."""
+        for pop in (getattr(self, "aug_popover", None), getattr(self, "settings_popover", None)):
+            if pop is not None and pop.isVisible():
+                try:
+                    pop.refresh_content()
+                    pop._fit_and_place()
+                except Exception:
+                    pass
 
     # -- dynamic directions / owned items (#2 #4 #8) ------------------------
     def _apply_recommendation(self) -> None:
@@ -5283,10 +6066,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self.in_game = False
             if prev_in_game:
                 # game ended: auto reset (picks / slots / rerolled_slots /
-                # card_overlay / item_bar / last_detection …) → 대기 중 화면
+                # card_overlay / last_detection …) → the single bar shrinks to
+                # its compact `대기 중` pill instead of disappearing
                 self._reset_round_state(champion=None, owned=[], refresh=False)
-                if self.item_bar.isVisible():
-                    self.item_bar.hide()
                 try:
                     self.toast.finish_now()
                 except Exception:
@@ -5461,25 +6243,32 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             return
         self._screen, self._screen_geo, self._dpr = best
         self.card_overlay.configure(self._monitor_rect, self._screen_geo, self._dpr)
-        # item bar: fixed-size bar — restore its saved position when present,
+        # item bar: single-bar UI — restore its saved position when present,
         # else place inside the overlay monitor (both clamped on-screen)
         self.item_bar.place(
             self._screen_geo, self._dpr, self.settings.get("item_bar_pos"),
             saved_rect=self.settings.get("item_bar_rect"),
         )
+        self._render_popovers()
 
     def _update_item_bar(self) -> None:
         if self._screen_geo is None:
             self._ensure_overlay_screen()
         ch = self.store.champion(self.state.get("champion"))
         rec = self.directions
+        picks = self.state.get("picks") or []
+        self.item_bar.set_pick_count(len(picks))
         if rec and ch:
+            opts = [o for o in (rec.get("options") or []) if isinstance(o, dict)]
+            self.item_bar.set_directions(opts, rec.get("selected"), rec.get("auto"))
+            self.item_bar.set_mode("build")
             self.item_bar.set_build(rec.get("slots") or [], int(rec.get("steps") or 0), self.owned_item_ids)
-            show = bool(self.item_bar_visible and (rec.get("slots") or []))
         else:
+            self.item_bar.set_directions([], None, None)
+            self.item_bar.set_mode("waiting")
+            self.item_bar.set_status("대기 중")
             self.item_bar.set_build([], 0, self.owned_item_ids)
-            show = False
-        if show:
+        if self.item_bar_visible:
             self.item_bar.show_overlay()
         elif self.item_bar.isVisible():
             self.item_bar.hide()
@@ -5508,10 +6297,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             pass
 
     def open_champion_picker(self) -> None:
-        """Show the inline champion picker (portrait grid + search)."""
-        if not self.isVisible():
-            self.manual_open = True
-            self.show()
+        """Show the inline champion picker inside the hidden controller view.
+
+        The large control window is never shown on screen any more; the picker
+        therefore stays hidden with it (champions are auto-detected by LCU).
+        """
         self.show_page(0)
         try:
             self.champ_picker.open_picker()
@@ -5653,31 +6443,57 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._render_ingame_view()
         self.item_bar.update()
 
-    # -- manual / item bar / click-through / capture toggles ----------------
+    # -- single floating bar UI (the large control window is never shown) ----
     def show_panel(self) -> None:
-        self.manual_open = True
-        if self.isMinimized():
-            self.showNormal()
-        self.show()
-        self.raise_()
-        try:
-            self.activateWindow()
-        except Exception:
-            pass
+        """Show/focus the single floating item bar (the only visible UI)."""
+        self.manual_open = False
+        if self.item_bar_visible:
+            self._update_item_bar()
+            self.item_bar.show_overlay()
+
+    def toggle_augments_popover(self, force: Optional[bool] = None) -> None:
+        """`증강` bar button: toggle the upward augment-editor popover."""
+        pop = self.aug_popover
+        if pop is None:
+            return
+        on = (not pop.isVisible()) if force is None else bool(force)
+        if on:
+            self.toggle_settings_popover(False)
+            if not self.item_bar.isVisible():
+                self._update_item_bar()
+            self._panel_user_opened = True
+            self.item_bar.set_augments_open(True)
+            pop.show_above(self.item_bar.augments_button_rect_global())
+        else:
+            pop.close_popover()
+            self.item_bar.set_augments_open(False)
+        self.manual_open = bool(pop.isVisible())
+
+    def toggle_settings_popover(self, force: Optional[bool] = None) -> None:
+        """`⚙` bar button: toggle the compact upward settings popover."""
+        pop = self.settings_popover
+        if pop is None:
+            return
+        on = (not pop.isVisible()) if force is None else bool(force)
+        if on:
+            self.toggle_augments_popover(False)
+            if not self.item_bar.isVisible():
+                self._update_item_bar()
+            self.item_bar.set_settings_open(True)
+            pop.show_above(self.item_bar.settings_button_rect_global())
+        else:
+            pop.close_popover()
+            self.item_bar.set_settings_open(False)
 
     def toggle_manual(self, force: Optional[bool] = None) -> None:
-        on = (not self.manual_open) if force is None else bool(force)
-        was_open = bool(self.manual_open) or self.isVisible()
-        _startup_log("toggle_manual on=%s was_open=%s" % (on, was_open))
-        self.manual_open = on
-        if on:
-            self._panel_user_opened = True
-            if self.isMinimized():
-                self.showNormal()
-            self.show()
-            self.raise_()
-        else:
-            self.hide()
+        """F7: toggle the `증강` editor popover above the single bar.
+
+        The large control panel no longer exists on screen — F7 (and the bar's
+        `증강` button) open the upward augment editor instead.
+        """
+        on = (not self.aug_popover.isVisible()) if force is None else bool(force)
+        _startup_log("toggle_manual on=%s" % on)
+        self.toggle_augments_popover(on)
 
     def start_capture(self) -> None:
         if self.capture_worker is not None:
@@ -5722,6 +6538,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         lbl = getattr(self, "detect_status_label", None)
         if lbl is not None:
             lbl.setText(text)
+        try:
+            if self.settings_popover is not None:
+                self.settings_popover.refresh_content()
+        except Exception:
+            pass
 
     # -- detection handling ---------------------------------------------------
     def _resolve_detection(self, det: vision.Detection) -> tuple[list[int], list[vision.CardMatch]]:
@@ -5843,6 +6664,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.sync_worker = SyncWorker(_writable_data_dir())
         self.sync_worker.finished_result.connect(self.on_sync_done)
         self.sync_worker.start()
+        try:
+            if self.settings_popover is not None:
+                self.settings_popover.refresh_content()
+        except Exception:
+            pass
 
     def on_sync_done(self, ok: bool, message: str) -> None:
         self.sync_worker = None
@@ -5886,9 +6712,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             # positions + sizes of both overlays survive a restart
             "control_rect": {"x": int(g.x()), "y": int(g.y()), "w": int(g.width()), "h": saved_h},
             "item_bar_rect": {"x": int(ib.x()), "y": int(ib.y()), "w": int(ib.width()), "h": int(ib.height())},
-            # layout generation of the item bar: 3 = fixed 33px slots with the
-            # same 5px padding on all four sides and no order-number badges
-            "item_bar_layout": 3,
+            # layout generation of the item bar: 4 = single floating bar
+            # (33px slots + direction pills + 증강/⚙/✕, dynamic width, 43px)
+            "item_bar_layout": 4,
         })
         pos = self.item_bar.relative_pos()
         if pos:
@@ -5922,6 +6748,13 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         try:
             self.card_overlay.clear()
             self.card_overlay.close()
+        except Exception:
+            pass
+        try:
+            for pop in (getattr(self, "aug_popover", None), getattr(self, "settings_popover", None)):
+                if pop is not None:
+                    pop.hide()
+                    pop.close()
         except Exception:
             pass
         try:
@@ -6004,7 +6837,7 @@ def create_app(argv: Optional[list[str]] = None) -> tuple[QApplication, ControlW
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--monitor", type=int, default=None, help="mss 모니터 번호 (1=주 모니터)")
     parser.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"), default=None, help="캡처 영역 제한")
-    parser.add_argument("--manual", action="store_true", help="제어 패널을 열고 시작")
+    parser.add_argument("--manual", action="store_true", help="호환용 인자 (이제 항상 미니 바만 표시)")
     parser.add_argument("--no-capture", action="store_true", help="화면 캡처를 켜지 않고 시작")
     parser.add_argument("--no-live", action="store_true", help="Live Client / LCU 연결을 끄고 시작")
     parser.add_argument("--data", default=None, help="mayhem_data.json 경로 직접 지정")

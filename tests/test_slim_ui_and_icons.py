@@ -316,6 +316,9 @@ class SlimUiRoundTests(unittest.TestCase):
         self._wins.append(w)
         if show:
             w.show_panel()
+            # internal controller view (never shown by the app itself) is shown
+            # explicitly so its layout/widgets can be inspected here
+            w.show()
             self._pump()
         return w
 
@@ -591,19 +594,18 @@ class SlimUiRoundTests(unittest.TestCase):
         bar.set_build(items, 4, owned_ids={6631, 3046})
         design = bar._calc_size()
         self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
-        # fixed size: minimum == maximum == the exact 6-slot content size
-        self.assertEqual((design.width(), design.height()), (228, 43))
-        self.assertEqual((bar.minimumWidth(), bar.minimumHeight()), (228, 43))
-        self.assertEqual((bar.maximumWidth(), bar.maximumHeight()), (228, 43))
+        # locked height 43px; width fits the content exactly (min == max)
+        self.assertEqual(design.height(), 43)
+        self.assertEqual((bar.minimumHeight(), bar.maximumHeight()), (43, 43))
+        self.assertEqual((bar.minimumWidth(), bar.maximumWidth()), (design.width(), design.width()))
         # user tries to drag the corner far below the minimum → nothing changes
         bar._begin_edge_resize(Qt.RightEdge | Qt.BottomEdge,
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
         bar._apply_edge_resize(QPoint(bar.x() - 2000, bar.y() - 2000))
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
-        self.assertEqual(bar.minimumWidth(), 228)
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         self.assertEqual(bar.minimumHeight(), 43)
-        # the mini bar has NO direction buttons / alt area
-        self.assertFalse(hasattr(bar, "direction_buttons_state"))
+        # the bar carries direction pills only when options exist + no alt area
+        self.assertEqual(bar.direction_buttons_state(), [])
         self.assertFalse(hasattr(bar, "alt_state"))
         # symmetric 5px padding on all four sides; every slot is the fixed 33px tile
         for i in range(6):
@@ -614,9 +616,11 @@ class SlimUiRoundTests(unittest.TestCase):
             self.assertEqual(r.top(), float(bar.PAD))
             self.assertLessEqual(r.right(), bar.width() - bar.PAD + 0.01)
             self.assertLessEqual(r.bottom(), bar.height() - bar.PAD + 0.01)
+        spec = bar._layout_spec()
+        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
         # a plain resize() below the minimum is ignored/clamped by Qt
         bar.resize(10, 10)
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         bar.close()
 
 

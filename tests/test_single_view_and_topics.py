@@ -83,6 +83,9 @@ class SingleViewAndTopicTests(unittest.TestCase):
         )
         self._wins.append(w)
         w.show_panel()
+        # the app itself never shows the big control window; these tests inspect
+        # the internal controller view, so it is shown explicitly here
+        w.show()
         self._pump()
         return w
 
@@ -241,7 +244,12 @@ class SingleViewAndTopicTests(unittest.TestCase):
         self.assertIsNone(w.last_detection)
         self.assertFalse(w.card_overlay.isVisible())
         self.assertEqual(w.card_overlay.entries, [])
-        self.assertFalse(w.item_bar.isVisible())
+        # the single bar never disappears: it shrinks to the compact `대기 중` pill
+        self.assertTrue(w.item_bar.isVisible())
+        self.assertEqual(w.item_bar.mode, "waiting")
+        self.assertEqual(w.item_bar.height(), 43)
+        self.assertTrue(all(s["id"] is None for s in w.item_bar.items_state()))
+        self.assertEqual(w.item_bar.direction_buttons_state(), [])
         self.assertTrue(w.waiting_view.isVisible())
         self.assertFalse(w.ingame_view.isVisible())
         self.assertEqual(w.waiting_view.status_label.text(), "LoL 게임·픽창 대기 중")
@@ -339,16 +347,27 @@ class SingleViewAndTopicTests(unittest.TestCase):
         w.choose_champion("Garen")          # 기본/치명타/탱커/AD
         self._pump()
         bar = w.item_bar
-        # the mini bar has no direction buttons at all
+        # direction pills live on the single bar, right of the 6 slots
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
+        self.assertEqual(bar.height(), 43)
+        st = bar.direction_buttons_state()
+        self.assertEqual([d["label"] for d in st], [o["label"] for o in w.directions["options"]])
+        heights = {d["rect"].height() for d in st}
+        self.assertEqual(heights, {float(bar.BTN_H)})      # uniform height inside 43px
+        self.assertLessEqual(bar.BTN_H, 25)
+        widths = {d["label"]: d["rect"].width() for d in st}
+        self.assertIn("기본", widths)
+        self.assertEqual(widths["기본"], widths["탱커"])
+        self.assertLessEqual(widths["기본"], 38)
+        # the internal in-game view still mirrors the same option buttons
         w.in_game = True
         w._render_main_view()
         self._pump()
         ing = w.ingame_view
         self.assertTrue(ing.arch_buttons)
         heights = {b.height() for b in ing.arch_buttons}
-        self.assertEqual(len(heights), 1)               # uniform height
+        self.assertEqual(len(heights), 1)
         self.assertLessEqual(max(heights), 20)
         widths = {b.text(): b.width() for b in ing.arch_buttons}
         self.assertIn("기본", widths)
@@ -364,31 +383,41 @@ class SingleViewAndTopicTests(unittest.TestCase):
         bar = w.item_bar
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
-        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar.height(), 43)
+        # no direction pills → 6 slots + divider + 증강 + ⚙ + ✕ only
+        self.assertEqual(bar.direction_buttons_state(), [])
+        spec = bar._layout_spec()
+        self.assertEqual(len(spec["dividers"]), 1)
+        self.assertEqual(spec["slots"][5].right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
+        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
+        self.assertEqual(spec["buttons"]["settings"].left() - spec["buttons"]["aug"].right(),
+                         float(bar.BTN_GAP))
+        self.assertEqual(bar.width(), int(round(spec["W"])))
         self.assertEqual(bar._metrics()["pad_x"], 5.0)
         self.assertEqual(bar._slot_rect(0).top(), float(bar.PAD))
         self.assertEqual(bar._slot_rect(0).left(), float(bar.PAD))
         self.assertEqual(bar._slot_rect(5).bottom(), float(bar.height() - bar.PAD))
-        self.assertEqual(bar._slot_rect(5).right(), float(bar.width() - bar.PAD))
-        # fixed size: min == max == the locked 6-slot size (cannot shrink)
-        self.assertEqual(bar._min_size(), (228, 43))
-        self.assertEqual((bar.minimumWidth(), bar.minimumHeight()), (228, 43))
-        self.assertEqual((bar.maximumWidth(), bar.maximumHeight()), (228, 43))
+        self.assertEqual(bar._slot_rect(5).right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
+        # min == max == exact content size (height locked 43, width fits content)
+        self.assertEqual(bar._min_size(), (bar.width(), 43))
+        self.assertEqual((bar.minimumWidth(), bar.minimumHeight()), (bar.width(), 43))
+        self.assertEqual((bar.maximumWidth(), bar.maximumHeight()), (bar.width(), 43))
         # an old padded saved rect (171x40) is not pinned — it comes back at the
-        # fixed size with the bottom edge kept
+        # exact content size with the bottom edge kept
         bar2 = overlay.ItemBarWindow(None)
         bar2.set_build([{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)],
                        6, owned_ids=set())
         bar2.place(QRect(0, 0, 1920, 1080), 1.0, None,
                    saved_rect={"x": 300, "y": 600, "w": 171, "h": 40})
-        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
+        self.assertEqual(bar2.height(), 43)
+        self.assertEqual(bar2.width(), bar2._calc_size().width())
         self.assertEqual(bar2.y() + bar2.height(), 640)      # bottom edge kept
-        # still fixed 6-slot icon band after a rebuild
+        # still the exact 6-slot band after a rebuild
         bar2.set_build([{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)],
                        6, owned_ids=set())
         self.assertEqual(bar2._pad(), 5)
         self.assertEqual(bar2.height(), bar2.SLOT + 2 * bar2.PAD)
+        self.assertEqual(bar2.height(), 43)
         self.assertEqual(bar2._slot_rect(0).top(), float(bar2.PAD))
         for i in range(6):
             r = bar2._slot_rect(i)

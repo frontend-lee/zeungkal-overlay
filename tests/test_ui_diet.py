@@ -109,6 +109,9 @@ class UiDietTests(unittest.TestCase):
         self._wins.append(w)
         if show:
             w.show_panel()
+            # internal controller view (never shown by the app itself) is shown
+            # explicitly so its legacy widgets/layout can be inspected here
+            w.show()
             self._pump()
         return w
 
@@ -220,48 +223,61 @@ class UiDietTests(unittest.TestCase):
         w = self._new_window()
         w.apply_monitor({"left": 0, "top": 0, "width": 800, "height": 800})
         bar = w.item_bar
+        # waiting pill (no champion yet): compact width, locked 43px height
         design = bar._calc_size()
-        self.assertEqual((design.width(), design.height()), (228, 43))
+        self.assertEqual(design.height(), 43)
+        self.assertEqual(bar.mode, "waiting")
+        self.assertLess(design.width(), 228)
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         # fixed-size bar: dragging changes only the position
         bar.move(60, 600)
         w._save_settings()
         data = overlay.load_settings()
         self.assertEqual(data["item_bar_rect"],
-                         {"x": 60, "y": 600, "w": 228, "h": 43})
-        # restart: apply_monitor restores the position at the locked fixed size
+                         {"x": 60, "y": 600, "w": design.width(), "h": 43})
+        # restart: apply_monitor restores the position; size follows content
         w2 = self._new_window(settings=data)
         w2.apply_monitor({"left": 0, "top": 0, "width": 800, "height": 800})
         bar2 = w2.item_bar
-        self.assertEqual((bar2.x(), bar2.y(), bar2.width(), bar2.height()), (60, 600, 228, 43))
-        # a rebuild keeps the fixed size (nothing snaps or stretches)
+        self.assertEqual((bar2.x(), bar2.y()), (60, 600))
+        self.assertEqual(bar2.height(), 43)
+        self.assertEqual(bar2.width(), bar2._calc_size().width())
+        # choosing a champion grows the bar to the right (6 slots + directions +
+        # 증강/⚙/✕) while the height stays locked at 43px and x stays put
         w2.choose_champion("Garen")
         self._pump()
-        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
+        self.assertEqual(bar2.height(), 43)
+        self.assertGreater(bar2.width(), 228)
+        self.assertEqual(bar2.width(), bar2._calc_size().width())
+        self.assertEqual(bar2.x(), 60)
+        self.assertLessEqual(bar2.x() + bar2.width(), 800)
         # an old stretched saved rect (320×90 from the resizable version) is not
-        # restored: only x/y matter (bottom edge kept), size comes back fixed
+        # restored: only x/y matter (bottom edge kept), size comes back content-fit
         data_old = {**data, "item_bar_rect": {"x": 90, "y": 500, "w": 320, "h": 90}}
         w3 = self._new_window(settings=data_old)
         w3.apply_monitor({"left": 0, "top": 0, "width": 800, "height": 800})
         bar3 = w3.item_bar
-        self.assertEqual((bar3.width(), bar3.height()), (228, 43))
+        self.assertEqual(bar3.height(), 43)
+        self.assertEqual(bar3.width(), bar3._calc_size().width())
+        self.assertLess(bar3.width(), 228)     # waiting pill, not the old 320
         self.assertEqual(bar3.x(), 90)
         self.assertEqual(bar3.y() + bar3.height(), 500 + 90)
 
     def test_old_item_bar_rect_restores_fixed_size_and_records_layout(self):
         # settings saved by older layouts (larger/scaled rect): the bar keeps
-        # its position (bottom edge anchored) but comes back at the fixed size
+        # its position (bottom edge anchored) but comes back content-fitted
         legacy = {"item_bar_rect": {"x": 120, "y": 700, "w": 342, "h": 79}}
         w = self._new_window(settings=legacy)
         w.apply_monitor({"left": 0, "top": 0, "width": 1920, "height": 1080})
         bar = w.item_bar
         design = bar._calc_size()
-        self.assertEqual((design.width(), design.height()), (228, 43))
-        self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
+        self.assertEqual(design.height(), 43)
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         self.assertEqual(bar.x(), 120)
         self.assertEqual(bar.y() + bar.height(), 700 + 79)   # bottom edge kept
-        # saving now records the fixed-size layout generation
+        # saving now records the single-bar layout generation
         w._save_settings()
-        self.assertEqual(overlay.load_settings()["item_bar_layout"], 3)
+        self.assertEqual(overlay.load_settings()["item_bar_layout"], 4)
 
     def test_item_bar_restore_clamps_offscreen_rect(self):
         scr = self._screen_size()
@@ -280,17 +296,22 @@ class UiDietTests(unittest.TestCase):
 
     def test_geometry_change_is_debounced_into_one_save(self):
         w = self._new_window(show=True)
+        bar = w.item_bar
+        # moving the single bar debounces into ONE owner save
         with mock.patch.object(w, "_save_settings") as save:
-            w.move(30, 40)
-            w.resize(300, 500)
+            bar.move(30, 40)
+            self._pump()
+            self.assertTrue(bar._geom_save_timer.isActive())
+            self.assertEqual(save.call_count, 0)       # not written on every event
+            bar._commit_geometry()
             self._pump()
             self.assertTrue(w._geom_save_timer.isActive())
-            self.assertEqual(save.call_count, 0)       # not written on every event
+            self.assertEqual(save.call_count, 0)
             w._commit_geometry()
             self.assertEqual(save.call_count, 1)       # one debounced save
         # the small overlay notifies the owner through the same debounce
         with mock.patch.object(w, "_save_settings") as save:
-            w.item_bar._on_geometry_committed()
+            bar._on_geometry_committed()
             self._pump()
             self.assertTrue(w._geom_save_timer.isActive())
             w._commit_geometry()
@@ -635,7 +656,7 @@ class UiDietTests(unittest.TestCase):
         self.assertIn("접기", w.btn_min.toolTip())
         # the item bar paints only buttons + 6 slots (no footer/hint row either)
         bar_w = w.item_bar
-        for gone in ("hint_text", "hint_state", "pick_count", "set_hint"):
+        for gone in ("hint_text", "hint_state", "set_hint"):
             self.assertFalse(hasattr(bar_w, gone), gone)
 
     # ======================================================================== extra
@@ -652,23 +673,27 @@ class UiDietTests(unittest.TestCase):
         ]
         bar.set_build(items, 4, owned_ids={6631, 3046})
         design = bar._calc_size()
-        # fixed 33px tiles, 4px gaps, IDENTICAL 5px padding on all four sides
+        # fixed 33px tiles, 4px gaps, IDENTICAL 5px padding on all four sides;
+        # height is locked to 43px while width fits the content (6 slots +
+        # divider + 증강 + ⚙ + ✕, no direction pills here)
         self.assertEqual(bar.SLOT, 33)
         self.assertEqual(bar.GAP, 4)
         self.assertEqual(bar.PAD, 5)
-        self.assertEqual((design.width(), design.height()), (228, 43))
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
-        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
+        self.assertEqual(design.height(), 43)
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
+        self.assertGreater(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
         m = bar._metrics()
         self.assertEqual(m["slot"], 33.0)
         self.assertEqual(m["gap"], 4.0)
         self.assertEqual(m["pad_x"], 5.0)
         slots = [bar._slot_rect(i) for i in range(6)]
         self.assertEqual(slots[0].left(), bar.PAD)
-        self.assertEqual(bar.width() - slots[5].right(), bar.PAD)
+        self.assertEqual(slots[5].right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
         self.assertEqual(slots[0].top(), bar.PAD)
         self.assertEqual(bar.height() - slots[0].bottom(), bar.PAD)
+        spec = bar._layout_spec()
+        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
         for i, r in enumerate(slots):
             self.assertEqual(r.width(), bar.SLOT)
             self.assertEqual(r.height(), bar.SLOT)
@@ -678,21 +703,21 @@ class UiDietTests(unittest.TestCase):
         for st in bar.items_state():
             self.assertNotIn("order", st)
 
-        # min == max == fixed size: it can neither shrink nor stretch
-        self.assertEqual(bar.minimumWidth(), 228)
+        # min == max == exact content size: it can neither shrink nor stretch
+        self.assertEqual(bar.minimumWidth(), design.width())
         self.assertEqual(bar.minimumHeight(), 43)
-        self.assertEqual(bar.maximumWidth(), 228)
+        self.assertEqual(bar.maximumWidth(), design.width())
         self.assertEqual(bar.maximumHeight(), 43)
         bar._begin_edge_resize(Qt.RightEdge | Qt.BottomEdge,
                                QPoint(bar.x() + bar.width(), bar.y() + bar.height()))
         bar._apply_edge_resize(QPoint(bar.x() + 600, bar.y() + 300))
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         bar.resize(60, 20)
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
 
         # fewer than 6 items → still the same fixed 6-slot band (empty slots blank)
         bar.set_build(items[:3], 2, owned_ids={6631})
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         self.assertEqual(len(bar.items_state()), 6)
         self.assertIsNone(bar.items_state()[5]["id"])
         self.assertEqual(bar._slot_rect(0).left(), bar.PAD)
@@ -710,9 +735,11 @@ class UiDietTests(unittest.TestCase):
         self.assertGreater(tile_px.alpha(), 0)
         self.assertNotEqual((pad_px.red(), pad_px.green(), pad_px.blue()),
                             (tile_px.red(), tile_px.green(), tile_px.blue()))
+        # no yellow order-number badges inside the 6-slot band (the yellow
+        # accent lives only on the 증강 button to the right of the divider)
         yellow = 0
         for y in range(bar.height()):
-            for x in range(bar.width()):
+            for x in range(0, min(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)):
                 c = img.pixelColor(x, y)
                 if c.alpha() > 0 and c.red() > 200 and c.green() > 170 and c.blue() < 110:
                     yellow += 1
@@ -732,7 +759,9 @@ class UiDietTests(unittest.TestCase):
         ]
         self.assertEqual(bar.SLOT, 33)
         bar.set_build(items, 6, owned_ids=set())
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        design = bar._calc_size()
+        self.assertEqual(design.height(), 43)
+        self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         m = bar._metrics()
         self.assertAlmostEqual(m["slot"], bar.SLOT, delta=0.01)
         slots = [bar._slot_rect(i) for i in range(6)]
@@ -752,13 +781,15 @@ class UiDietTests(unittest.TestCase):
         bar._update_hover(bar._slot_rect(1).center())
         self.assertEqual(bar._hover_item, 1)
         self.assertEqual(bar._last_tooltip, "징수의 총")
-        # no alternatives / direction API at all; always the exact 228x43 band
-        for gone in ("alternatives", "alt_state", "alt_at", "_alt_text_rect", "DIV_GAP",
-                     "direction_buttons_state", "tooltip_for_alt", "tooltip_for_button"):
+        # no alternatives / alt API at all; the controls sit after the 6 slots
+        for gone in ("alternatives", "alt_state", "alt_at", "_alt_text_rect",
+                     "tooltip_for_alt", "tooltip_for_button"):
             self.assertFalse(hasattr(bar, gone), gone)
-        self.assertEqual((bar._calc_size().width(), bar._calc_size().height()), (228, 43))
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
-        self.assertEqual(bar.width() - bar._slot_rect(5).right(), bar.PAD)
+        self.assertEqual(bar.direction_buttons_state(), [])     # no options without champion
+        spec = bar._layout_spec()
+        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
+        self.assertEqual(spec["slots"][5].right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
+        self.assertEqual((bar._calc_size().width(), bar._calc_size().height()), (bar.width(), 43))
         bar.close()
 
     def test_item_bar_stays_fixed_after_repeated_builds_and_legacy_rect(self):
@@ -767,7 +798,8 @@ class UiDietTests(unittest.TestCase):
         items = [{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)]
         bar.set_build(items, 6, owned_ids=set())
         tight = (bar.width(), bar.height())
-        self.assertEqual(tight, (228, 43))
+        self.assertEqual(tight, (bar._calc_size().width(), 43))
+        self.assertEqual(tight[1], 43)
         base_slots = [QRectF(bar._slot_rect(i)) for i in range(6)]
         for _ in range(3):
             bar.set_build(items, 6, owned_ids=set())
@@ -775,11 +807,13 @@ class UiDietTests(unittest.TestCase):
             self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
         # legacy oversized saved rect restores only its position, never the size
         bar.place(QRect(0, 0, 1920, 1080), 1.0, None, saved_rect={"x": 300, "y": 600, "w": 171, "h": 40})
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar.height(), 43)
+        self.assertEqual(bar.width(), tight[0])
         self.assertEqual(bar.y() + bar.height(), 640)
         # cannot be stretched by setGeometry either
         bar.setGeometry(50, 400, 318, 48)
-        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar.height(), 43)
+        self.assertEqual(bar.width(), tight[0])
         self.assertEqual(bar._metrics()["slot"], bar.SLOT)
 
     def test_control_window_content_reflows_when_resized(self):

@@ -8,11 +8,11 @@
     (returns True, logs the errorString) instead of exiting silently.
   * Startup diagnostics: faulthandler appends to overlay_error.log without
     truncating; the duplicate-instance notice goes to a console stderr only.
-  * ControlWindow behavior (no system tray any more): always-on-top window,
-    — collapses to the header only (window shade, never showMinimized),
-    ✕ quits the app completely (_quitting=True),
-    F7 still toggles show/hide, and ControlWindow.activate_from_second_instance()
-    brings a hidden panel to the front.
+  * ControlWindow behavior (single floating bar UI): the large control panel
+    is never shown — show_panel()/startup/champion select/in-game only show
+    the always-on-top ItemBarWindow (43px high, min==max); its ✕ quits the app
+    completely (_quitting=True), F7 toggles the upward `증강` editor popover,
+    and activate_from_second_instance() brings the item bar to the front.
   * Quit guards (1-second auto-exit regression): quitOnLastWindowClosed and
     quitLockEnabled stay off everywhere; hiding/minimizing windows or child
     overlays never ends app.exec(); only ControlWindow close (✕ / Alt+F4 /
@@ -260,129 +260,119 @@ class ControlWindowBehaviorTests(unittest.TestCase):
         self.assertFalse(hasattr(w, "tray"))
         self.assertFalse(hasattr(w, "_tray_menu"))
 
-    def test_control_window_is_always_on_top(self):
+    def test_single_bar_is_the_only_visible_ui(self):
         w = self._window()
-        flags = w.windowFlags()
+        # show_panel() shows/focuses ONLY the single floating item bar
+        self.assertFalse(w.isVisible())          # no large control panel on screen
+        self.assertTrue(w.item_bar.isVisible())
+        self.assertEqual(w.item_bar.height(), 43)
+        self.assertEqual(w.item_bar.minimumHeight(), w.item_bar.maximumHeight())
+        flags = w.item_bar.windowFlags()
         self.assertTrue(bool(flags & Qt.WindowStaysOnTopHint))
-        # plain top-level window (no Qt.Tool): keeps a taskbar button to restore
-        self.assertNotEqual(w.windowType(), Qt.Tool)
+        self.assertTrue(bool(flags & Qt.FramelessWindowHint))
+        self.assertEqual(w.item_bar.windowType(), Qt.Tool)
+        # waiting pill: compact status `대기 중` + 증강 + ⚙ + ✕ inside 43px
+        self.assertEqual(w.item_bar.mode, "waiting")
+        self.assertEqual(w.item_bar.status_text, "대기 중")
+        self.assertTrue(w.item_bar.btn_augments.isVisible())
+        self.assertEqual(w.item_bar.btn_augments.text(), "증강")
+        self.assertTrue(w.item_bar.btn_settings.isVisible())
+        self.assertTrue(w.item_bar.btn_close.isVisible())
+        b = w.item_bar.btn_close.geometry()
+        self.assertLessEqual(b.right(), w.item_bar.width() - w.item_bar.PAD)
+        self.assertGreaterEqual(b.left(), w.item_bar.PAD)
+        for btn in (w.item_bar.btn_augments, w.item_bar.btn_settings, w.item_bar.btn_close):
+            self.assertEqual(btn.geometry().height(), w.item_bar.BTN_H)
+            self.assertGreaterEqual(btn.geometry().top(), w.item_bar.PAD - 4)
+            self.assertLessEqual(btn.geometry().bottom(), w.item_bar.height() - w.item_bar.PAD + 4)
+        # the large control panel stays hidden in-game as well
+        w.apply_live_update({"in_game": True, "champion_name": "Garen", "raw_champion_name": "",
+                             "level": 5, "game_time": 30.0, "game_mode": "ARAM",
+                             "owned_item_ids": [], "enemies": []})
+        self._pump()
+        self.assertFalse(w.isVisible())
+        self.assertTrue(w.item_bar.isVisible())
+        self.assertEqual(w.item_bar.mode, "build")
+        self.assertEqual(w.item_bar.height(), 43)
+        self.assertGreater(w.item_bar.width(), 228)
+        self.assertEqual([d["label"] for d in w.item_bar.direction_buttons_state()][0], "기본")
 
-    def test_collapse_button_hides_body_to_header_only_and_keeps_always_on_top(self):
+    def test_settings_save_records_single_bar_geometry(self):
         w = self._window()
-        self.assertTrue(w.isVisible())
-        h0 = w.height()
-        min_h0 = w.minimumHeight()
-        self.assertGreater(h0, w._header_only_height())
-        self.assertIn("접기", w.btn_min.toolTip())
-        self.assertEqual(w.btn_min.text(), "—")
-
-        w.btn_min.click()
+        w.apply_live_update({"in_game": True, "champion_name": "Garen", "raw_champion_name": "",
+                             "level": 5, "game_time": 30.0, "game_mode": "ARAM",
+                             "owned_item_ids": [], "enemies": []})
         self._pump()
-        # never minimized to the taskbar; body hidden, header bar only remains
-        self.assertFalse(w.isMinimized())
-        self.assertTrue(w.isVisible())
-        self.assertTrue(w.is_collapsed())
-        self.assertFalse(w.page_stack.isVisible())
-        header_h = w._header_only_height()
-        self.assertEqual(w.height(), header_h)
-        self.assertLess(w.height(), h0)
-        self.assertEqual(w.minimumHeight(), header_h)
-        self.assertEqual(w.maximumHeight(), header_h)
-        self.assertTrue(bool(w.windowFlags() & Qt.WindowStaysOnTopHint))
-        self.assertEqual(w.btn_min.text(), "+")
-        self.assertIn("펼치기", w.btn_min.toolTip())
-        self.assertFalse(w._quitting)
-
-        # dragging by the header while collapsed keeps the collapsed height & topmost flag
-        x0, y0 = w.x(), w.y()
-        w._begin_window_drag(QPoint(x0 + 8, y0 + 8))
-        w._drag_to(QPoint(x0 + 68, y0 + 58))
-        w._end_window_drag()
-        self._pump()
-        self.assertEqual(w.height(), header_h)
-        self.assertFalse(w.isMinimized())
-        self.assertTrue(bool(w.windowFlags() & Qt.WindowStaysOnTopHint))
-        self.assertEqual((w.x(), w.y()), (x0 + 60, y0 + 50))
-
-        # F7 hide/show keeps it visible again without un-collapsing/minimizing
-        w.toggle_manual(False)
-        w.toggle_manual(True)
-        self._pump()
-        self.assertTrue(w.isVisible())
-        self.assertFalse(w.isMinimized())
-
-        # pressing — again restores the original expanded height and body
-        w.btn_min.click()
-        self._pump()
-        self.assertFalse(w.is_collapsed())
-        self.assertFalse(w.isMinimized())
-        self.assertTrue(w.isVisible())
-        self.assertTrue(w.page_stack.isVisible())
-        self.assertEqual(w.height(), h0)
-        self.assertEqual(w.minimumHeight(), min_h0)
-        self.assertEqual(w.maximumHeight(), 16777215)
-        self.assertTrue(bool(w.windowFlags() & Qt.WindowStaysOnTopHint))
-        self.assertEqual(w.btn_min.text(), "—")
-        self.assertIn("접기", w.btn_min.toolTip())
-        self.assertFalse(w._quitting)
-
-    def test_collapsed_state_saves_expanded_height_for_next_launch(self):
-        w = self._window()
-        w.setGeometry(60, 70, 380, 640)
-        self._pump()
-        w.btn_min.click()
-        self._pump()
-        self.assertTrue(w.is_collapsed())
         w._save_settings()
         data = overlay.load_settings()
-        # settings.json must record the expanded height, never the 36px header sliver
-        self.assertEqual(data["control_rect"]["h"], 640)
-        self.assertEqual(data["control_rect"]["w"], 380)
-        self.assertEqual((data["control_rect"]["x"], data["control_rect"]["y"]), (60, 70))
-        # next launch comes back fully expanded (not a thin collapsed bar)
-        w2 = overlay.ControlWindow(
-            self.store, monitor=1, roi=None, start_manual=False,
-            start_capture=False, start_live=False, settings=data,
-        )
-        self._wins.append(w2)
-        w2.show_panel()
-        self._pump()
-        self.assertFalse(w2.is_collapsed())
-        self.assertEqual(w2.height(), 640)
-        self.assertTrue(w2.page_stack.isVisible())
-        self.assertIn("접기", w2.btn_min.toolTip())
-        # closing while still collapsed also persists the expanded height
-        self.assertTrue(w.is_collapsed())
-        w._quitting = True
-        w.close()
-        self._pump()
-        self.assertEqual(overlay.load_settings()["control_rect"]["h"], 640)
+        self.assertEqual(data["item_bar_layout"], 4)
+        self.assertEqual(data["item_bar_rect"]["h"], 43)
+        self.assertEqual(data["item_bar_rect"]["w"], w.item_bar.width())
+        self.assertGreater(data["item_bar_rect"]["w"], 228)
+        self.assertEqual((data["item_bar_rect"]["x"], data["item_bar_rect"]["y"]),
+                         (w.item_bar.x(), w.item_bar.y()))
 
     def test_close_button_quits_the_app_completely(self):
         w = self._window()
-        w.btn_quit.click()
+        self.assertFalse(w.isVisible())
+        w.item_bar.btn_close.click()
         self._pump()
         self.assertTrue(w._quitting)
         self.assertFalse(w.isVisible())
+        self.assertFalse(w.item_bar.isVisible())
 
-    def test_f7_toggle_hides_and_shows_without_quitting(self):
+    def test_f7_toggles_augment_popover_without_showing_big_panel(self):
         w = self._window()
-        w.toggle_manual(False)
-        self._pump()
-        self.assertFalse(w.isVisible())
-        self.assertFalse(w._quitting)
+        self.assertFalse(w.aug_popover.isVisible())
         w.toggle_manual(True)
         self._pump()
-        self.assertTrue(w.isVisible())
+        self.assertTrue(w.aug_popover.isVisible())
         self.assertTrue(w.manual_open)
+        self.assertFalse(w.isVisible())            # large control panel never appears
+        self.assertEqual(w.item_bar.btn_augments.property("open"), "true")
+        # the popover opens strictly ABOVE the bar
+        self.assertLessEqual(w.aug_popover.y() + w.aug_popover.height(), w.item_bar.y())
+        w.toggle_manual(False)
+        self._pump()
+        self.assertFalse(w.aug_popover.isVisible())
+        self.assertFalse(w.manual_open)
+        self.assertFalse(w._quitting)
+        self.assertEqual(w.item_bar.btn_augments.property("open"), "false")
 
-    def test_activate_from_second_instance_shows_hidden_window(self):
+    def test_augment_button_toggles_popover_and_escape_closes_it(self):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QKeyEvent
+        w = self._window()
+        w.item_bar.btn_augments.click()
+        self._pump()
+        self.assertTrue(w.aug_popover.isVisible())
+        self.assertFalse(w.isVisible())
+        w.aug_popover.close_popover()
+        self._pump()
+        self.assertFalse(w.aug_popover.isVisible())
+        self.assertEqual(w.item_bar.btn_augments.property("open"), "false")
+        # Escape key closes it too
+        w.item_bar.btn_augments.click()
+        self._pump()
+        self.assertTrue(w.aug_popover.isVisible())
+        ev = QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier)
+        w.aug_popover.keyPressEvent(ev)
+        self._pump()
+        self.assertFalse(w.aug_popover.isVisible())
+        self.assertEqual(w.item_bar.btn_augments.property("open"), "false")
+
+    def test_activate_from_second_instance_brings_item_bar_to_front(self):
         w = self._window(show=False)
         self.assertFalse(w.isVisible())
+        # the single bar is always shown by the controller; hide it and let the
+        # second instance ask for it to come back to the front
+        w.item_bar.hide()
+        self._pump()
+        self.assertFalse(w.item_bar.isVisible())
         w.activate_from_second_instance()
         self._pump()
-        self.assertTrue(w.isVisible())
-        self.assertTrue(w.manual_open)
+        self.assertTrue(w.item_bar.isVisible())
+        self.assertFalse(w.isVisible())             # still no large control panel
 
 
 @unittest.skipUnless(_QT_OK, f"PySide6 not available: {_QT_ERR}")
@@ -499,7 +489,7 @@ class QuitGuardTests(unittest.TestCase):
             w.item_bar.hide()
             w.toast.finish_now()
             w.card_overlay.clear()
-            w.toggle_manual(False)   # F7 hide of the control panel itself
+            w.toggle_manual(False)   # closes the upward popover above the bar
 
         def _check():
             state["survived"] = True
@@ -517,39 +507,46 @@ class QuitGuardTests(unittest.TestCase):
         self.assertFalse(w._quitting)
         self.assertFalse(w.isVisible())
 
-    def test_collapse_does_not_end_event_loop(self):
+    def test_popover_toggle_does_not_end_event_loop(self):
         w = self._window()
-        state = {"survived": False, "collapsed": None, "minimized": None, "visible": None, "quitting": None}
+        state = {"survived": False, "popover": None, "bar": None, "visible": None, "quitting": None}
+
+        def _open():
+            w.item_bar.btn_augments.click()
+
+        def _close():
+            w.toggle_manual(False)
 
         def _check():
             state["survived"] = True
-            state["collapsed"] = w.is_collapsed()
-            state["minimized"] = w.isMinimized()
+            state["popover"] = w.aug_popover.isVisible()
+            state["bar"] = w.item_bar.isVisible()
             state["visible"] = w.isVisible()
             state["quitting"] = w._quitting
             self.app.quit()
 
-        QTimer.singleShot(60, w.btn_min.click)
+        QTimer.singleShot(60, _open)
+        QTimer.singleShot(120, _close)
         QTimer.singleShot(350, _check)
         code = self.app.exec()
-        self.assertTrue(state["survived"], "event loop exited after collapse")
+        self.assertTrue(state["survived"], "event loop exited after closing the popover")
         self.assertEqual(code, 0)
-        self.assertTrue(state["collapsed"])
-        self.assertFalse(state["minimized"])
+        self.assertFalse(state["popover"])
+        self.assertTrue(state["bar"])
+        self.assertFalse(state["visible"])          # no large control panel
         self.assertFalse(state["quitting"])
-        self.assertTrue(state["visible"])
-        self.assertFalse(w.page_stack.isVisible())
 
     def test_close_button_quits_cleanly_inside_event_loop(self):
         w = self._window()
         t0 = time.monotonic()
-        QTimer.singleShot(60, w.btn_quit.click)
+        QTimer.singleShot(60, w.item_bar.btn_close.click)
         code = self.app.exec()
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 0.5, "event loop did not exit after clicking ✕")
         self.assertEqual(code, 0)
         self.assertTrue(w._quitting)
         self.assertFalse(w.isVisible())
+        self.assertFalse(w.item_bar.isVisible())
         log = self._log_text()
         self.assertIn("quit_app called", log)
         self.assertIn("closeEvent quitting=True", log)
