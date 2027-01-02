@@ -242,12 +242,12 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual((bar2.x(), bar2.y()), (60, 600))
         self.assertEqual(bar2.height(), 43)
         self.assertEqual(bar2.width(), bar2._calc_size().width())
-        # choosing a champion grows the bar to the right (6 slots + directions +
-        # 증강/⚙/✕) while the height stays locked at 43px and x stays put
+        # choosing a champion grows the bar to the fixed 6-slot strip (228×43);
+        # concepts/증강 live in the hover menu above, never on the bar itself
         w2.choose_champion("Garen")
         self._pump()
         self.assertEqual(bar2.height(), 43)
-        self.assertGreater(bar2.width(), 228)
+        self.assertEqual(bar2.width(), 228)
         self.assertEqual(bar2.width(), bar2._calc_size().width())
         self.assertEqual(bar2.x(), 60)
         self.assertLessEqual(bar2.x() + bar2.width(), 800)
@@ -345,7 +345,8 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual((bar.x(), bar.y()), (scr.x(), scr.y()))
         bar._drag_to(QPoint(9000, 9000))
         self.assertEqual(bar.x() + bar.width(), scr.x() + scr.width())
-        self.assertEqual(bar.y() + bar.height(), scr.y() + scr.height())
+        # clamped above the taskbar zone with the bottom margin
+        self.assertEqual(bar.y() + bar.height(), scr.y() + scr.height() - bar.BOTTOM_MARGIN)
         bar._drag = None
         # --- resize: locked fixed size — edges/corners are not resize zones ---
         bar.setGeometry(scr.x() + 200, scr.y() + 200, design.width(), design.height())
@@ -674,15 +675,16 @@ class UiDietTests(unittest.TestCase):
         bar.set_build(items, 4, owned_ids={6631, 3046})
         design = bar._calc_size()
         # fixed 33px tiles, 4px gaps, IDENTICAL 5px padding on all four sides;
-        # height is locked to 43px while width fits the content (6 slots +
-        # divider + 증강 + ⚙ + ✕, no direction pills here)
+        # the resting bar is exactly 228×43 — ONLY the 6 item slots, no buttons
         self.assertEqual(bar.SLOT, 33)
         self.assertEqual(bar.GAP, 4)
         self.assertEqual(bar.PAD, 5)
         self.assertEqual(design.height(), 43)
         self.assertEqual((bar.width(), bar.height()), (design.width(), 43))
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
-        self.assertGreater(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
+        self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
+        self.assertEqual(bar.width(), 228)
+        self.assertEqual(bar.width(), bar.maximumWidth())
         m = bar._metrics()
         self.assertEqual(m["slot"], 33.0)
         self.assertEqual(m["gap"], 4.0)
@@ -693,7 +695,8 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual(slots[0].top(), bar.PAD)
         self.assertEqual(bar.height() - slots[0].bottom(), bar.PAD)
         spec = bar._layout_spec()
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
+        self.assertEqual(spec["buttons"], {})
+        self.assertEqual(spec["directions"], [])
         for i, r in enumerate(slots):
             self.assertEqual(r.width(), bar.SLOT)
             self.assertEqual(r.height(), bar.SLOT)
@@ -787,8 +790,9 @@ class UiDietTests(unittest.TestCase):
             self.assertFalse(hasattr(bar, gone), gone)
         self.assertEqual(bar.direction_buttons_state(), [])     # no options without champion
         spec = bar._layout_spec()
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
+        self.assertEqual(spec["buttons"], {})
         self.assertEqual(spec["slots"][5].right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
+        self.assertEqual(bar.width(), 228)
         self.assertEqual((bar._calc_size().width(), bar._calc_size().height()), (bar.width(), 43))
         bar.close()
 

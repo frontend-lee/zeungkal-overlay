@@ -271,20 +271,19 @@ class ControlWindowBehaviorTests(unittest.TestCase):
         self.assertTrue(bool(flags & Qt.WindowStaysOnTopHint))
         self.assertTrue(bool(flags & Qt.FramelessWindowHint))
         self.assertEqual(w.item_bar.windowType(), Qt.Tool)
-        # waiting pill: compact status `대기 중` + 증강 + ⚙ + ✕ inside 43px
+        # waiting pill: compact `대기 중`, 43px high, NO buttons on the bar itself
         self.assertEqual(w.item_bar.mode, "waiting")
         self.assertEqual(w.item_bar.status_text, "대기 중")
-        self.assertTrue(w.item_bar.btn_augments.isVisible())
-        self.assertEqual(w.item_bar.btn_augments.text(), "증강")
-        self.assertTrue(w.item_bar.btn_settings.isVisible())
-        self.assertTrue(w.item_bar.btn_close.isVisible())
-        b = w.item_bar.btn_close.geometry()
-        self.assertLessEqual(b.right(), w.item_bar.width() - w.item_bar.PAD)
-        self.assertGreaterEqual(b.left(), w.item_bar.PAD)
-        for btn in (w.item_bar.btn_augments, w.item_bar.btn_settings, w.item_bar.btn_close):
-            self.assertEqual(btn.geometry().height(), w.item_bar.BTN_H)
-            self.assertGreaterEqual(btn.geometry().top(), w.item_bar.PAD - 4)
-            self.assertLessEqual(btn.geometry().bottom(), w.item_bar.height() - w.item_bar.PAD + 4)
+        self.assertLess(w.item_bar.width(), 228)
+        for gone in ("btn_augments", "btn_settings", "btn_close"):
+            self.assertFalse(hasattr(w.item_bar, gone), gone)
+        hm = w.item_bar.hover_menu
+        self.assertFalse(hm.isVisible())            # revealed on hover only
+        self.assertEqual(hm.btn_augments.text(), "증강")
+        self.assertEqual(hm.direction_buttons_state(), [])
+        aug = hm.btn_augments.geometry()
+        self.assertEqual(aug.height(), hm.BTN_H)
+        self.assertEqual(aug.x() + aug.width(), hm.width() - hm.PAD_X)   # 증강 on the right only
         # the large control panel stays hidden in-game as well
         w.apply_live_update({"in_game": True, "champion_name": "Garen", "raw_champion_name": "",
                              "level": 5, "game_time": 30.0, "game_mode": "ARAM",
@@ -294,8 +293,8 @@ class ControlWindowBehaviorTests(unittest.TestCase):
         self.assertTrue(w.item_bar.isVisible())
         self.assertEqual(w.item_bar.mode, "build")
         self.assertEqual(w.item_bar.height(), 43)
-        self.assertGreater(w.item_bar.width(), 228)
-        self.assertEqual([d["label"] for d in w.item_bar.direction_buttons_state()][0], "기본")
+        self.assertEqual(w.item_bar.width(), 228)       # only the 6 item slots
+        self.assertEqual([d["label"] for d in w.item_bar.hover_menu.direction_buttons_state()][0], "기본")
 
     def test_settings_save_records_single_bar_geometry(self):
         w = self._window()
@@ -308,14 +307,16 @@ class ControlWindowBehaviorTests(unittest.TestCase):
         self.assertEqual(data["item_bar_layout"], 4)
         self.assertEqual(data["item_bar_rect"]["h"], 43)
         self.assertEqual(data["item_bar_rect"]["w"], w.item_bar.width())
-        self.assertGreater(data["item_bar_rect"]["w"], 228)
+        self.assertEqual(data["item_bar_rect"]["w"], 228)
         self.assertEqual((data["item_bar_rect"]["x"], data["item_bar_rect"]["y"]),
                          (w.item_bar.x(), w.item_bar.y()))
 
-    def test_close_button_quits_the_app_completely(self):
+    def test_context_menu_quit_action_quits_the_app_completely(self):
         w = self._window()
         self.assertFalse(w.isVisible())
-        w.item_bar.btn_close.click()
+        menu = w.item_bar.build_context_menu()
+        quit_act = next(a for a in menu.actions() if a.text() == "종료")
+        quit_act.trigger()
         self._pump()
         self.assertTrue(w._quitting)
         self.assertFalse(w.isVisible())
@@ -329,37 +330,42 @@ class ControlWindowBehaviorTests(unittest.TestCase):
         self.assertTrue(w.aug_popover.isVisible())
         self.assertTrue(w.manual_open)
         self.assertFalse(w.isVisible())            # large control panel never appears
-        self.assertEqual(w.item_bar.btn_augments.property("open"), "true")
-        # the popover opens strictly ABOVE the bar
-        self.assertLessEqual(w.aug_popover.y() + w.aug_popover.height(), w.item_bar.y())
+        self.assertEqual(w.item_bar.hover_menu.btn_augments.property("open"), "true")
+        self.assertTrue(w.item_bar.hover_menu.isVisible())
+        # the popover opens strictly ABOVE the hover menu (which is above the bar)
+        hm = w.item_bar.hover_menu
+        self.assertLessEqual(w.aug_popover.y() + w.aug_popover.height(), hm.y())
+        self.assertLessEqual(hm.y() + hm.height(), w.item_bar.y())
         w.toggle_manual(False)
         self._pump()
         self.assertFalse(w.aug_popover.isVisible())
         self.assertFalse(w.manual_open)
         self.assertFalse(w._quitting)
-        self.assertEqual(w.item_bar.btn_augments.property("open"), "false")
+        self.assertEqual(hm.btn_augments.property("open"), "false")
 
     def test_augment_button_toggles_popover_and_escape_closes_it(self):
         from PySide6.QtCore import QEvent
         from PySide6.QtGui import QKeyEvent
         w = self._window()
-        w.item_bar.btn_augments.click()
+        hm = w.item_bar.hover_menu
+        hm.btn_augments.click()
         self._pump()
         self.assertTrue(w.aug_popover.isVisible())
+        self.assertTrue(hm.isVisible())
         self.assertFalse(w.isVisible())
         w.aug_popover.close_popover()
         self._pump()
         self.assertFalse(w.aug_popover.isVisible())
-        self.assertEqual(w.item_bar.btn_augments.property("open"), "false")
+        self.assertEqual(hm.btn_augments.property("open"), "false")
         # Escape key closes it too
-        w.item_bar.btn_augments.click()
+        hm.btn_augments.click()
         self._pump()
         self.assertTrue(w.aug_popover.isVisible())
         ev = QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier)
         w.aug_popover.keyPressEvent(ev)
         self._pump()
         self.assertFalse(w.aug_popover.isVisible())
-        self.assertEqual(w.item_bar.btn_augments.property("open"), "false")
+        self.assertEqual(hm.btn_augments.property("open"), "false")
 
     def test_activate_from_second_instance_brings_item_bar_to_front(self):
         w = self._window(show=False)
@@ -512,7 +518,7 @@ class QuitGuardTests(unittest.TestCase):
         state = {"survived": False, "popover": None, "bar": None, "visible": None, "quitting": None}
 
         def _open():
-            w.item_bar.btn_augments.click()
+            w.item_bar.hover_menu.btn_augments.click()
 
         def _close():
             w.toggle_manual(False)
@@ -539,10 +545,15 @@ class QuitGuardTests(unittest.TestCase):
     def test_close_button_quits_cleanly_inside_event_loop(self):
         w = self._window()
         t0 = time.monotonic()
-        QTimer.singleShot(60, w.item_bar.btn_close.click)
+
+        def _quit_from_context_menu():
+            menu = w.item_bar.build_context_menu()
+            next(a for a in menu.actions() if a.text() == "종료").trigger()
+
+        QTimer.singleShot(60, _quit_from_context_menu)
         code = self.app.exec()
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 0.5, "event loop did not exit after clicking ✕")
+        self.assertLess(elapsed, 0.5, "event loop did not exit after 종료")
         self.assertEqual(code, 0)
         self.assertTrue(w._quitting)
         self.assertFalse(w.isVisible())

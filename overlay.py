@@ -10,15 +10,20 @@
                           한 줄(시너지·역시너지·빌드 궁합·고정템·고점)을 전부 그립니다. 카드 아래
                           (카드 하단·리롤 버튼·Blitz.gg 영역)에는 아무것도 그리지 않으며
                           증강 화면이 없으면 완전히 사라집니다.
-  B. ItemBarWindow      — 화면에 남는 유일한 항상 위 미니 바. 왼쪽에 6칸 아이템
-                          (33px 아이콘·4px 간격·사방 5px 여백, 높이 43px 고정)을 두고,
-                          오른쪽으로 구분선 + 템 컨셉(빌드 방향) 버튼 + 구분선 + `증강` +
-                          `⚙` + `✕` 가 붙어 내용에 맞춰 가로로 늘어납니다. 게임 밖에서는
-                          `대기 중 | 증강 ⚙ ✕` 슬림 알약으로 줄어듭니다.
+  B. ItemBarWindow      — 화면에 남는 유일한 항상 위 미니 바. 기본(휴지) 상태에서는
+                          **6칸 아이템만** (33px 아이콘·4px 간격·사방 5px 여백 → 정확히
+                          228×43px 고정, 버튼 없음) 보여 줍니다. 마우스를 올리면 바 바로
+                          위로 `ItemHoverMenu`가 떠서 왼쪽에 `기본`+템 컨셉(빌드 방향)
+                          버튼, 오른쪽에 `증강`(고른 개수 있으면 `증강 N`)만 보여 줍니다.
+                          게임 밖에서는 `대기 중` 슬림 알약으로 줄어들고, 그 위에 마우스를
+                          올리면 같은 hover 메뉴가 뜹니다.
                           구매한 아이템은 127.0.0.1:2999(Live Client Data)로 자동 체크,
-                          드래그로만 이동하며 위치는 모니터 안으로 클램프됩니다.
-                          `증강` 을 누르면 바 위로 증강 편집 팝오버(선택 칩 + 통합 검색),
-                          `⚙` 을 누르면 모니터/데이터/인식 상태 팝오버가 열립니다.
+                          드래그로만 이동하며 위치는 작업 표시줄을 뺀 사용 가능 화면
+                          안(하단 16px 여유)으로 클램프됩니다.
+                          `증강` 을 누르면 hover 메뉴 위로 증강 편집 팝오버(선택 칩 + 통합
+                          검색)가 열립니다. 우클릭 컨텍스트 메뉴에는 모니터 선택(2대 이상)·
+                          `최신 데이터 가져오기`·최근 인식 상태·overlay_detect.log 안내·
+                          `종료` 가 들어 있습니다(별도 ⚙/✕ 버튼 없음).
   C. ControlWindow      — 상태·워커·LCU 오케스트레이션을 담당하는 숨겨진 컨트롤러.
                           큰 제어판 창은 화면에 절대 띄우지 않습니다(시작·픽창·인게임
                           모두 미니 바만 표시). 챔피언 자동 감지, LCU 상점 아이템 세트
@@ -59,7 +64,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit,
-    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
+    QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
     QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -781,6 +786,56 @@ def _screen_rects() -> list[QRect]:
     return out
 
 
+def _available_screen_rects() -> list[QRect]:
+    """Usable area of every screen (excludes the Windows taskbar / dock)."""
+    app = QApplication.instance()
+    if app is None:
+        return []
+    out: list[QRect] = []
+    for s in app.screens():
+        try:
+            g = s.availableGeometry()
+        except Exception:
+            g = s.geometry()
+        if not g.isValid() or g.width() <= 0 or g.height() <= 0:
+            try:
+                g = s.geometry()
+            except Exception:
+                continue
+        if g.isValid() and g.width() > 0 and g.height() > 0:
+            out.append(QRect(g))
+    return out
+
+
+def _cursor_global_pos() -> QPoint:
+    try:
+        return QCursor.pos()
+    except Exception:
+        return QPoint(0, 0)
+
+
+def _enforce_topmost(widget: Any) -> bool:
+    """Windows: re-assert HWND_TOPMOST without moving, sizing or activating."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        HWND_TOPMOST = -1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        ctypes.windll.user32.SetWindowPos(
+            hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _rect_overlap_area(a: QRect, b: QRect) -> int:
     x = max(a.left(), b.left())
     y = max(a.top(), b.top())
@@ -1098,6 +1153,13 @@ QPushButton#barIconBtn:hover { background: rgba(255,255,255,0.14); color: #f0f3f
 QPushButton#barIconBtn[open="true"] { background: rgba(242,209,58,0.22); border-color: #f2d13a; color: #f2d13a; }
 QPushButton#barCloseBtn { background: transparent; border: 1px solid rgba(255,255,255,0.20); border-radius: 8px; padding: 0px; color: #c6cfe0; font-size: 12px; font-weight: 700; }
 QPushButton#barCloseBtn:hover { background: rgba(244,63,94,0.30); border-color: #fb7185; color: #ffd7dd; }
+QMenu#barContextMenu { background-color: #0b1020; border: 1px solid rgba(255,255,255,0.18); border-radius: 10px; padding: 6px 4px; color: #f0f3fb; font-size: 12px; }
+QMenu#barContextMenu::item { background: transparent; padding: 6px 22px 6px 12px; border-radius: 6px; color: #f0f3fb; }
+QMenu#barContextMenu::item:selected { background: rgba(242,209,58,0.20); color: #f2d13a; }
+QMenu#barContextMenu::item:disabled { color: #8b95ab; }
+QMenu#barContextMenu::separator { height: 1px; background: rgba(255,255,255,0.12); margin: 4px 8px; }
+QMenu#barContextMenu::indicator { width: 12px; height: 12px; }
+QMenu#barContextMenu::indicator:checked { background: #f2d13a; border: 1px solid #f2d13a; border-radius: 3px; }
 QLabel#sectionTitle { color: #b4bfd4; font-size: 11px; font-weight: 800; letter-spacing: .5px; }
 QLabel#ingameText { color: #e8edf8; font-size: 11px; }
 QLabel#ingameDim { color: #b4bfd4; font-size: 10px; }
@@ -3058,25 +3120,25 @@ class CardOverlayWindow(QWidget):
 
 
 class ItemBarWindow(FramelessResizeMixin, QWidget):
-    """Layer B: the single always-on-top floating overlay bar.
+    """Layer B: the single always-on-top floating 6-slot item strip.
 
-    * Left: the 6 fixed item slots — 33px tiles, 4px gaps and the SAME 5px
-      padding on all four sides (top/bottom/left/right).
-    * Right of the slots (after a subtle 1px divider): the onnj.gg
-      build-direction pills (`기본` + the champion's `builds[].type` options,
-      e.g. AP / AD / 치명타 / 공속 / 관통 / 탱커), a second divider, the `증강`
-      button (opens the upward augment editor popover), `⚙` (compact settings
-      popover) and `✕` (quits immediately — no tray, no minimize).
-    * The height is locked to exactly 43px (min == max) while the width fits
-      the content and grows horizontally (`6 slots + divider + directions +
-      divider + 증강 + ⚙ + ✕` with symmetric 5px outer padding).
-    * In the lobby / before a champion is known the same 43px pill shrinks to
-      a compact `대기 중 | 증강 ⚙ ✕` strip.
-    * No order-number badges (green ✓ border/badge for owned items, exact
-      Korean name tooltip on hover). Dragging any non-button surface moves the
-      bar; the position is stored as x·y (`item_bar_rect`) and always clamped
-      inside the monitor (taskbar area included) so expanding right never
-      pushes the buttons off-screen.
+    Resting state shows **ONLY the 6 fixed item slots** (33px tiles, 4px gaps,
+    same 5px padding on all four sides → exactly **228×43px**, locked size).
+    All controls live in the separate `ItemHoverMenu` tool window that floats
+    directly ABOVE this bar whenever the mouse hovers over either window:
+
+      * left  : `기본` + build-direction pills (only when 2+ builds exist)
+      * right : `증강` (or `증강 N` when picks exist)
+
+    Right-clicking the bar or the hover menu opens the dark-glass context menu
+    (모니터 선택 · 최신 데이터 가져오기 · 최근 인식 상태 · overlay_detect.log ·
+    종료). `Ctrl+Q` quits too.
+
+    In the lobby / before a champion is known the bar shrinks to a compact
+    `대기 중` pill (43px high); hovering it reveals the same hover menu with
+    just `증강` on the right. Dragging moves the bar only (hover menu and
+    open popovers follow); the position is clamped inside the screen's
+    *available* area so the Windows taskbar can never cover it.
     """
 
     SLOT = 33     # fixed item tile (아이콘) size in px
@@ -3084,14 +3146,17 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     PAD = 5       # same padding on top, bottom, left and right
     MIN_W = 2 * PAD + 6 * SLOT + 5 * GAP              # 228 (6-slot band incl. padding)
     MIN_H = 2 * PAD + SLOT                            # 43 (locked height)
-    DIV_GAP = 5   # gap on each side of a divider
-    DIV_W = 1     # divider line width
-    BTN_H = 25    # pill / icon button height (vertically centred in 43px)
-    BTN_GAP = 4   # gap between adjacent buttons
-    BTN_PAD_X = 6 # horizontal text padding inside a pill button
+    STATUS_FONT_PX = 11
+    HOVER_HIDE_MS = 280          # leave debounce (bar ↔ hover menu gap crossing)
+    HOVER_POLL_MS = 100          # lightweight cursor poll while the menu is open
+    BOTTOM_MARGIN = 16           # keep the bar above the Windows taskbar
+    TOPMOST_INTERVAL_MS = 1500   # periodic HWND_TOPMOST re-assert on Windows
+    # button sizing constants shared with ItemHoverMenu (legacy names)
+    BTN_H = 25
+    BTN_GAP = 4
+    BTN_PAD_X = 6
     BTN_FONT_PX = 10
     ICON_BTN_W = 25
-    STATUS_FONT_PX = 11
 
     def __init__(self, icons: Optional[ItemIconStore] = None, parent=None):
         super().__init__(parent)
@@ -3105,24 +3170,25 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self._screen_geo: Optional[QRect] = None
         self._hover_item: Optional[int] = None
         self._last_tooltip = ""
-        # single-bar modes: "build" (6 slots + controls) / "waiting" (slim pill)
+        # single-bar modes: "build" (6 slots only, 228×43) / "waiting" (slim pill)
         self.mode = "build"
         self.status_text = "대기 중"
         self.pick_count = 0
         self._direction_options: list[dict[str, Any]] = []
         self._direction_selected: Optional[str] = None
         self._direction_auto: Optional[str] = None
-        self._dir_sig: list[tuple[str, str]] = []
-        self._dir_buttons: list[QPushButton] = []
         self._aug_open = False
-        self._settings_open = False
+        self._hover_outside_since: Optional[float] = None
         # callbacks wired by ControlWindow
         self.on_moved = None              # callback(x, y) when dragged
         self.on_geometry_changed = None   # callback(x, y, w, h) after a move settles
         self.on_direction = None          # callback(direction_id)
         self.on_augments_clicked = None   # callback()
-        self.on_settings_clicked = None   # callback()
         self.on_quit = None               # callback()
+        self.on_floating_moved = None     # callback() when the bar moved (reposition popovers)
+        self.on_topmost_tick = None       # callback() periodic topmost re-assert
+        self.context_menu_provider = None # callback() -> QMenu (built by ControlWindow)
+        self.popover_windows_provider = None  # callback() -> list[QWidget]
         self.setWindowTitle("ARAM Mayhem Item Bar")
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
@@ -3133,38 +3199,32 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setMouseTracking(True)
 
-        # child buttons: 증강 / ⚙ / ✕ (direction pills are built dynamically)
-        self.btn_augments = QPushButton(self._aug_label(), self)
-        self.btn_augments.setObjectName("barAug")
-        self.btn_augments.setFont(_ui_font(self.BTN_FONT_PX, True))
-        self.btn_augments.setFocusPolicy(Qt.NoFocus)
-        self.btn_augments.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_augments.setToolTip("증강 수정 (누르면 위로 편집창이 열립니다)")
-        self.btn_augments.clicked.connect(lambda checked=False: self._augments_clicked())
-        self.btn_settings = QPushButton("⚙", self)
-        self.btn_settings.setObjectName("barIconBtn")
-        self.btn_settings.setFont(_ui_font(12, True))
-        self.btn_settings.setFocusPolicy(Qt.NoFocus)
-        self.btn_settings.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_settings.setToolTip("설정")
-        self.btn_settings.clicked.connect(lambda checked=False: self._settings_clicked())
-        self.btn_close = QPushButton("✕", self)
-        self.btn_close.setObjectName("barCloseBtn")
-        self.btn_close.setFont(_ui_font(12, True))
-        self.btn_close.setFocusPolicy(Qt.NoFocus)
-        self.btn_close.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_close.setToolTip("종료 (Ctrl+Q)")
-        self.btn_close.clicked.connect(lambda checked=False: self._close_clicked())
-        for b in (self.btn_augments, self.btn_settings, self.btn_close):
-            b.show()
+        # hover-reveal control row floating directly above the bar
+        self.hover_menu = ItemHoverMenu(self)
+        self.hover_menu.on_direction = self._direction_clicked
+        self.hover_menu.on_augments_clicked = self._augments_clicked
+        self.hover_menu.on_context_menu = lambda pos: self.show_context_menu(pos)
+        self.hover_menu.on_enter = self._on_hover_enter
+        self.hover_menu.on_leave = self._on_hover_leave
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(int(self.HOVER_HIDE_MS))
+        self._hover_timer.timeout.connect(self._on_hover_timeout)
+        self._hover_poll = QTimer(self)
+        self._hover_poll.setInterval(int(self.HOVER_POLL_MS))
+        self._hover_poll.timeout.connect(self._hover_poll_tick)
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.setInterval(int(self.TOPMOST_INTERVAL_MS))
+        self._topmost_timer.timeout.connect(self._topmost_tick)
 
         self._cur_min_w = self._calc_size().width()
         self._cur_min_h = self._calc_size().height()
         self._apply_min_size()
-        sz = self._calc_size()
-        self.resize(sz)
+        self.resize(self._calc_size())
         if icons is not None:
             icons.updated.connect(self._on_icon_updated)
+        self.hover_menu.sync_from_bar()
 
     # -- button callbacks ----------------------------------------------------
     def _augments_clicked(self) -> None:
@@ -3172,12 +3232,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         if cb is not None:
             cb()
 
-    def _settings_clicked(self) -> None:
-        cb = self.on_settings_clicked
-        if cb is not None:
-            cb()
-
-    def _close_clicked(self) -> None:
+    def _quit_clicked(self) -> None:
         cb = self.on_quit
         if cb is not None:
             cb()
@@ -3187,7 +3242,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         if not any(str(o.get("id")) == did for o in self._direction_options):
             return
         self._direction_selected = did
-        self._rebuild_direction_buttons()
+        self.hover_menu.sync_from_bar()
         cb = self.on_direction
         if cb is not None:
             cb(did)
@@ -3200,9 +3255,48 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         """Edge drags never resize (only dragging moves the bar)."""
         return False
 
+    def _window_screens(self) -> list[QRect]:
+        """Available screen area only — the Windows taskbar is excluded."""
+        return _available_screen_rects() or _screen_rects()
+
+    @staticmethod
+    def _available_for_screen(screen_geo: QRect) -> QRect:
+        """The usable area of the given screen (taskbar excluded when present).
+
+        Matches an available rect to `screen_geo` by origin/width so the
+        overlay monitor's full geometry stays the reference while the bottom
+        taskbar strip is cut off. Falls back to `screen_geo` itself.
+        """
+        geo = QRect(screen_geo)
+        for a in _available_screen_rects():
+            if (a.left() == geo.left() and a.top() == geo.top() and
+                    a.width() == geo.width() and a.height() <= geo.height()):
+                return QRect(a)
+        return geo
+
+    def _placement_screens(self) -> list[QRect]:
+        if self._screen_geo is not None:
+            return [self._available_for_screen(self._screen_geo)]
+        return self._window_screens()
+
     def _pad(self) -> int:
         """Identical padding on all four sides inside the rounded pill."""
         return int(self.PAD)
+
+    @classmethod
+    def _clamp_bar_rect(cls, x: int, y: int, w: int, h: int,
+                        screens: list[QRect]) -> tuple[int, int, int, int]:
+        """Clamp inside a single screen AND above its bottom taskbar margin."""
+        x, y, w, h = _clamp_rect_to_screens(x, y, w, h, screens, w, h)
+        scr = _screen_for_rect(QRect(int(x), int(y), int(w), int(h)), screens) if screens else None
+        if scr is not None:
+            max_y = scr.top() + scr.height() - int(h) - int(cls.BOTTOM_MARGIN)
+            if max_y >= scr.top():
+                y = min(int(y), max_y)
+            else:
+                y = scr.top()
+            y = max(int(y), scr.top())
+        return int(x), int(y), int(w), int(h)
 
     def _on_geometry_committed(self) -> None:
         cb = self.on_geometry_changed
@@ -3212,88 +3306,80 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     def moveEvent(self, e):  # noqa: N802
         super().moveEvent(e)
         self._schedule_geometry_save()
+        if getattr(self, "hover_menu", None) is not None and self.hover_menu.isVisible():
+            self.hover_menu.reposition()
+        cb = self.on_floating_moved
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
         self._schedule_geometry_save()
-        self._sync_buttons_geometry(self._layout_spec())
+        if getattr(self, "hover_menu", None) is not None and self.hover_menu.isVisible():
+            self.hover_menu.reposition()
         self.update()
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        self._topmost_timer.start()
+        _enforce_topmost(self)
 
     def hideEvent(self, e):  # noqa: N802
         super().hideEvent(e)
+        try:
+            self._topmost_timer.stop()
+        except Exception:
+            pass
+        self.hide_hover_menu()
         self._commit_geometry()
 
     def _on_icon_updated(self, _iid: int) -> None:
         self.update()
 
+    def _topmost_tick(self) -> None:
+        if self.isVisible():
+            _enforce_topmost(self)
+            if getattr(self, "hover_menu", None) is not None and self.hover_menu.isVisible():
+                _enforce_topmost(self.hover_menu)
+        cb = self.on_topmost_tick
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
     # -- exact content layout (pure, recomputed from state) ------------------
     def _main_content_w(self) -> int:
         return 6 * self.SLOT + 5 * self.GAP
 
-    def _pill_w(self, text: str) -> int:
-        fm = QFontMetrics(_ui_font(self.BTN_FONT_PX, True))
-        return max(22, int(fm.horizontalAdvance(str(text or ""))) + 2 * self.BTN_PAD_X)
-
-    def _aug_label(self) -> str:
-        return f"증강 {int(self.pick_count)}" if int(self.pick_count or 0) > 0 else "증강"
-
-    def _divider_rect(self, x: float, H: float) -> QRectF:
-        return QRectF(float(x), float(self.PAD + 4), float(self.DIV_W), float(self.SLOT - 8))
-
     def _layout_spec(self) -> dict[str, Any]:
-        """Exact pixel layout for the current mode/options (single source of truth)."""
+        """Exact pixel layout: 6 slots (228×43) or the slim waiting pill."""
         H = float(self.PAD + self.SLOT + self.PAD)                 # 43
-        btn_y = (H - float(self.BTN_H)) / 2.0                      # 9
-        x = float(self.PAD)
         spec: dict[str, Any] = {
-            "W": 0.0, "H": H, "btn_y": btn_y,
+            "W": 0.0, "H": H, "btn_y": 0.0,
             "slots": [], "dividers": [], "directions": [], "buttons": {},
             "status": None,
         }
         if self.mode == "build":
+            x = float(self.PAD)
             for i in range(6):
                 spec["slots"].append(QRectF(
                     x + float(i) * (self.SLOT + self.GAP), float(self.PAD),
                     float(self.SLOT), float(self.SLOT)))
-            x += float(6 * self.SLOT + 5 * self.GAP)
+            spec["W"] = float(self.PAD + self._main_content_w() + self.PAD)   # 228
         else:
             fm = QFontMetrics(_ui_font(self.STATUS_FONT_PX, True))
             txt = str(self.status_text or "대기 중")
             tw = float(max(18, fm.horizontalAdvance(txt)))
-            spec["status"] = {"text": txt, "rect": QRectF(x, float(self.PAD), tw, float(self.SLOT))}
-            x += tw
-        dirs = self._direction_options if (self.mode == "build" and self._direction_options) else []
-        if dirs:
-            x += float(self.DIV_GAP)
-            spec["dividers"].append(self._divider_rect(x, H))
-            x += float(self.DIV_W + self.DIV_GAP)
-            for i, o in enumerate(dirs):
-                if i > 0:
-                    x += float(self.BTN_GAP)
-                label = str(o.get("label") or o.get("id") or "")
-                w = float(self._pill_w(label))
-                spec["directions"].append({
-                    "id": str(o.get("id")), "label": label,
-                    "rect": QRectF(x, btn_y, w, float(self.BTN_H)),
-                })
-                x += w
-        # divider before 증강 (always)
-        x += float(self.DIV_GAP)
-        spec["dividers"].append(self._divider_rect(x, H))
-        x += float(self.DIV_W + self.DIV_GAP)
-        aw = float(self._pill_w(self._aug_label()))
-        spec["buttons"]["aug"] = QRectF(x, btn_y, aw, float(self.BTN_H))
-        x += aw + float(self.BTN_GAP)
-        spec["buttons"]["settings"] = QRectF(x, btn_y, float(self.ICON_BTN_W), float(self.BTN_H))
-        x += float(self.ICON_BTN_W + self.BTN_GAP)
-        spec["buttons"]["close"] = QRectF(x, btn_y, float(self.ICON_BTN_W), float(self.BTN_H))
-        x += float(self.ICON_BTN_W)
-        x += float(self.PAD)                                       # symmetric right padding
-        spec["W"] = x
+            spec["status"] = {"text": txt, "rect": QRectF(float(self.PAD), float(self.PAD), tw, float(self.SLOT))}
+            spec["W"] = float(self.PAD + tw + self.PAD)
         return spec
 
     def _calc_size(self) -> QSize:
-        """Exact content-fitted size: dynamic width, locked 43px height."""
+        """Exact content-fitted size: 228×43 build strip / slim waiting pill."""
         spec = self._layout_spec()
         return QSize(int(round(spec["W"])), int(round(spec["H"])))
 
@@ -3311,14 +3397,16 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         if old_w != w or old_h != h:
             if self.isVisible() and self._screen_geo is not None:
                 screens = self._window_screens() or [self._screen_geo]
-                nx, ny, _nw, _nh = _clamp_rect_to_screens(
-                    self.x(), self.y(), w, h, screens, w, h)
-                self.setGeometry(int(nx), int(ny), int(w), int(h))
+                nx, ny, nw, nh = self._clamp_bar_rect(self.x(), self.y(), w, h, screens)
+                self.setGeometry(int(nx), int(ny), int(nw), int(nh))
             else:
                 self.resize(w, h)
         self.setMinimumSize(w, h)
         self.setMaximumSize(w, h)
-        self._sync_buttons_geometry(self._layout_spec())
+        if getattr(self, "hover_menu", None) is not None:
+            self.hover_menu.sync_from_bar()
+            if self.hover_menu.isVisible():
+                self.hover_menu.reposition()
         self.update()
 
     def _metrics(self) -> dict[str, Any]:
@@ -3351,79 +3439,138 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 return i
         return None
 
-    # -- buttons -------------------------------------------------------------
-    def _rebuild_direction_buttons(self) -> None:
-        sig = [(str(o.get("id")), str(o.get("label") or o.get("id") or ""))
-               for o in self._direction_options]
-        if sig == self._dir_sig and len(self._dir_buttons) == len(sig):
-            for btn, o in zip(self._dir_buttons, self._direction_options):
-                did = str(o.get("id"))
-                active = "true" if (self.mode == "build" and did == str(self._direction_selected)) else "false"
-                auto = "true" if o.get("auto") else "false"
-                changed = False
-                if btn.property("active") != active:
-                    btn.setProperty("active", active); changed = True
-                if btn.property("auto") != auto:
-                    btn.setProperty("auto", auto); changed = True
-                if changed:
-                    _repolish(btn)
+    # -- hover reveal management ---------------------------------------------
+    def _hover_windows(self) -> list[QWidget]:
+        out: list[QWidget] = [self, self.hover_menu]
+        prov = self.popover_windows_provider
+        if prov is not None:
+            try:
+                out.extend(w for w in (prov() or []) if w is not None)
+            except Exception:
+                pass
+        return out
+
+    def _any_popover_visible(self) -> bool:
+        prov = self.popover_windows_provider
+        if prov is None:
+            return False
+        try:
+            return any(w is not None and w.isVisible() for w in (prov() or []))
+        except Exception:
+            return False
+
+    def _cursor_in_hover_region(self, pos: Optional[QPoint] = None) -> bool:
+        p = _cursor_global_pos() if pos is None else pos
+        for w in self._hover_windows():
+            try:
+                if w.isVisible() and w.frameGeometry().contains(p):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def show_hover_menu(self) -> None:
+        """Reveal the hover control row directly above the bar."""
+        if not self.isVisible() or self.click_through:
             return
-        for b in self._dir_buttons:
-            b.setParent(None)
-            b.deleteLater()
-        self._dir_buttons = []
-        self._dir_sig = sig
-        for o in self._direction_options:
-            did = str(o.get("id"))
-            label = str(o.get("label") or did)
-            btn = QPushButton(label, self)
-            btn.setObjectName("barDir")
-            btn.setFont(_ui_font(self.BTN_FONT_PX, True))
-            btn.setFocusPolicy(Qt.NoFocus)
-            btn.setCursor(QCursor(Qt.PointingHandCursor))
-            btn.setToolTip(str(o.get("title") or label))
-            btn.setProperty("active", "true" if (self.mode == "build" and did == str(self._direction_selected)) else "false")
-            btn.setProperty("auto", "true" if o.get("auto") else "false")
-            btn.clicked.connect(lambda checked=False, x=did: self._direction_clicked(x))
-            btn.show()
-            self._dir_buttons.append(btn)
+        self._hover_timer.stop()
+        self._hover_outside_since = None
+        self.hover_menu.sync_from_bar()
+        if not self.hover_menu.isVisible():
+            self.hover_menu.reposition()
+            self.hover_menu.show()
+        else:
+            self.hover_menu.reposition()
+        try:
+            self.hover_menu.raise_()
+        except Exception:
+            pass
+        _enforce_topmost(self.hover_menu)
+        if not self._hover_poll.isActive():
+            self._hover_poll.start()
 
-    def _sync_buttons_geometry(self, spec: dict[str, Any]) -> None:
-        dirs = spec.get("directions") or []
-        for btn, d in zip(self._dir_buttons, dirs):
-            r = d["rect"].toRect()
-            if btn.geometry() != r:
-                btn.setGeometry(r)
-            btn.setVisible(True)
-        for btn in self._dir_buttons[len(dirs):]:
-            btn.hide()
-        btns = spec.get("buttons") or {}
-        for name, widget in (("aug", self.btn_augments), ("settings", self.btn_settings),
-                             ("close", self.btn_close)):
-            rect = btns.get(name)
-            if rect is None:
-                continue
-            r = rect.toRect()
-            if widget.geometry() != r:
-                widget.setGeometry(r)
+    def hide_hover_menu(self) -> None:
+        self._hover_timer.stop()
+        try:
+            self._hover_poll.stop()
+        except Exception:
+            pass
+        self._hover_outside_since = None
+        hm = getattr(self, "hover_menu", None)
+        if hm is not None and hm.isVisible():
+            hm.hide()
 
-    def _repolish_aug(self) -> None:
-        self.btn_augments.setText(self._aug_label())
-        self.btn_augments.setProperty("open", "true" if self._aug_open else "false")
-        _repolish(self.btn_augments)
+    def _on_hover_enter(self) -> None:
+        if self.click_through or not self.isVisible():
+            return
+        self.show_hover_menu()
 
-    def _repolish_settings(self) -> None:
-        self.btn_settings.setProperty("open", "true" if self._settings_open else "false")
-        _repolish(self.btn_settings)
+    def _on_hover_leave(self) -> None:
+        if getattr(self, "hover_menu", None) is None or not self.hover_menu.isVisible():
+            return
+        self._hover_outside_since = None
+        self._hover_timer.start(int(self.HOVER_HIDE_MS))
 
-    # -- content / state -----------------------------------------------------
+    def schedule_hover_recheck(self) -> None:
+        """Start the hide debounce again (e.g. after a popover closes)."""
+        if getattr(self, "hover_menu", None) is not None and self.hover_menu.isVisible():
+            self._hover_outside_since = None
+            self._hover_timer.start(int(self.HOVER_HIDE_MS))
+
+    def _on_hover_timeout(self) -> None:
+        if not self.hover_menu.isVisible():
+            return
+        if self._any_popover_visible() or QApplication.activePopupWidget() is not None:
+            # keep the menu while a popover / context menu is open; re-check later
+            self._hover_timer.start(int(self.HOVER_HIDE_MS))
+            return
+        if self._cursor_in_hover_region():
+            return
+        self.hide_hover_menu()
+
+    def _hover_poll_tick(self) -> None:
+        if not self.hover_menu.isVisible():
+            self._hover_poll.stop()
+            return
+        if not self.isVisible() or self.click_through:
+            self.hide_hover_menu()
+            return
+        if self._any_popover_visible() or QApplication.activePopupWidget() is not None:
+            self._hover_outside_since = None
+            return
+        if self._cursor_in_hover_region():
+            self._hover_outside_since = None
+            return
+        now = time.monotonic()
+        if self._hover_outside_since is None:
+            self._hover_outside_since = now
+            return
+        if (now - self._hover_outside_since) * 1000.0 >= float(self.HOVER_HIDE_MS):
+            self.hide_hover_menu()
+
+    def enterEvent(self, e):  # noqa: N802
+        super().enterEvent(e)
+        self._on_hover_enter()
+
+    def leaveEvent(self, e):  # noqa: N802
+        self._hover_item = None
+        if not self._resize_edges:
+            self.unsetCursor()
+        try:
+            QToolTip.hideText()
+        except Exception:
+            pass
+        self.update()
+        self._on_hover_leave()
+        super().leaveEvent(e)
+
+    # -- state ---------------------------------------------------------------
     def set_mode(self, mode: str) -> None:
         m = "build" if str(mode) == "build" else "waiting"
         if m != self.mode:
             self.mode = m
             if m != "build":
                 self._hover_item = None
-        self._rebuild_direction_buttons()
         self._apply_min_size()
 
     def set_status(self, text: str) -> None:
@@ -3436,35 +3583,21 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self._direction_options = [dict(o) for o in (options or []) if isinstance(o, dict)]
         self._direction_selected = str(selected) if selected is not None else None
         self._direction_auto = str(auto) if auto is not None else None
-        self._rebuild_direction_buttons()
         self._apply_min_size()
 
     def set_pick_count(self, count: int) -> None:
         self.pick_count = max(0, int(count or 0))
-        self._repolish_aug()
-        self._apply_min_size()
+        self.hover_menu.sync_from_bar()
+        if self.hover_menu.isVisible():
+            self.hover_menu.reposition()
 
     def set_augments_open(self, on: bool) -> None:
         self._aug_open = bool(on)
-        self._repolish_aug()
-        self.update()
-
-    def set_settings_open(self, on: bool) -> None:
-        self._settings_open = bool(on)
-        self._repolish_settings()
+        self.hover_menu.sync_from_bar()
         self.update()
 
     def direction_buttons_state(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for o, b in zip(self._direction_options, self._dir_buttons):
-            out.append({
-                "id": str(o.get("id")),
-                "label": str(o.get("label") or o.get("id") or ""),
-                "active": b.property("active") == "true",
-                "auto": bool(o.get("auto")),
-                "rect": QRectF(b.geometry()),
-            })
-        return out
+        return self.hover_menu.direction_buttons_state()
 
     def set_build(
         self,
@@ -3526,12 +3659,48 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         return str(row["name"] or row["id"])
 
     def augments_button_rect_global(self) -> QRect:
-        b = self.btn_augments
+        b = self.hover_menu.btn_augments
         return QRect(b.mapToGlobal(QPoint(0, 0)), b.size())
 
-    def settings_button_rect_global(self) -> QRect:
-        b = self.btn_settings
-        return QRect(b.mapToGlobal(QPoint(0, 0)), b.size())
+    # -- right-click context menu --------------------------------------------
+    def _default_context_menu(self) -> "QMenu":
+        menu = QMenu(self)
+        menu.setObjectName("barContextMenu")
+        act = menu.addAction("종료")
+        act.setToolTip("종료 (Ctrl+Q)")
+        act.triggered.connect(lambda checked=False: self._quit_clicked())
+        return menu
+
+    def build_context_menu(self) -> "QMenu":
+        prov = self.context_menu_provider
+        if prov is not None:
+            try:
+                m = prov()
+                if m is not None:
+                    return m
+            except Exception:
+                pass
+        return self._default_context_menu()
+
+    def show_context_menu(self, global_pos: QPoint) -> None:
+        if self.click_through:
+            return
+        menu = self.build_context_menu()
+        self._ctx_menu = menu
+        try:
+            menu.exec(global_pos)
+        except Exception:
+            pass
+        finally:
+            self._ctx_menu = None
+            # the context menu is gone: let the hover debounce decide
+            self.schedule_hover_recheck()
+
+    def contextMenuEvent(self, e):  # noqa: N802
+        if self.click_through:
+            return
+        self.show_context_menu(e.globalPos())
+        e.accept()
 
     # -- placement / dragging ----------------------------------------------
     def place(self, screen_geo: QRect, dpr: float = 1.0, saved_pos: Optional[list[int]] = None,
@@ -3541,18 +3710,19 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         Older settings may hold a stretched/oversized rect: its width is
         ignored and the bar comes back at the exact content size with the
         bottom edge kept where it was (the bar sits above the item HUD),
-        clamped fully inside the overlay monitor.
+        clamped inside the monitor's *available* area (the Windows taskbar is
+        excluded) with a comfortable bottom margin.
         """
         self._screen_geo = QRect(screen_geo)
         design = self._calc_size()
-        screens = self._window_screens() or [self._screen_geo]
+        screens = [self._available_for_screen(screen_geo)]
         mw, mh = int(design.width()), int(design.height())
         rect = _rect_from_setting(saved_rect) if saved_rect else None
         if rect is not None:
             rx, ry, _rw, rh = rect
             x = rx
             y = ry + (rh - mh)
-            x, y, w, h = _clamp_rect_to_screens(x, y, mw, mh, screens, mw, mh)
+            x, y, w, h = self._clamp_bar_rect(x, y, mw, mh, screens)
             self.setGeometry(int(x), int(y), int(w), int(h))
             return
         if saved_pos and len(saved_pos) == 2:
@@ -3561,9 +3731,12 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         else:
             x = screen_geo.x() + (screen_geo.width() - mw) // 2
             y = screen_geo.y() + int(screen_geo.height() * 0.80)
-        # default / legacy position: clamped to the overlay monitor itself
-        x, y, w2, h2 = _clamp_rect_to_screens(x, y, mw, mh, [QRect(screen_geo)], mw, mh)
+        # default / legacy position: clamped inside the available monitor area
+        # (above the taskbar, never below it)
+        x, y, w2, h2 = self._clamp_bar_rect(x, y, mw, mh, screens)
         self.setGeometry(int(x), int(y), int(w2), int(h2))
+        if self.hover_menu.isVisible():
+            self.hover_menu.reposition()
 
     def relative_pos(self) -> Optional[list[int]]:
         if self._screen_geo is None:
@@ -3577,10 +3750,13 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             self.raise_()
         except Exception:
             pass
+        _enforce_topmost(self)
 
     def set_click_through(self, on: bool) -> None:
         self.click_through = bool(on)
         was_visible = self.isVisible()
+        if on:
+            self.hide_hover_menu()
         self.setWindowFlag(Qt.WindowTransparentForInput, bool(on))
         if was_visible:
             self.show()
@@ -3607,18 +3783,8 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 pass
         self.update()
 
-    def leaveEvent(self, e):  # noqa: N802
-        self._hover_item = None
-        if not self._resize_edges:
-            self.unsetCursor()
-        try:
-            QToolTip.hideText()
-        except Exception:
-            pass
-        self.update()
-        super().leaveEvent(e)
-
     def mousePressEvent(self, e):  # noqa: N802
+        # right-click opens the context menu (never starts a drag)
         if e.button() != Qt.LeftButton or self.click_through:
             return
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -3632,8 +3798,8 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         screens = self._window_screens()
         if screens:
             mw, mh = self._min_size()
-            x, y, _w, _h = _clamp_rect_to_screens(
-                target.x(), target.y(), self.width(), self.height(), screens, mw, mh
+            x, y, _w, _h = self._clamp_bar_rect(
+                target.x(), target.y(), self.width(), self.height(), screens
             )
             self.move(int(x), int(y))
         else:
@@ -3678,12 +3844,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
 
         spec = self._layout_spec()
         m = self._metrics()
-
-        # --- subtle vertical dividers ---
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 34))
-        for d in spec.get("dividers") or []:
-            p.drawRoundedRect(d, 0.5, 0.5)
 
         # --- slim waiting pill: compact status text ---
         if self.mode != "build":
@@ -3758,6 +3918,271 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         p.end()
 
 
+class ItemHoverMenu(QWidget):
+    """Hover-revealed control row floating directly above `ItemBarWindow`.
+
+    * Left  : `기본` + build-direction pills (`builds[].type`); omitted when the
+      champion has only a single build.
+    * Right : `증강` (or `증강 N` when picks exist) — always right-aligned.
+    * Right-click opens the same dark-glass context menu as the bar.
+    * Show/hide is driven by `ItemBarWindow` (enter shows, leave debounces
+      ~280ms, open popovers / context menus keep it visible).
+    """
+
+    H = 36
+    PAD_X = 8
+    BTN_H = 26
+    BTN_GAP = 4
+    BTN_PAD_X = 6
+    BTN_FONT_PX = 10
+    MIN_W = ItemBarWindow.MIN_W   # 228 — never narrower than the 6-item bar
+    ANCHOR_GAP = 5
+    SPACER_MIN = 18
+
+    def __init__(self, bar: "ItemBarWindow"):
+        super().__init__(None)
+        self.bar = bar
+        self.on_direction = None
+        self.on_augments_clicked = None
+        self.on_context_menu = None
+        self.on_enter = None
+        self.on_leave = None
+        self.mode = "waiting"
+        self.pick_count = 0
+        self._aug_open = False
+        self._direction_options: list[dict[str, Any]] = []
+        self._direction_selected: Optional[str] = None
+        self._direction_auto: Optional[str] = None
+        self._dir_sig: list[tuple[str, str]] = []
+        self._dir_buttons: list[QPushButton] = []
+        self.setWindowTitle("ARAM Mayhem Hover Menu")
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
+            Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setMouseTracking(True)
+
+        self.btn_augments = QPushButton("증강", self)
+        self.btn_augments.setObjectName("barAug")
+        self.btn_augments.setFont(_ui_font(self.BTN_FONT_PX, True))
+        self.btn_augments.setFocusPolicy(Qt.NoFocus)
+        self.btn_augments.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_augments.setToolTip("증강 수정 (누르면 위로 편집창이 열립니다 · F7)")
+        self.btn_augments.clicked.connect(lambda checked=False: self._augments_clicked())
+        self.btn_augments.installEventFilter(self)
+        self.btn_augments.show()
+        self._apply_layout()
+
+    # -- callbacks -----------------------------------------------------------
+    def _augments_clicked(self) -> None:
+        cb = self.on_augments_clicked
+        if cb is not None:
+            cb()
+
+    def _direction_clicked(self, did: str) -> None:
+        did = str(did)
+        if not any(str(o.get("id")) == did for o in self._direction_options):
+            return
+        cb = self.on_direction
+        if cb is not None:
+            cb(did)
+
+    # -- state sync ----------------------------------------------------------
+    def _pill_w(self, text: str) -> int:
+        fm = QFontMetrics(_ui_font(self.BTN_FONT_PX, True))
+        return max(22, int(fm.horizontalAdvance(str(text or ""))) + 2 * self.BTN_PAD_X)
+
+    def _aug_label(self) -> str:
+        return f"증강 {int(self.pick_count)}" if int(self.pick_count or 0) > 0 else "증강"
+
+    def sync_from_bar(self) -> None:
+        bar = self.bar
+        if bar is None:
+            return
+        self.mode = bar.mode
+        self.pick_count = max(0, int(bar.pick_count or 0))
+        self._aug_open = bool(bar._aug_open)
+        if bar.mode == "build":
+            self._direction_options = [dict(o) for o in (bar._direction_options or []) if isinstance(o, dict)]
+        else:
+            self._direction_options = []
+        self._direction_selected = bar._direction_selected
+        self._direction_auto = bar._direction_auto
+        self._rebuild_direction_buttons()
+        self._repolish_aug()
+        self._apply_layout()
+
+    def _rebuild_direction_buttons(self) -> None:
+        sig = [(str(o.get("id")), str(o.get("label") or o.get("id") or ""))
+               for o in self._direction_options]
+        if sig == self._dir_sig and len(self._dir_buttons) == len(sig):
+            for btn, o in zip(self._dir_buttons, self._direction_options):
+                did = str(o.get("id"))
+                active = "true" if (self.mode == "build" and did == str(self._direction_selected)) else "false"
+                auto = "true" if o.get("auto") else "false"
+                changed = False
+                if btn.property("active") != active:
+                    btn.setProperty("active", active); changed = True
+                if btn.property("auto") != auto:
+                    btn.setProperty("auto", auto); changed = True
+                if changed:
+                    _repolish(btn)
+            return
+        for b in self._dir_buttons:
+            b.setParent(None)
+            b.deleteLater()
+        self._dir_buttons = []
+        self._dir_sig = sig
+        for o in self._direction_options:
+            did = str(o.get("id"))
+            label = str(o.get("label") or did)
+            btn = QPushButton(label, self)
+            btn.setObjectName("barDir")
+            btn.setFont(_ui_font(self.BTN_FONT_PX, True))
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setToolTip(str(o.get("title") or label))
+            btn.setProperty("active", "true" if (self.mode == "build" and did == str(self._direction_selected)) else "false")
+            btn.setProperty("auto", "true" if o.get("auto") else "false")
+            btn.clicked.connect(lambda checked=False, x=did: self._direction_clicked(x))
+            btn.installEventFilter(self)
+            btn.show()
+            self._dir_buttons.append(btn)
+
+    def _repolish_aug(self) -> None:
+        self.btn_augments.setText(self._aug_label())
+        self.btn_augments.setProperty("open", "true" if self._aug_open else "false")
+        _repolish(self.btn_augments)
+
+    def direction_buttons_state(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for o, b in zip(self._direction_options, self._dir_buttons):
+            out.append({
+                "id": str(o.get("id")),
+                "label": str(o.get("label") or o.get("id") or ""),
+                "active": b.property("active") == "true",
+                "auto": bool(o.get("auto")),
+                "rect": QRectF(b.geometry()),
+            })
+        return out
+
+    # -- layout / positioning ------------------------------------------------
+    def _layout_spec(self) -> dict[str, Any]:
+        H = float(self.H)
+        btn_y = (H - float(self.BTN_H)) / 2.0
+        dirs = self._direction_options if self.mode == "build" else []
+        x = float(self.PAD_X)
+        dir_specs: list[dict[str, Any]] = []
+        for i, o in enumerate(dirs):
+            if i > 0:
+                x += float(self.BTN_GAP)
+            label = str(o.get("label") or o.get("id") or "")
+            w = float(self._pill_w(label))
+            dir_specs.append({
+                "id": str(o.get("id")), "label": label,
+                "rect": QRectF(x, btn_y, w, float(self.BTN_H)),
+            })
+            x += w
+        left_end = x
+        left_w = max(0.0, left_end - float(self.PAD_X))
+        aug_w = float(self._pill_w(self._aug_label()))
+        natural = float(self.PAD_X) + left_w + (float(self.SPACER_MIN) if dirs else 0.0) + aug_w + float(self.PAD_X)
+        W = max(float(self.MIN_W), natural)
+        aug_rect = QRectF(W - float(self.PAD_X) - aug_w, btn_y, aug_w, float(self.BTN_H))
+        return {
+            "W": W, "H": H, "btn_y": btn_y,
+            "directions": dir_specs, "left_end": left_end,
+            "buttons": {"aug": aug_rect},
+        }
+
+    def _apply_layout(self) -> dict[str, Any]:
+        spec = self._layout_spec()
+        w, h = int(round(spec["W"])), int(round(spec["H"]))
+        self.setFixedSize(w, h)
+        dirs = spec["directions"]
+        for btn, d in zip(self._dir_buttons, dirs):
+            r = d["rect"].toRect()
+            if btn.geometry() != r:
+                btn.setGeometry(r)
+            btn.show()
+        for btn in self._dir_buttons[len(dirs):]:
+            btn.hide()
+        r = spec["buttons"]["aug"].toRect()
+        if self.btn_augments.geometry() != r:
+            self.btn_augments.setGeometry(r)
+        self.update()
+        return spec
+
+    def reposition(self) -> None:
+        """Sit directly ABOVE the bar (or below when there is no room above)."""
+        bar = self.bar
+        if bar is None:
+            return
+        spec = self._apply_layout()
+        w, h = int(round(spec["W"])), int(round(spec["H"]))
+        screens = bar._placement_screens()
+        scr = _screen_for_rect(bar.frameGeometry(), screens) if screens else None
+        x = int(bar.x())
+        y = int(bar.y()) - h - int(self.ANCHOR_GAP)
+        if scr is not None:
+            if y < scr.top() + 2:
+                y = int(bar.y()) + int(bar.height()) + int(self.ANCHOR_GAP)
+            max_x = scr.left() + scr.width() - w - 2
+            max_y = scr.top() + scr.height() - h - 2
+            x = min(max(x, scr.left() + 2), max(scr.left() + 2, max_x))
+            y = min(max(y, scr.top() + 2), max(scr.top() + 2, max_y))
+        self.setGeometry(int(x), int(y), w, h)
+
+    # -- events --------------------------------------------------------------
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        _enforce_topmost(self)
+
+    def enterEvent(self, e):  # noqa: N802
+        super().enterEvent(e)
+        if self.on_enter is not None:
+            self.on_enter()
+
+    def leaveEvent(self, e):  # noqa: N802
+        super().leaveEvent(e)
+        if self.on_leave is not None:
+            self.on_leave()
+
+    def eventFilter(self, obj, ev):  # noqa: N802
+        # moving over child buttons keeps the menu open (cancel hide debounce)
+        if ev.type() == QEvent.Enter and self.on_enter is not None:
+            self.on_enter()
+        return super().eventFilter(obj, ev)
+
+    def contextMenuEvent(self, e):  # noqa: N802
+        if self.on_context_menu is not None:
+            self.on_context_menu(e.globalPos())
+            e.accept()
+
+    def paintEvent(self, e):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        W = float(self.width())
+        H = float(self.height())
+        rect = QRectF(0.5, 0.5, W - 1.0, H - 1.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 11.0, 11.0)
+        shadow = QPainterPath()
+        shadow.addRoundedRect(rect.translated(0.0, 2.0), 11.0, 11.0)
+        p.fillPath(shadow, QColor(0, 0, 0, 90))
+        p.fillPath(path, QColor(8, 12, 24, 234))
+        pen = QPen(QColor(255, 255, 255, 44))
+        pen.setWidthF(1.0)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        p.end()
+
+
 def _repolish(widget: Any) -> None:
     """Re-apply the QSS property selectors after a dynamic property change."""
     try:
@@ -3770,7 +4195,7 @@ def _repolish(widget: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Upward popovers anchored to the single bar (`증강` editor · `⚙` settings)
+# Upward popover anchored to the single bar / its hover menu (`증강` editor)
 # ---------------------------------------------------------------------------
 
 
@@ -3835,6 +4260,9 @@ class _BarPopover(QWidget):
         # the 43px bar, so its own top is inside the bar)
         anchor_top = anchor.top()
         try:
+            hm = getattr(self.bar, "hover_menu", None) if self.bar is not None else None
+            if hm is not None and hm.isVisible():
+                anchor_top = min(anchor_top, hm.mapToGlobal(QPoint(0, 0)).y())
             if self.bar is not None and self.bar.isVisible():
                 anchor_top = min(anchor_top, self.bar.mapToGlobal(QPoint(0, 0)).y())
         except Exception:
@@ -3859,6 +4287,7 @@ class _BarPopover(QWidget):
             self.raise_()
         except Exception:
             pass
+        _enforce_topmost(self)
         try:
             self.activateWindow()
         except Exception:
@@ -4016,8 +4445,14 @@ class AugmentPopover(_BarPopover):
         self.setFixedWidth(self.POPOVER_W)
 
     def anchor_rect(self) -> QRect:
+        # open directly ABOVE the hover menu (where the `증강` button lives)
+        hm = getattr(self.bar, "hover_menu", None) if self.bar is not None else None
+        if hm is not None and hm.isVisible():
+            r = QRect(hm.mapToGlobal(QPoint(0, 0)), hm.size())
+            if not r.isNull():
+                return r
         if self.bar is not None and self.bar.isVisible():
-            r = self.bar.augments_button_rect_global()
+            r = QRect(self.bar.mapToGlobal(QPoint(0, 0)), self.bar.size())
             if not r.isNull():
                 return r
         return QRect(self._anchor)
@@ -4115,117 +4550,6 @@ class AugmentPopover(_BarPopover):
             pass
         self.refresh_content()
         self._relayout_self()
-
-
-class SettingsPopover(_BarPopover):
-    """`⚙` upward popover: monitor choice (if >1), onnj.gg sync, OCR status."""
-
-    POPOVER_W = 236
-
-    def __init__(self, owner: Any, bar: "ItemBarWindow", parent=None):
-        super().__init__(bar, parent)
-        self.owner = owner
-        self.setWindowTitle("설정")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(6)
-        # monitor row — only shown when more than one screen exists
-        self.monitor_row = QWidget()
-        mrow = QHBoxLayout(self.monitor_row)
-        mrow.setContentsMargins(0, 0, 0, 0)
-        mrow.setSpacing(6)
-        mon_lbl = QLabel("모니터")
-        mon_lbl.setObjectName("small")
-        mrow.addWidget(mon_lbl)
-        self.monitor_combo = QComboBox()
-        screens = QApplication.screens() if QApplication.instance() is not None else []
-        for i in range(max(1, len(screens))):
-            self.monitor_combo.addItem(f"{i + 1}번", i + 1)
-        try:
-            cur = max(1, int(getattr(owner, "monitor", 1) or 1))
-            self.monitor_combo.setCurrentIndex(max(0, min(self.monitor_combo.count() - 1, cur - 1)))
-        except Exception:
-            pass
-        self.monitor_combo.currentIndexChanged.connect(self._on_monitor)
-        mrow.addWidget(self.monitor_combo, 1)
-        lay.addWidget(self.monitor_row)
-        self.monitor_row.setVisible(len(screens) > 1)
-        self.btn_sync = QPushButton("최신 데이터 가져오기")
-        self.btn_sync.setObjectName("headerBtn")
-        self.btn_sync.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_sync.setToolTip("새 패치 때 onnj.gg에서 최신 데이터를 지금 다시 받습니다")
-        self.btn_sync.clicked.connect(self._sync)
-        lay.addWidget(self.btn_sync)
-        self.status_label = QLabel("최근 인식: 대기 중")
-        self.status_label.setObjectName("ingameDim")
-        self.status_label.setWordWrap(True)
-        self.status_label.setMinimumWidth(0)
-        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.status_label.setToolTip("최근 화면 인식 결과 (자세한 기록: overlay_detect.log)")
-        lay.addWidget(self.status_label)
-        self.log_hint = QLabel("자세한 기록: overlay_detect.log")
-        self.log_hint.setObjectName("ingameDim")
-        self.log_hint.setWordWrap(True)
-        self.log_hint.setMinimumWidth(0)
-        self.log_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        lay.addWidget(self.log_hint)
-        self.setFixedWidth(self.POPOVER_W)
-
-    def anchor_rect(self) -> QRect:
-        if self.bar is not None and self.bar.isVisible():
-            r = self.bar.settings_button_rect_global()
-            if not r.isNull():
-                return r
-        return QRect(self._anchor)
-
-    def refresh_content(self) -> None:
-        owner = self.owner
-        if owner is None:
-            return
-        syncing = getattr(owner, "sync_worker", None) is not None
-        self.btn_sync.setEnabled(not syncing)
-        self.btn_sync.setText("동기화 중…" if syncing else "최신 데이터 가져오기")
-        lbl = getattr(owner, "detect_status_label", None)
-        if lbl is not None:
-            self.status_label.setText(lbl.text() or "최근 인식: 대기 중")
-        try:
-            cur = max(1, int(getattr(owner, "monitor", 1) or 1))
-            idx = max(0, min(self.monitor_combo.count() - 1, cur - 1))
-            if self.monitor_combo.currentIndex() != idx:
-                self.monitor_combo.blockSignals(True)
-                self.monitor_combo.setCurrentIndex(idx)
-                self.monitor_combo.blockSignals(False)
-        except Exception:
-            pass
-
-    def _on_monitor(self, idx: int) -> None:
-        owner = self.owner
-        if owner is None:
-            return
-        try:
-            mon = int(self.monitor_combo.itemData(int(idx)) or (int(idx) + 1))
-        except Exception:
-            mon = int(idx) + 1
-        try:
-            owner.set_monitor(mon)
-        except Exception:
-            pass
-
-    def _sync(self) -> None:
-        owner = self.owner
-        if owner is None:
-            return
-        try:
-            owner.start_sync()
-        except Exception:
-            pass
-        self.refresh_content()
-        self._relayout_self()
-
-    def _relayout_self(self) -> None:
-        if self.isVisible():
-            self._fit_and_place()
-
 
 
 # ---------------------------------------------------------------------------
@@ -5224,8 +5548,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.item_bar.on_geometry_changed = self._on_item_bar_geometry_changed
         self.item_bar.on_direction = self.choose_direction
         self.item_bar.on_augments_clicked = self.toggle_augments_popover
-        self.item_bar.on_settings_clicked = self.toggle_settings_popover
         self.item_bar.on_quit = self.quit_app
+        self.item_bar.on_floating_moved = self._reposition_floating
+        self.item_bar.on_topmost_tick = self._enforce_floating_topmost
         self.toast = ToastWindow(parent=None)
 
         self.setWindowTitle(APP_NAME)
@@ -5241,11 +5566,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
         self._build_ui()
         self._restore_geometry()
-        # upward popovers anchored to the single item bar (`증강` / `⚙`)
+        # upward popover anchored to the single item bar / hover menu (`증강`) + right-click settings menu
         self.aug_popover = AugmentPopover(self, self.item_bar, parent=None)
-        self.aug_popover.on_closed = lambda: self.item_bar.set_augments_open(False)
-        self.settings_popover = SettingsPopover(self, self.item_bar, parent=None)
-        self.settings_popover.on_closed = lambda: self.item_bar.set_settings_open(False)
+        self.aug_popover.on_closed = self._on_aug_popover_closed
+        self.item_bar.popover_windows_provider = lambda: [self.aug_popover]
+        self.item_bar.context_menu_provider = self.build_context_menu
         self._install_shortcuts()
         self.item_icons.updated.connect(self._on_item_icon)
         self.champ_icons.updated.connect(self.champ_picker.refresh_icon)
@@ -5547,7 +5872,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.set_monitor(mon)
 
     def set_monitor(self, monitor: int) -> bool:
-        """Switch the overlay monitor (single-bar ⚙ popover or hidden 설정 page)."""
+        """Switch the overlay monitor (right-click menu or hidden 설정 page)."""
         mon = max(1, int(monitor))
         if mon == int(self.monitor or 0):
             return False
@@ -5558,11 +5883,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
                 self.monitor_combo.blockSignals(True)
                 self.monitor_combo.setCurrentIndex(idx)
                 self.monitor_combo.blockSignals(False)
-        except Exception:
-            pass
-        try:
-            if self.settings_popover is not None:
-                self.settings_popover.refresh_content()
         except Exception:
             pass
         self._monitor_rect = None
@@ -5776,14 +6096,38 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._sync_item_set()
 
     def _render_popovers(self) -> None:
-        """Keep an open upward popover (`증강` / `⚙`) in sync with state."""
-        for pop in (getattr(self, "aug_popover", None), getattr(self, "settings_popover", None)):
+        """Keep the open upward `증강` popover in sync with state."""
+        pop = getattr(self, "aug_popover", None)
+        if pop is not None and pop.isVisible():
+            try:
+                pop.refresh_content()
+                pop._fit_and_place()
+            except Exception:
+                pass
+
+    def _on_aug_popover_closed(self) -> None:
+        try:
+            self.item_bar.set_augments_open(False)
+            self.item_bar.schedule_hover_recheck()
+        except Exception:
+            pass
+
+    def _reposition_floating(self) -> None:
+        """Hover menu / open popover follow the bar while it is dragged."""
+        try:
+            hm = getattr(self.item_bar, "hover_menu", None)
+            if hm is not None and hm.isVisible():
+                hm.reposition()
+            pop = getattr(self, "aug_popover", None)
             if pop is not None and pop.isVisible():
-                try:
-                    pop.refresh_content()
-                    pop._fit_and_place()
-                except Exception:
-                    pass
+                pop._fit_and_place()
+        except Exception:
+            pass
+
+    def _enforce_floating_topmost(self) -> None:
+        for w in (getattr(self.item_bar, "hover_menu", None), getattr(self, "aug_popover", None)):
+            if w is not None and w.isVisible():
+                _enforce_topmost(w)
 
     # -- dynamic directions / owned items (#2 #4 #8) ------------------------
     def _apply_recommendation(self) -> None:
@@ -6452,38 +6796,68 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self.item_bar.show_overlay()
 
     def toggle_augments_popover(self, force: Optional[bool] = None) -> None:
-        """`증강` bar button: toggle the upward augment-editor popover."""
+        """`증강` hover-menu button / F7: toggle the upward augment-editor popover."""
         pop = self.aug_popover
         if pop is None:
             return
         on = (not pop.isVisible()) if force is None else bool(force)
         if on:
-            self.toggle_settings_popover(False)
             if not self.item_bar.isVisible():
                 self._update_item_bar()
             self._panel_user_opened = True
+            # reveal the hover menu along with the popover (popover sits above it)
+            self.item_bar.show_hover_menu()
             self.item_bar.set_augments_open(True)
             pop.show_above(self.item_bar.augments_button_rect_global())
         else:
             pop.close_popover()
             self.item_bar.set_augments_open(False)
+            self.item_bar.schedule_hover_recheck()
         self.manual_open = bool(pop.isVisible())
 
-    def toggle_settings_popover(self, force: Optional[bool] = None) -> None:
-        """`⚙` bar button: toggle the compact upward settings popover."""
-        pop = self.settings_popover
-        if pop is None:
-            return
-        on = (not pop.isVisible()) if force is None else bool(force)
-        if on:
-            self.toggle_augments_popover(False)
-            if not self.item_bar.isVisible():
-                self._update_item_bar()
-            self.item_bar.set_settings_open(True)
-            pop.show_above(self.item_bar.settings_button_rect_global())
-        else:
-            pop.close_popover()
-            self.item_bar.set_settings_open(False)
+    # -- right-click context menu (설정 내용 + 종료) -------------------------
+    def _monitor_choices(self) -> list[int]:
+        """Monitor numbers for the 모니터 선택 submenu (shown when 2+ exist)."""
+        try:
+            n = len(_available_screen_rects())
+        except Exception:
+            n = 0
+        try:
+            n = max(n, int(self.monitor_combo.count()))
+        except Exception:
+            pass
+        return list(range(1, max(1, n) + 1))
+
+    def build_context_menu(self) -> QMenu:
+        """Dark-glass right-click menu: 모니터 선택 · 최신 데이터 가져오기 · 인식 상태 · 종료."""
+        menu = QMenu(self.item_bar)
+        menu.setObjectName("barContextMenu")
+        mon_choices = self._monitor_choices()
+        if len(mon_choices) >= 2:
+            sub = menu.addMenu("모니터 선택")
+            sub.setObjectName("barContextMenu")
+            cur = max(1, int(self.monitor or 1))
+            for i in mon_choices:
+                act = sub.addAction(f"{i}번 모니터")
+                act.setCheckable(True)
+                act.setChecked(i == cur)
+                act.triggered.connect(lambda checked=False, m=i: self.set_monitor(int(m)))
+        syncing = getattr(self, "sync_worker", None) is not None
+        sync_act = menu.addAction("동기화 중…" if syncing else "최신 데이터 가져오기")
+        sync_act.setEnabled(not syncing)
+        sync_act.setToolTip("새 패치 때 onnj.gg에서 최신 데이터를 지금 다시 받습니다")
+        sync_act.triggered.connect(lambda checked=False: self.start_sync())
+        lbl = getattr(self, "detect_status_label", None)
+        status_text = (lbl.text() if lbl is not None else "") or "최근 인식: 대기 중"
+        st_act = menu.addAction(status_text)
+        st_act.setEnabled(False)
+        log_act = menu.addAction("자세한 기록: overlay_detect.log")
+        log_act.setEnabled(False)
+        menu.addSeparator()
+        quit_act = menu.addAction("종료")
+        quit_act.setToolTip("종료 (Ctrl+Q)")
+        quit_act.triggered.connect(lambda checked=False: self.quit_app())
+        return menu
 
     def toggle_manual(self, force: Optional[bool] = None) -> None:
         """F7: toggle the `증강` editor popover above the single bar.
@@ -6538,11 +6912,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         lbl = getattr(self, "detect_status_label", None)
         if lbl is not None:
             lbl.setText(text)
-        try:
-            if self.settings_popover is not None:
-                self.settings_popover.refresh_content()
-        except Exception:
-            pass
 
     # -- detection handling ---------------------------------------------------
     def _resolve_detection(self, det: vision.Detection) -> tuple[list[int], list[vision.CardMatch]]:
@@ -6664,11 +7033,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.sync_worker = SyncWorker(_writable_data_dir())
         self.sync_worker.finished_result.connect(self.on_sync_done)
         self.sync_worker.start()
-        try:
-            if self.settings_popover is not None:
-                self.settings_popover.refresh_content()
-        except Exception:
-            pass
 
     def on_sync_done(self, ok: bool, message: str) -> None:
         self.sync_worker = None
@@ -6713,7 +7077,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             "control_rect": {"x": int(g.x()), "y": int(g.y()), "w": int(g.width()), "h": saved_h},
             "item_bar_rect": {"x": int(ib.x()), "y": int(ib.y()), "w": int(ib.width()), "h": int(ib.height())},
             # layout generation of the item bar: 4 = single floating bar
-            # (33px slots + direction pills + 증강/⚙/✕, dynamic width, 43px)
+            # (resting: 6 slots only 228×43, hover menu above for concepts + 증강)
             "item_bar_layout": 4,
         })
         pos = self.item_bar.relative_pos()
@@ -6751,10 +7115,14 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         except Exception:
             pass
         try:
-            for pop in (getattr(self, "aug_popover", None), getattr(self, "settings_popover", None)):
+            for pop in (getattr(self, "aug_popover", None),):
                 if pop is not None:
                     pop.hide()
                     pop.close()
+            hm = getattr(self.item_bar, "hover_menu", None)
+            if hm is not None:
+                hm.hide()
+                hm.close()
         except Exception:
             pass
         try:

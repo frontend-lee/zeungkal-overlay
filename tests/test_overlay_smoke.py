@@ -611,20 +611,21 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(w.ingame_view.arch_buttons and [b.text() for b in w.ingame_view.arch_buttons],
                          [o["label"] for o in rec["options"]])
-        # single bar: 6 fixed slots (33px, 4px gaps, 5px pad) + direction
-        # pills + divider + 증강 + ⚙ + ✕, locked 43px high, dynamic width
+        # resting bar: exactly 6 fixed slots (33px, 4px gaps, 5px pad) =
+        # 228×43 with NO buttons; concepts + 증강 live in the hover menu above
         self.assertEqual(len(bar.items_state()), 6)
         self.assertEqual(bar.SLOT, 33)
         self.assertEqual(bar.height(), 43)
+        self.assertEqual(bar.width(), 228)
         self.assertEqual(bar._slot_rect(0).left(), float(bar.PAD))
         self.assertEqual(bar._slot_rect(0).top(), float(bar.PAD))
         self.assertEqual(bar._slot_rect(5).right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
-        self.assertEqual([d["label"] for d in bar.direction_buttons_state()], labels)
-        self.assertEqual([d["label"] for d in bar.direction_buttons_state() if d["active"]],
+        hm = bar.hover_menu
+        self.assertEqual([d["label"] for d in hm.direction_buttons_state()], labels)
+        self.assertEqual([d["label"] for d in hm.direction_buttons_state() if d["active"]],
                          [overlay.engine.direction_label(rec["selected"])])
         spec = bar._layout_spec()
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
-        self.assertGreater(bar.width(), 228)
+        self.assertEqual(spec["buttons"], {})
         self.assertEqual(bar.width(), bar._calc_size().width())
         self.assertTrue(bar.items_state()[0]["bought"])
         self.assertEqual(bar.items_state()[0]["id"], 3036)
@@ -639,11 +640,11 @@ class OverlaySmokeTests(unittest.TestCase):
         alt = next(o for o in rec["options"] if o["slots"] != [s["id"] for s in rec["slots"]])
         self.assertEqual(alt["id"], "lethality")
         sig_before, set_before = w._current_item_set()
-        target_btn = next(b for b in bar._dir_buttons if b.text() == alt["label"])
+        target_btn = next(b for b in hm._dir_buttons if b.text() == alt["label"])
         target_btn.click()
         self._pump()
         self.assertEqual(w.directions["selected"], alt["id"])
-        self.assertEqual([d["label"] for d in bar.direction_buttons_state() if d["active"]],
+        self.assertEqual([d["label"] for d in hm.direction_buttons_state() if d["active"]],
                          [alt["label"]])
         after = [(s["id"], s["owned"], s["order"]) for s in w.directions["slots"]]
         self.assertEqual(after[0], before[0])            # owned item stays pinned
@@ -694,8 +695,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(all("대응" not in o["label"] for o in w.directions["options"]))
         self.assertEqual(w.item_bar.height(), w.item_bar.SLOT + 2 * w.item_bar.PAD)
         self.assertEqual(w.item_bar.height(), 43)
-        self.assertGreater(w.item_bar.width(), 228)   # 6 slots + directions + 증강/⚙/✕
-        self.assertEqual([d["label"] for d in w.item_bar.direction_buttons_state()],
+        self.assertEqual(w.item_bar.width(), 228)     # always only the 6 item slots
+        self.assertEqual([d["label"] for d in w.item_bar.hover_menu.direction_buttons_state()],
                          ["기본", "치명타", "방관"])
         self.assertEqual(w.item_bar.width(), w.item_bar._calc_size().width())
 
@@ -719,9 +720,10 @@ class OverlaySmokeTests(unittest.TestCase):
             {"id": 6676, "name": "징수의 총", "dim": False, "bought": False},
             {"id": 3083, "name": "경계의 와드", "dim": False, "bought": False},
         ])
-        # the single bar: 6 fixed slots + divider + 증강 + ⚙ + ✕ (no direction
-        # pills without a champion), no order-number badges, same 5px padding
-        for gone in ("hint_text", "hint_state", "lcu_status", "set_hint", "set_lcu_status"):
+        # resting single bar: ONLY the 6 fixed slots (228×43) — no buttons, no
+        # direction pills without a champion, no order-number badges
+        for gone in ("hint_text", "hint_state", "lcu_status", "set_hint", "set_lcu_status",
+                     "btn_augments", "btn_settings", "btn_close"):
             self.assertFalse(hasattr(bar, gone), gone)
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         self.assertEqual(bar.height(), 43)
@@ -730,11 +732,9 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(bar.direction_buttons_state(), [])
         self.assertEqual(bar._layout_spec()["directions"], [])
         spec = bar._layout_spec()
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
-        self.assertEqual(spec["buttons"]["settings"].right() + bar.BTN_GAP, spec["buttons"]["close"].left())
-        self.assertEqual(spec["buttons"]["aug"].right() + bar.BTN_GAP, spec["buttons"]["settings"].left())
+        self.assertEqual(spec["buttons"], {})
         self.assertEqual(bar.width(), bar._calc_size().width())
-        self.assertGreater(bar.width(), 228)
+        self.assertEqual(bar.width(), 228)
         self.assertFalse(hasattr(bar, "alternatives"))
         # tooltips: exact Korean item name ONLY (no 순번/보유/추천 text)
         self.assertTrue(bar.hasMouseTracking())
@@ -886,10 +886,11 @@ class OverlaySmokeTests(unittest.TestCase):
         w.toggle_manual(True)
         self.assertTrue(w.aug_popover.isVisible())
         self.assertTrue(w.manual_open)
-        self.assertEqual(w.item_bar.btn_augments.property("open"), "true")
+        self.assertTrue(w.item_bar.hover_menu.isVisible())
+        self.assertEqual(w.item_bar.hover_menu.btn_augments.property("open"), "true")
         w.toggle_manual(False)
         self.assertFalse(w.aug_popover.isVisible())
-        self.assertEqual(w.item_bar.btn_augments.property("open"), "false")
+        self.assertEqual(w.item_bar.hover_menu.btn_augments.property("open"), "false")
 
     # ------------------------------------------------------------------ 07
     def test_07_always_on_item_bar_and_hotkeys(self):
@@ -1104,32 +1105,36 @@ class OverlaySmokeTests(unittest.TestCase):
         w.choose_champion("Garen")
         self._pump()
         bar = w.item_bar
+        hm = bar.hover_menu
         self.assertTrue(bar.isVisible())
-        # direction pills (기본/치명타/탱커/AD …) sit to the RIGHT of the 6 slots
-        st = bar.direction_buttons_state()
+        # the bar itself is only the 6 slots (228×43); direction pills
+        # (기본/치명타/탱커/AD …) sit in the hover menu on the LEFT and `증강`
+        # sits on the RIGHT
+        self.assertEqual(bar.width(), 228)
+        st = hm.direction_buttons_state()
         self.assertEqual([d["label"] for d in st], [o["label"] for o in w.directions["options"]])
         self.assertGreaterEqual(len(st), 4)
         self.assertLessEqual(len(st), 5)
         self.assertEqual(bar.height(), 43)
+        aug_left = hm.btn_augments.geometry().left()
         for d in st:
             self.assertLessEqual(len(d["label"]), 6)
             self.assertNotIn(" ", d["label"])
-            self.assertGreaterEqual(d["rect"].left(), bar._slot_rect(5).right())
-            self.assertEqual(d["rect"].height(), float(bar.BTN_H))
-            self.assertGreaterEqual(d["rect"].top(), float(bar.PAD))
-            self.assertLessEqual(d["rect"].bottom(), float(bar.height() - bar.PAD))
-            self.assertLessEqual(d["rect"].right(), float(bar.width() - bar.PAD))
+            self.assertEqual(d["rect"].height(), float(hm.BTN_H))
+            self.assertGreaterEqual(d["rect"].top(), 0.0)
+            self.assertLessEqual(d["rect"].bottom(), float(hm.height()))
+            self.assertLess(d["rect"].right(), float(aug_left))   # concepts strictly left of 증강
         self.assertEqual([d["label"] for d in st if d["active"]],
                          [overlay.engine.direction_label(w.directions["selected"])])
         # clicking another direction pill switches the build immediately
         cur_ids = [s["id"] for s in w.directions["slots"]]
         alt_opt = next(o for o in w.directions["options"] if o["slots"] != cur_ids)
-        target_btn = next(b for b in bar._dir_buttons if b.text() == alt_opt["label"])
+        target_btn = next(b for b in hm._dir_buttons if b.text() == alt_opt["label"])
         target_btn.click()
         self._pump()
         self.assertEqual(w.directions["selected"], alt_opt["id"])
         self.assertEqual(w.selected_direction, alt_opt["id"])
-        self.assertEqual([d["label"] for d in bar.direction_buttons_state() if d["active"]],
+        self.assertEqual([d["label"] for d in hm.direction_buttons_state() if d["active"]],
                          [alt_opt["label"]])
         self.assertNotEqual([s["id"] for s in bar.items_state()], cur_ids)
         self.assertEqual(len(bar.items_state()), 6)
@@ -1684,24 +1689,32 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(bar.minimumWidth(), bar.width())
         self.assertEqual(bar.maximumWidth(), bar.width())
         self.assertEqual(len(bar.items_state()), 6)
+        self.assertEqual(bar.width(), 228)
         spec = bar._layout_spec()
         self.assertEqual([r.width() for r in spec["slots"]], [33.0] * 6)
         self.assertEqual(spec["slots"][5].right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
-        self.assertGreaterEqual(len(spec["dividers"]), 1)
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
-        self.assertEqual(spec["buttons"]["settings"].width(), float(bar.ICON_BTN_W))
-        # expanding with direction pills grows the width only (height stays 43)
-        w0 = bar.width()
+        self.assertEqual(spec["buttons"], {})          # resting bar has no buttons
+        self.assertEqual(spec["directions"], [])
+        # direction pills never change the bar: they appear on the hover menu
+        # (left of `증강`), which stays at least 228 wide and 36 high
+        hm = bar.hover_menu
         opts = [{"id": "default", "label": "기본", "auto": True},
                 {"id": "crit", "label": "치명타"}]
         bar.set_directions(opts, "default", "default")
-        self.assertGreater(bar.width(), w0)
-        self.assertEqual(bar.height(), 43)
-        self.assertEqual([d["label"] for d in bar.direction_buttons_state()], ["기본", "치명타"])
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual([d["label"] for d in hm.direction_buttons_state()], ["기본", "치명타"])
+        self.assertGreaterEqual(hm.width(), 228)
+        self.assertEqual(hm.height(), hm.H)
+        hm_spec = hm._layout_spec()
+        aug_r = hm_spec["buttons"]["aug"]
+        for d in hm.direction_buttons_state():
+            self.assertLess(d["rect"].right(), aug_r.left())
+        self.assertEqual(aug_r.right(), float(hm.width() - hm.PAD_X))
         # even a legacy oversized saved rect restores only its position
         geo = QRect(0, 0, 1920, 1080)
         bar.place(geo, 1.0, saved_rect=[100, 200, 400, 90])
         self.assertEqual(bar.height(), 43)
+        self.assertEqual(bar.width(), 228)
         self.assertEqual(bar.width(), bar._calc_size().width())
         self.assertEqual(bar.x(), 100)
         self.assertEqual(bar.y() + bar.height(), 200 + 90)
@@ -1734,15 +1747,19 @@ class OverlaySmokeTests(unittest.TestCase):
         bar = w.item_bar
         self.assertEqual(bar.direction_buttons_state(), [])
         self.assertEqual(bar._layout_spec()["directions"], [])
-        # no direction pills for a single-build champion, but the bar still
-        # carries the divider + 증강/⚙/✕ controls after the fixed 6-slot band
+        # no direction pills for a single-build champion; the resting bar is
+        # still the exact 228×43 6-slot strip (hover menu shows only `증강`)
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(bar._calc_size().height(), bar.SLOT + 2 * bar.PAD)
         self.assertEqual(bar.height(), 43)
+        self.assertEqual(bar.width(), 228)
+        self.assertEqual(bar.hover_menu.direction_buttons_state(), [])
+        self.assertEqual(bar.hover_menu._layout_spec()["directions"], [])
+        self.assertEqual(bar.hover_menu.btn_augments.text(), "증강")
         spec = bar._layout_spec()
         self.assertEqual(spec["slots"][0].left(), float(bar.PAD))
         self.assertEqual(spec["slots"][5].right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
+        self.assertEqual(spec["buttons"], {})
         bar._user_resized = False
         w._update_item_bar()
         self._pump()
@@ -1773,13 +1790,17 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(len(w.directions["options"]), 4)
         labels = [o["label"] for o in w.directions["options"]]
         self.assertEqual(labels[0], "기본")
-        # the bar shows the direction pills right of the 6 slots (43px high)
+        # the bar stays exactly 228×43; direction pills live in the hover menu
+        # above it (left) with `증강` on the right
         self.assertEqual(w.item_bar.height(), w.item_bar.SLOT + 2 * w.item_bar.PAD)
         self.assertEqual(w.item_bar.height(), 43)
-        self.assertGreater(w.item_bar.width(), 228)
-        self.assertEqual([d["label"] for d in w.item_bar.direction_buttons_state()], labels)
-        spec = w.item_bar._layout_spec()
-        self.assertEqual(spec["buttons"]["close"].right(), float(w.item_bar.width() - w.item_bar.PAD))
+        self.assertEqual(w.item_bar.width(), 228)
+        hm = w.item_bar.hover_menu
+        self.assertEqual([d["label"] for d in hm.direction_buttons_state()], labels)
+        self.assertEqual(hm._layout_spec()["buttons"]["aug"].right(),
+                         float(hm.width() - hm.PAD_X))
+        for d in hm.direction_buttons_state():
+            self.assertLess(d["rect"].right(), hm._layout_spec()["buttons"]["aug"].left())
         w.in_game = True
         w._render_main_view()
         self._pump()

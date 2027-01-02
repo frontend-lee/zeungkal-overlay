@@ -617,7 +617,8 @@ class SlimUiRoundTests(unittest.TestCase):
             self.assertLessEqual(r.right(), bar.width() - bar.PAD + 0.01)
             self.assertLessEqual(r.bottom(), bar.height() - bar.PAD + 0.01)
         spec = bar._layout_spec()
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
+        self.assertEqual(spec["buttons"], {})          # resting bar: 6 slots only
+        self.assertEqual(bar.width(), 228)
         # a plain resize() below the minimum is ignored/clamped by Qt
         bar.resize(10, 10)
         self.assertEqual((bar.width(), bar.height()), (design.width(), 43))

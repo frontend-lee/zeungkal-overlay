@@ -347,19 +347,26 @@ class SingleViewAndTopicTests(unittest.TestCase):
         w.choose_champion("Garen")          # 기본/치명타/탱커/AD
         self._pump()
         bar = w.item_bar
-        # direction pills live on the single bar, right of the 6 slots
+        hm = bar.hover_menu
+        # resting bar: exactly 6 slots (228×43); direction pills live in the
+        # hover menu floating above the bar
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         self.assertEqual(bar.height(), 43)
-        st = bar.direction_buttons_state()
+        self.assertEqual(bar.width(), 228)
+        st = hm.direction_buttons_state()
         self.assertEqual([d["label"] for d in st], [o["label"] for o in w.directions["options"]])
         heights = {d["rect"].height() for d in st}
-        self.assertEqual(heights, {float(bar.BTN_H)})      # uniform height inside 43px
-        self.assertLessEqual(bar.BTN_H, 25)
+        self.assertEqual(heights, {float(hm.BTN_H)})      # uniform height in the hover menu
+        self.assertLessEqual(hm.BTN_H, 28)
         widths = {d["label"]: d["rect"].width() for d in st}
         self.assertIn("기본", widths)
         self.assertEqual(widths["기본"], widths["탱커"])
         self.assertLessEqual(widths["기본"], 38)
+        # every concept pill sits strictly LEFT of the `증강` button
+        aug_left = hm.btn_augments.geometry().left()
+        for d in st:
+            self.assertLess(d["rect"].right(), float(aug_left))
         # the internal in-game view still mirrors the same option buttons
         w.in_game = True
         w._render_main_view()
@@ -384,14 +391,13 @@ class SingleViewAndTopicTests(unittest.TestCase):
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         self.assertEqual(bar.height(), 43)
-        # no direction pills → 6 slots + divider + 증강 + ⚙ + ✕ only
+        # no direction pills → resting bar is still the exact 228×43 6-slot band
         self.assertEqual(bar.direction_buttons_state(), [])
         spec = bar._layout_spec()
-        self.assertEqual(len(spec["dividers"]), 1)
+        self.assertEqual(spec["buttons"], {})
+        self.assertEqual(spec["directions"], [])
         self.assertEqual(spec["slots"][5].right(), float(bar.PAD + 6 * bar.SLOT + 5 * bar.GAP))
-        self.assertEqual(spec["buttons"]["close"].right(), float(bar.width() - bar.PAD))
-        self.assertEqual(spec["buttons"]["settings"].left() - spec["buttons"]["aug"].right(),
-                         float(bar.BTN_GAP))
+        self.assertEqual(bar.width(), 228)
         self.assertEqual(bar.width(), int(round(spec["W"])))
         self.assertEqual(bar._metrics()["pad_x"], 5.0)
         self.assertEqual(bar._slot_rect(0).top(), float(bar.PAD))
