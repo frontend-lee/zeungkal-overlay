@@ -650,13 +650,7 @@ class UiDietTests(unittest.TestCase):
             {"id": 6676, "name": "징수의 총", "order": 3},
             {"id": 3083, "name": "경계의 와드", "order": 4},
         ]
-        directions = [
-            {"id": "default", "label": "기본", "auto": True},
-            {"id": "crit", "label": "치명타", "auto": False},
-            {"id": "tank", "label": "탱커", "auto": False},
-        ]
-        bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
-                      selected="default", auto="default")
+        bar.set_build(items, 4, owned_ids={6631, 3046})
         design = bar._calc_size()
         # fixed 33px tiles, 4px gaps, IDENTICAL 5px padding on all four sides
         self.assertEqual(bar.SLOT, 33)
@@ -666,13 +660,11 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual((bar.width(), bar.height()), (228, 43))
         self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
-        self.assertEqual(bar.direction_buttons_state(), [])            # no mini-bar buttons
         m = bar._metrics()
         self.assertEqual(m["slot"], 33.0)
         self.assertEqual(m["gap"], 4.0)
         self.assertEqual(m["pad_x"], 5.0)
         slots = [bar._slot_rect(i) for i in range(6)]
-        # left / right / top / bottom padding inside the rounded pill are equal
         self.assertEqual(slots[0].left(), bar.PAD)
         self.assertEqual(bar.width() - slots[5].right(), bar.PAD)
         self.assertEqual(slots[0].top(), bar.PAD)
@@ -683,7 +675,6 @@ class UiDietTests(unittest.TestCase):
             if i:
                 self.assertEqual(r.left() - slots[i - 1].right(), bar.GAP)
             self.assertEqual(bar.slot_at(r.center()), i)
-        # order-number badges are gone: not in the slot state either
         for st in bar.items_state():
             self.assertNotIn("order", st)
 
@@ -700,16 +691,14 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual((bar.width(), bar.height()), (228, 43))
 
         # fewer than 6 items → still the same fixed 6-slot band (empty slots blank)
-        bar.set_build(items[:3], 2, owned_ids={6631}, directions=directions[:2],
-                      selected="default", auto="default")
+        bar.set_build(items[:3], 2, owned_ids={6631})
         self.assertEqual((bar.width(), bar.height()), (228, 43))
         self.assertEqual(len(bar.items_state()), 6)
         self.assertIsNone(bar.items_state()[5]["id"])
         self.assertEqual(bar._slot_rect(0).left(), bar.PAD)
 
         # paints cleanly; padding shows the pill background, not a tile
-        bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
-                      selected="default", auto="default")
+        bar.set_build(items, 4, owned_ids={6631, 3046})
         pm = QPixmap(bar.width(), bar.height())
         pm.fill(Qt.transparent)
         bar.render(pm)
@@ -721,7 +710,6 @@ class UiDietTests(unittest.TestCase):
         self.assertGreater(tile_px.alpha(), 0)
         self.assertNotEqual((pad_px.red(), pad_px.green(), pad_px.blue()),
                             (tile_px.red(), tile_px.green(), tile_px.blue()))
-        # no yellow order-number badge pixels anywhere on the bar
         yellow = 0
         for y in range(bar.height()):
             for x in range(bar.width()):
@@ -731,7 +719,7 @@ class UiDietTests(unittest.TestCase):
         self.assertEqual(yellow, 0)
         bar.close()
 
-    def test_item_bar_main_slots_fixed_and_right_alts(self):
+    def test_item_bar_main_slots_fixed_and_no_alt_area_ever(self):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
         items = [
@@ -742,23 +730,9 @@ class UiDietTests(unittest.TestCase):
             {"id": 3032, "name": "수은 탈출구", "order": 5},
             {"id": 3153, "name": "몰락한 왕의 검", "order": 6},
         ]
-        directions = [
-            {"id": "default", "label": "기본", "auto": True},
-            {"id": "crit", "label": "치명타", "auto": False},
-            {"id": "lethality", "label": "방관", "auto": False},
-        ]
-        alts = [
-            {"id": 3156, "name": "맬모셔스의 아귀", "short": "럭스",
-             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
-            {"id": 3139, "name": "헤르메스의 시미터", "short": "제라스",
-             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
-        ]
-        # fixed tile size matching the reference photo (~33px), never shrinks
         self.assertEqual(bar.SLOT, 33)
-        bar.set_build(items, 6, owned_ids=set(), directions=directions,
-                      selected="default", auto="default", alternatives=alts)
-        self.assertEqual((bar.width(), bar.height()), (bar._calc_size().width(), bar._calc_size().height()))
-        # main 6 slots share one fixed square size and start at the left padding
+        bar.set_build(items, 6, owned_ids=set())
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
         m = bar._metrics()
         self.assertAlmostEqual(m["slot"], bar.SLOT, delta=0.01)
         slots = [bar._slot_rect(i) for i in range(6)]
@@ -774,111 +748,39 @@ class UiDietTests(unittest.TestCase):
         self._pump()
         self.assertAlmostEqual(bar._slot_rect(0).left(), x0, delta=0.01)
         self.assertAlmostEqual(bar._slot_rect(0).width(), w0, delta=0.01)
-        # no direction buttons in the mini bar — only the large InGameView has them
-        self.assertEqual(bar.direction_buttons_state(), [])
-        # alternatives sit to the RIGHT of the main 6 slots with a visible gap and
-        # the same right padding inside the pill
-        alts_state = bar.alt_state()
-        self.assertEqual([a["id"] for a in alts_state], [3156, 3139])
-        text_right = 0.0
-        for a in alts_state:
-            self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right() + bar.DIV_GAP)
-            self.assertLessEqual(a["icon_rect"].right(), bar.width() + 0.01)
-            self.assertNotIn("↑", a["short"])
-            self.assertIn("적 AP 위협", a["reason"])
-            text_right = max(text_right, a["text_rect"].right())
-        self.assertEqual(bar.width() - text_right, bar.PAD)
-        self.assertEqual([a["short"] for a in alts_state], ["럭스", "제라스"])
-        # reason labels are drawn beside the alt icons and the tooltip shows name + reason
-        self.assertEqual(bar.tooltip_for_alt(0), "맬모셔스의 아귀 — 적 AP 위협이 커요 — 마법 방어")
-        bar._update_hover(alts_state[0]["text_rect"].center())
-        self.assertEqual(bar._hover_alt, 0)
-        self.assertIn("적 AP 위협", bar._last_tooltip)
         # main slot hover stays name-only
         bar._update_hover(bar._slot_rect(1).center())
         self.assertEqual(bar._hover_item, 1)
         self.assertEqual(bar._last_tooltip, "징수의 총")
-        # paints cleanly with the alt area
-        pm = QPixmap(bar.width(), bar.height())
-        pm.fill(Qt.transparent)
-        bar.render(pm)
-        self.assertGreater(pm.toImage().pixelColor(alts_state[0]["icon_rect"].center().toPoint()).alpha(), 0)
-        # no alternatives → back to the fixed 6-slot size, same 5px padding
-        bar.set_build(items, 6, owned_ids=set(), directions=directions,
-                      selected="default", auto="default", alternatives=[])
-        self.assertEqual(bar.alt_state(), [])
-        self.assertEqual((bar._calc_size().height(), bar._calc_size().width()), (43, 228))
+        # no alternatives / direction API at all; always the exact 228x43 band
+        for gone in ("alternatives", "alt_state", "alt_at", "_alt_text_rect", "DIV_GAP",
+                     "direction_buttons_state", "tooltip_for_alt", "tooltip_for_button"):
+            self.assertFalse(hasattr(bar, gone), gone)
+        self.assertEqual((bar._calc_size().width(), bar._calc_size().height()), (228, 43))
         self.assertEqual((bar.width(), bar.height()), (228, 43))
-        self.assertEqual(bar._slot_rect(0).left(), bar.PAD)
         self.assertEqual(bar.width() - bar._slot_rect(5).right(), bar.PAD)
         bar.close()
 
-    def test_item_bar_fixed_size_while_window_grows_and_shrinks_with_alts(self):
+    def test_item_bar_stays_fixed_after_repeated_builds_and_legacy_rect(self):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
-        items = [
-            {"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)
-        ]
-        alts = [
-            {"id": 3156, "name": "맬모셔스의 아귀", "short": "럭스",
-             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
-            {"id": 3139, "name": "헤르메스의 시미터", "short": "제라스",
-             "reason": "적 AP 위협이 커요 — 마법 방어", "axis": "ap_threat"},
-        ]
-        # no alternatives → exactly the fixed 6-slot size (33px tiles + 5px pad)
-        bar.set_build(items, 6, owned_ids=set(), alternatives=[])
+        items = [{"id": 3031 + i, "name": str(i), "order": i + 1} for i in range(6)]
+        bar.set_build(items, 6, owned_ids=set())
         tight = (bar.width(), bar.height())
-        self.assertEqual(tight, (6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD, bar.SLOT + 2 * bar.PAD))
         self.assertEqual(tight, (228, 43))
         base_slots = [QRectF(bar._slot_rect(i)) for i in range(6)]
-
-        # 1 alt → window grows to the right, height unchanged, 6 slots untouched
-        bar.set_build(items, 6, owned_ids=set(), alternatives=alts[:1])
-        self.assertGreater(bar.width(), tight[0])
-        self.assertEqual(bar.height(), tight[1])
-        self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
-        # right padding stays identical to the left padding even with alts
-        self.assertEqual(bar.width() - bar._alt_text_rect(0).right(), bar.PAD)
-        one_alt_w = bar.width()
-
-        # 2 alts → same width, height grows for the second alt row, 6 slots untouched
-        bar.set_build(items, 6, owned_ids=set(), alternatives=alts)
-        self.assertEqual(bar.width(), one_alt_w)
-        self.assertGreater(bar.height(), tight[1])
-        self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
-        two_alt_size = (bar.width(), bar.height())
-
-        # alts disappear → back to the exact 6-slot fixed size, slots still identical
-        bar.set_build(items, 6, owned_ids=set(), alternatives=[])
-        self.assertEqual((bar.width(), bar.height()), tight)
-        self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
-
-        # near the right screen edge: window shifts left so 6 slots + alts stay on-screen
-        bar._screen_geo = QRect(0, 0, 600, 400)
-        bar.setGeometry(400, 250, tight[0], tight[1])
-        bar.set_build(items, 6, owned_ids=set(), alternatives=alts)
-        self.assertEqual((bar.width(), bar.height()), two_alt_size)
-        self.assertLessEqual(bar.x() + bar.width(), 600)
-        self.assertGreaterEqual(bar.x(), 0)
-        self.assertLessEqual(bar.y() + bar.height(), 400)
-        self.assertGreaterEqual(bar.y(), 0)
-        self.assertEqual(bar._slot_rect(0).width(), base_slots[0].width())
-
-        # a fixed-size bar cannot be stretched: alts grow the window itself,
-        # never squeeze or scale the main slots
-        bar2 = overlay.ItemBarWindow(None)
-        self._wins.append(bar2)
-        bar2.set_build(items, 6, owned_ids=set(), alternatives=[])
-        bar2.setGeometry(50, 400, 318, 48)
-        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
-        slot_before = bar2._metrics()["slot"]
-        self.assertEqual(slot_before, bar2.SLOT)
-        bar2.set_build(items, 6, owned_ids=set(), alternatives=alts)
-        self.assertEqual(bar2._metrics()["slot"], slot_before)
-        self.assertEqual(bar2.width(), one_alt_w)
-        bar2.set_build(items, 6, owned_ids=set(), alternatives=[])
-        self.assertEqual(bar2._metrics()["slot"], slot_before)
-        self.assertEqual((bar2.width(), bar2.height()), (228, 43))
+        for _ in range(3):
+            bar.set_build(items, 6, owned_ids=set())
+            self.assertEqual((bar.width(), bar.height()), tight)
+            self.assertEqual([QRectF(bar._slot_rect(i)) for i in range(6)], base_slots)
+        # legacy oversized saved rect restores only its position, never the size
+        bar.place(QRect(0, 0, 1920, 1080), 1.0, None, saved_rect={"x": 300, "y": 600, "w": 171, "h": 40})
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar.y() + bar.height(), 640)
+        # cannot be stretched by setGeometry either
+        bar.setGeometry(50, 400, 318, 48)
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar._metrics()["slot"], bar.SLOT)
 
     def test_control_window_content_reflows_when_resized(self):
         w = self._new_window(show=True)

@@ -457,14 +457,20 @@ class WinOcrEngine:
         return str(texts[0] or "") if texts else ""
 
     async def _recognize_all(self, images: list[Optional[Image.Image]]) -> list[str]:
-        out: list[str] = []
-        for img in images:
+        """Recognise all crops concurrently (3-4 small name crops).
+
+        Previously the crops were awaited one after another, so 3 cards cost
+        3x the OCR latency and a slow/hanging call blocked the rest until its
+        2 s timeout. `asyncio.gather` keeps the input order and isolates each
+        crop's own error/timeout to an empty string.
+        """
+        timeout = float(RECOGNIZE_TIMEOUT_SEC or 0.0)
+
+        async def _one(img: Optional[Image.Image]) -> str:
             if img is None:
-                out.append("")
-                continue
+                return ""
             try:
                 bitmap = await self._software_bitmap(img)
-                timeout = float(RECOGNIZE_TIMEOUT_SEC or 0.0)
 
                 async def _call(bm=bitmap):
                     return await self._engine.recognize_async(bm)
@@ -473,10 +479,13 @@ class WinOcrEngine:
                     result = await asyncio.wait_for(_call(), timeout=timeout)
                 else:
                     result = await _call()
-                out.append(_ocr_result_text(result))
+                return _ocr_result_text(result)
             except Exception:
-                out.append("")
-        return out
+                return ""
+
+        if not images:
+            return []
+        return list(await asyncio.gather(*(_one(img) for img in images)))
 
     async def _software_bitmap(self, img: Image.Image) -> Any:
         api = self._api

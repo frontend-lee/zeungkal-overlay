@@ -118,7 +118,7 @@ class OverlaySmokeTests(unittest.TestCase):
         w.in_game = False
         w.live_info = {}
         w._last_live_key = None
-        w._reset_round_state(champion=None, enemies=[], owned=[], refresh=False)
+        w._reset_round_state(champion=None, owned=[], refresh=False)
         w.reset_all()
         w.owned_item_ids = set()
         w.last_detection = None
@@ -525,19 +525,18 @@ class OverlaySmokeTests(unittest.TestCase):
         ov.close()
 
     # ------------------------------------------------------------------ 10
-    def test_10_item_bar_situational_hint_and_exclusive_exclusion(self):
+    def test_10_stats_only_directions_owned_exclusion_and_no_alt(self):
+        """Pure onnj.gg stats only: build archetypes + owned items, NO enemy 대안."""
         w = self.win
         w.reset_all()
         w.choose_champion("Jinx")
         w.choose_rarity(2)
         self._pump()
         store = w.store
-        # no enemy data yet: still several selectable direction buttons, every
-        # label <= 6 chars without spaces (#4)
+        # onnj.gg archetypes only: 기본 + the champion's builds[].type (Jinx: 치명타, 관통)
         self.assertEqual(w.directions["selected"], "default")
         self.assertEqual(w.directions["auto"], "default")
         labels = [o["label"] for o in w.directions["options"]]
-        # onnj.gg archetypes only: 기본 + the champion's builds[].type (Jinx: 치명타, 방관)
         self.assertEqual(labels[0], "기본")
         self.assertGreaterEqual(len(labels), 1)
         self.assertLessEqual(len(labels), 5)
@@ -546,39 +545,26 @@ class OverlaySmokeTests(unittest.TestCase):
             self.assertLessEqual(len(lab), 6)
             self.assertNotIn(" ", lab)
             self.assertNotIn("대응", lab)
+        # no situational / enemy-recommendation state exists any more
+        self.assertFalse(hasattr(w, "situational"))
+        self.assertFalse(hasattr(w, "enemies"))
+        self.assertFalse(hasattr(overlay, "situational"))
 
-        def enemy(champ, level, item_ids, k, d, a):
-            c = store.champion(champ)
-            return {
-                "champion_key": c["id"] if c else champ, "champion_name": c["id"] if c else champ,
-                "raw_champion_name": "", "level": level, "items": item_ids,
-                "kills": k, "deaths": d, "assists": a, "creep_score": 0.0, "team": "CHAOS",
-            }
-
-        # fed AP mages + a fed high-armor tank; owned 3036 (LDR) so 3033 is excluded too (Fatality)
-        enemies = [
-            enemy("Lux", 15, [3089, 6655, 3135], 9, 2, 4),
-            enemy("Xerath", 14, [4645, 6655], 6, 3, 5),
-            enemy("Leona", 14, [3110, 3075, 3143, 3068], 2, 2, 9),
-            enemy("DrMundo", 13, [3083, 3084, 3075, 3065], 3, 1, 6),
-        ]
         live = {
             "in_game": True, "champion_name": "Jinx", "raw_champion_name": "game_character_displayname_Jinx",
             "level": 13, "game_time": 700.0, "game_mode": "ARAM",
-            "owned_item_ids": [3036], "enemies": enemies,
+            "owned_item_ids": [3036],
+            "enemies": [{"champion_key": "Lux", "champion_name": "Lux", "level": 15,
+                         "items": [3089, 6655], "kills": 9, "deaths": 2, "assists": 4}],
         }
         w.apply_live_update(live)
         self._pump()
-        self.assertEqual(len(w.enemies), 4)
-        self.assertIsNotNone(w.situational)
-        sit = w.situational
-        self.assertEqual(sit["role"], "marksman")
-        self.assertTrue(sit["items"], "expected situational items")
-        picked_ids = [it["id"] for it in sit["items"]]
-        self.assertNotIn(3036, picked_ids)                 # already owned
-        self.assertNotIn(3033, picked_ids)                 # same Fatality group as owned 3036
-        self.assertFalse(overlay.engine.exclusive_conflict([3036] + picked_ids, ignore_duplicates=True))
-        self.assertLessEqual(len(picked_ids), 3)
+        # enemy payload is ignored: no threat/alt UI or data is produced
+        self.assertEqual(w.ingame_view.data.get("alternatives"), None)
+        self.assertEqual(w.ingame_view.data.get("enemy_topics"), None)
+        self.assertEqual(w.ingame_view.data.get("tip_chips"), None)
+        self.assertFalse(hasattr(w.ingame_view, "enemy_card"))
+        self.assertFalse(hasattr(w.ingame_view, "alt_card"))
 
         # #2/#4/#8: direction options + dynamic build (owned 3036 pinned front,
         # 3033 excluded from EVERY direction, all labels <= 6 chars)
@@ -594,7 +580,6 @@ class OverlaySmokeTests(unittest.TestCase):
             self.assertNotIn(3033, opt["items"])
             self.assertFalse(overlay.engine.exclusive_conflict(
                 [3036] + list(opt["items"]), ignore_duplicates=True), opt["label"])
-        # archetypes are 기본 + Jinx's onnj.gg builds only (no rule-based ~대응)
         self.assertEqual([o["id"] for o in rec["options"]], ["default", "crit", "lethality"])
         for opt in rec["options"]:
             self.assertIn(opt["label"], ("기본", "치명타", "방관", "AP", "AD", "공속", "탱커"))
@@ -602,39 +587,23 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(rec["auto"], "crit")
         self.assertEqual(rec["selected"], rec["auto"])
         bar = w.item_bar
-        # the mini bar has NO direction buttons — they live only in InGameView
-        self.assertEqual(bar.direction_buttons_state(), [])
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(w.ingame_view.arch_buttons and [b.text() for b in w.ingame_view.arch_buttons],
                          [o["label"] for o in rec["options"]])
-        # 6 fixed-size main slots with the same 5px padding on every side + right-side 대안
+        # strictly fixed 6-slot 228x43 bar with symmetric 5px padding, no alt area
         self.assertEqual(len(bar.items_state()), 6)
         self.assertEqual(bar.SLOT, 33)
+        self.assertEqual(bar.width(), 228)
+        self.assertEqual(bar.height(), 43)
         self.assertEqual(bar._slot_rect(0).left(), float(bar.PAD))
         self.assertEqual(bar._slot_rect(0).top(), float(bar.PAD))
-        # right padding inside the pill is the same 5px after the 대안 column
-        last_right = max([bar._slot_rect(5).right()] + [a["text_rect"].right() for a in bar.alt_state()])
-        self.assertEqual(bar.width() - last_right, bar.PAD)
+        self.assertEqual(bar.width() - bar._slot_rect(5).right(), bar.PAD)
         self.assertTrue(bar.items_state()[0]["bought"])
         self.assertEqual(bar.items_state()[0]["id"], 3036)
         self.assertEqual(bar.tooltip_for_slot(0), "도미닉 경의 인사")
-        alts = bar.alt_state()
-        self.assertTrue(alts, "expected right-side 대안 recommendations")
-        self.assertLessEqual(len(alts), 2)
-        for a in alts:
-            self.assertTrue(a["reason"])
-            self.assertTrue(a["short"])
-            # champion names only — no reason wording like 'AD 높음 - …'
-            self.assertNotIn(" - ", a["short"])
-            self.assertNotIn("높음", a["short"])
-            self.assertNotIn("필요", a["short"])
-            for line in a["lines"]:
-                self.assertNotIn("높음", line)
-            self.assertGreater(a["icon_rect"].left(), bar._slot_rect(5).right())
-            self.assertIn(a["reason"], bar.tooltip_for_alt(alts.index(a)))
-        # the bar height is the padded slot band (stacked alt rows may make it taller)
-        self.assertEqual(bar.height(), 2 * bar.PAD + max(bar.SLOT,
-                                            len(alts) * bar.SLOT + (len(alts) - 1) * bar.ALT_ROW_GAP))
+        for gone in ("alternatives", "alt_state", "alt_at", "ALT_TEXT_W", "direction_buttons_state",
+                     "direction_clicked", "button_at", "tooltip_for_alt", "tooltip_for_button"):
+            self.assertFalse(hasattr(bar, gone), gone)
 
         # user presses another archetype button (InGameView chip) → selection persists,
         # ONLY the remaining slots are recalculated (#4/#8)
@@ -650,71 +619,41 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(after[0], before[0])            # owned item stays pinned
         self.assertNotEqual(after[1:], before[1:])       # remaining slots recalculated
         self.assertEqual(len(after), 6)
-        # the selected onnj.gg archetype also drives the LCU shop item set
         sig_after, set_after = w._current_item_set()
         self.assertNotEqual(sig_before, sig_after)
         self.assertIsNotNone(set_after)
         self.assertEqual(set_after["uid"], overlay.engine.ITEM_SET_UID)
 
-        # #7 page 2 (인게임 뷰): visual dashboard — champion + build chips + 6 icons
-        # + enemy threat bars + alternative item cards + short tip chips
+        # 인게임 뷰: champion + build chips + 6 icons only (3 sections)
         ing = w.ingame_view
         self.assertEqual(ing.champ_name.text(), store.champion("Jinx")["name"])
         self.assertTrue(ing.arch_buttons)
         self.assertIn(alt["label"], [b.text() for b in ing.arch_buttons])
         selected_btn = next(b for b in ing.arch_buttons if b.property("active") == "true")
-        self.assertEqual(selected_btn.text(), overlay.situational.direction_label(w.directions["selected"]))
+        self.assertEqual(selected_btn.text(), overlay.engine.direction_label(w.directions["selected"]))
         self.assertEqual(len(ing.build_cells), 6)
         self.assertIn("도미닉 경의 인사", [c["name"] for c in ing.build_cells])
         owned_cell = next(c for c in ing.build_cells if c["owned"])
         self.assertEqual(owned_cell["name"], "도미닉 경의 인사")
-        # enemy topic bars + contributor champion tags (no long sentence labels)
-        self.assertTrue(all(0 <= b.value() <= 100 for b in ing.threat_bars))
-        self.assertIsNotNone(ing.damage_split_bar)
-        self.assertEqual(ing.damage_split_bar.ap_pct() + ing.damage_split_bar.ad_pct(), 100)
-        self.assertGreater(ing.damage_split_bar.ap_pct(), 50)
-        self.assertIsNotNone(ing.bulk_ratio_bar)
-        self.assertEqual(ing.bulk_ratio_bar.total(), 100)
-        self.assertGreater(ing.bulk_ratio_bar.pct_for("armor_tank"), 0)
-        # 우선 제압 topic is gone from the HUD widgets
-        self.assertFalse(hasattr(ing, "priority_rows"))
-        self.assertIn("럭스", [t.text() for t in ing.threat_tag_labels])
-        # alternative cards: icon + champion-name tag (no reason prefix), full reason only in tooltip
-        self.assertTrue(ing.alt_cards)
-        self.assertLessEqual(len(ing.alt_cards), 2)
-        for card in ing.alt_cards:
-            self.assertTrue(card["tag"])
-            self.assertNotIn(" - ", card["tag"])
-            self.assertNotIn("높음", card["tag"])
-            self.assertIn(card["reason"], card["widget"].toolTip())
-        self.assertTrue(ing.tip_chips)
-        # the old long sentence threat summary is gone from the page
         ing_texts = [l.text() for l in ing.findChildren(QLabel)]
-        for banned in ("피해 비중", "잘 큰 위협", "오른쪽 대안 추천의", "마저템으로 버티세요"):
+        for banned in ("상대 조합", "대안 추천", "피해 비중", "잘 큰 위협", "팁"):
             self.assertFalse(any(banned in t for t in ing_texts), banned)
 
-        # live enemy change updates directions + page 2
-        enemies2 = [enemy("Lux", 16, [3089, 6655, 3135, 4646], 12, 1, 4)]
-        w.apply_live_update({**live, "game_time": 760.0, "enemies": enemies2})
+        # owned-item update still propagates (stats-only dynamic build)
+        w.apply_live_update({**live, "game_time": 760.0, "owned_item_ids": [3036, 3031]})
         self._pump()
-        self.assertEqual(len(w.enemies), 1)
-        self.assertEqual(w.directions["threats"]["count"], 1)
-        self.assertIn("럭스", [t.text() for t in w.ingame_view.threat_tag_labels])
-        self.assertTrue(w.ingame_view.damage_split_bar or w.ingame_view.threat_bars)
+        self.assertEqual(w.owned_item_ids, {3036, 3031})
+        self.assertTrue(w.ingame_view.build_cells[1]["owned"])
 
-        # leaving the game clears enemies and the main view returns to 대기 중
+        # leaving the game clears owned items and the main view returns to 대기 중
         w.apply_live_update({"in_game": False, "lcu": False, "champ_select_champion": None})
         self._pump()
-        self.assertEqual(w.enemies, [])
         self.assertEqual(w.owned_item_ids, set())
         self.assertFalse(w.in_game)
         self.assertTrue(w.waiting_view.isVisible())
         self.assertFalse(w.ingame_view.isVisible())
-        self.assertEqual(w.waiting_view.status_label.text(), "LoL 게임·픽창 대기 중")
-        self.assertEqual(w.ingame_view.threat_bars, [])
 
-        # in-game again without enemy data: only onnj.gg archetypes remain and
-        # the right-side 대안 area disappears (no enemies → nothing situational)
+        # in-game again: only onnj.gg archetypes, bar stays strictly 228x43
         w.apply_live_update({**live, "owned_item_ids": [], "enemies": [], "game_time": 30.0})
         self._pump()
         self.assertTrue(w.in_game)
@@ -723,11 +662,9 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.directions["selected"], w.directions["auto"])  # game start reset
         self.assertEqual([o["label"] for o in w.directions["options"]], ["기본", "치명타", "방관"])
         self.assertTrue(all("대응" not in o["label"] for o in w.directions["options"]))
-        self.assertEqual(w.item_bar.alt_state(), [])
         self.assertEqual(w.item_bar.height(), w.item_bar.SLOT + 2 * w.item_bar.PAD)
         self.assertEqual(w.item_bar.width(), 6 * w.item_bar.SLOT + 5 * w.item_bar.GAP + 2 * w.item_bar.PAD)
-
-
+        self.assertEqual((w.item_bar.width(), w.item_bar.height()), (228, 43))
 
     # ------------------------------------------------------------------ 05
     def test_05_item_bar_slots_order_dim_bought(self):
@@ -740,13 +677,7 @@ class OverlaySmokeTests(unittest.TestCase):
             {"id": 6676, "name": "징수의 총", "order": 3},
             {"id": 3083, "name": "경계의 와드", "order": 4},
         ]
-        directions = [
-            {"id": "default", "label": "기본", "auto": True},
-            {"id": "tank", "label": "탱커", "auto": False},
-            {"id": "ad", "label": "AD", "auto": False},
-        ]
-        bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
-                      selected="default", auto="default")
+        bar.set_build(items, 4, owned_ids={6631, 3046})
         self.assertEqual(bar.items_state(), [
             {"id": 6631, "name": "발걸음 분쇄기", "dim": False, "bought": True},
             {"id": 3046, "name": "유령 무희", "dim": False, "bought": True},
@@ -762,16 +693,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         self.assertEqual(bar.width(), 6 * bar.SLOT + 5 * bar.GAP + 2 * bar.PAD)
         self.assertEqual(bar._pad(), 5)
-        self.assertEqual(bar.direction_buttons_state(), [])
-        # clicking inside the bar never emits a direction (buttons live in InGameView)
-        connected = []
-        bar.direction_clicked.connect(lambda did: connected.append(did))
-        from PySide6.QtCore import QEvent, QPointF
-        from PySide6.QtGui import QMouseEvent
-        ev = QMouseEvent(QEvent.MouseButtonPress, QPointF(5, 5), QPointF(5, 5),
-                         Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
-        bar.mousePressEvent(ev)
-        self.assertEqual(connected, [])
+        self.assertFalse(hasattr(bar, "alternatives"))
+        self.assertFalse(hasattr(bar, "direction_clicked"))
         # tooltips: exact Korean item name ONLY (no 순번/보유/추천 text)
         self.assertTrue(bar.hasMouseTracking())
         self.assertEqual(bar.tooltip_for_slot(0), "발걸음 분쇄기")
@@ -781,14 +704,10 @@ class OverlaySmokeTests(unittest.TestCase):
             self.assertNotIn("순번", tip)
             self.assertNotIn("추천", tip)
             self.assertNotIn("보유", tip)
-        self.assertNotIn("자동 추천", bar.tooltip_for_button("default"))
-        self.assertNotIn("1순위", bar.tooltip_for_button("default"))
         slot2 = bar._slot_rect(2)
         bar._update_hover(slot2.center())
         self.assertEqual(bar._hover_item, 2)
         self.assertEqual(bar._last_tooltip, "도미닉 경의 인사")
-        self.assertIsNone(bar.button_at(slot2.center()))
-        self.assertEqual(bar.tooltip_for_button("default"), "")
         # default placement: bottom-centre of the screen, above the item HUD
         geo = QRect(0, 0, 1920, 1080)
         bar.place(geo, 1.0, None)
@@ -865,7 +784,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self._pump()
         self.assertEqual(w.state["champion"], "Lux")
         self.assertEqual(w.state["picks"], [])
-        self.assertEqual(w.directions["role"], "ap_mage")
+        self.assertNotIn("role", w.directions)
         self.assertEqual(w.item_bar.items_state()[0]["id"], w.directions["slots"][0]["id"])
 
         # idle: LCU champ-select pre-game detection
@@ -1096,12 +1015,9 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(any(b.property("active") == "true" for b in ing.arch_buttons))
         self.assertEqual(len(ing.build_cells), 6)
         self.assertTrue(any(c["order"] == 1 for c in ing.build_cells if not c["owned"]))
-        # no enemy data → enemy/alt/tip sections hidden (no empty-state text)
-        self.assertEqual(ing.tip_chips, [])
-        self.assertTrue(ing.tip_row.isHidden())
-        self.assertTrue(ing.enemy_card.isHidden())
-        self.assertTrue(ing.enemy_empty_label.isHidden())
-        self.assertTrue(ing.alt_empty_label.isHidden())
+        # enemy/alt/tip sections no longer exist (stats-only view)
+        for gone in ("enemy_card", "alt_card", "tip_head", "tip_row", "threat_bars", "alt_cards"):
+            self.assertFalse(hasattr(ing, gone), gone)
 
         # waiting screen with LCU-detected pick champion → portrait + name + 대기 문구
         w.apply_live_update({"in_game": False, "lcu": True, "champ_select_champion": 86})
@@ -1112,7 +1028,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(w.waiting_view.status_label.text(), "게임 시작 대기 중")
         self.assertEqual(w.waiting_view.champ_name.text(), w.store.champion("Garen")["name"])
 
-        # in-game: HUD visible, enemy topics rendered (single AP lux enemy)
+        # in-game: HUD visible; enemy payload ignored (stats-only view)
         lux = {"champion_key": "Lux", "champion_name": "Lux", "raw_champion_name": "", "level": 15,
                "items": [3089, 6655, 3135], "kills": 10, "deaths": 1, "assists": 5,
                "creep_score": 0.0, "team": "CHAOS"}
@@ -1124,15 +1040,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(w.in_game)
         self.assertTrue(w.ingame_view.isVisible())
         self.assertFalse(w.waiting_view.isVisible())
-        self.assertIn("럭스", [t.text() for t in w.ingame_view.threat_tag_labels])
-        self.assertIsNotNone(w.ingame_view.damage_split_bar)
-        self.assertEqual(w.ingame_view.damage_split_bar.ap_pct(), 100)
-        self.assertEqual(w.ingame_view.damage_split_bar.ad_pct(), 0)
-        # no tank data for a lone Lux → 맷집 section hidden (never a broken 0% bar)
-        self.assertIsNone(w.ingame_view.bulk_section)
-        self.assertFalse(hasattr(w.ingame_view, "priority_rows"))
+        self.assertFalse(hasattr(w.ingame_view, "threat_tag_labels"))
         self.assertTrue(any(c["owned"] and c["name"] == "무한의 대검" for c in w.ingame_view.build_cells))
-        self.assertTrue(w.ingame_view.tip_chips)
         # the single main view has exactly ONE visible augment search box
         self.assertEqual(w.ingame_view.findChildren(QLineEdit), [w.ingame_view.aug_search])
         self.assertEqual([le for le in main_inner.findChildren(QLineEdit) if le.isVisible()],
@@ -1149,7 +1058,7 @@ class OverlaySmokeTests(unittest.TestCase):
         bar = w.item_bar
         self.assertTrue(bar.isVisible())
         # the mini item bar shows only the 6-slot band (no direction buttons)
-        self.assertEqual(bar.direction_buttons_state(), [])
+        self.assertFalse(hasattr(bar, "direction_buttons_state"))
         self.assertEqual(bar.height(), bar.SLOT + 2 * bar.PAD)
         # direction buttons (기본/탱커/AP …) exist only in the large InGameView
         w.in_game = True
@@ -1478,7 +1387,6 @@ class OverlaySmokeTests(unittest.TestCase):
         ing.set_content({
             "champion": {"id": "Garen", "name": long_name},
             "champion_key": "Garen",
-            "role_label": long_name,
             "build_label": long_name,
             "build_title": long_name,
             "auto_label": long_name,
@@ -1491,33 +1399,9 @@ class OverlaySmokeTests(unittest.TestCase):
             "synergy": [{"text": long_name + " + " + long_name, "kind": "synergy"}],
             "slots": [{"id": 1, "name": long_name, "owned": True, "order": None},
                       {"id": 2, "name": long_name, "owned": False, "order": 1}] * 3,
-            "enemy_topics": {
-                "has_data": True, "count": 2,
-                "damage": {"ap_pct": 60, "ad_pct": 40, "label": "혼합", "crit_pct": 35,
-                           "ap_champs": [long_name], "ad_champs": [long_name],
-                           "crit_champs": [long_name], "crit_strong": False},
-                "bulk": [
-                    {"key": "hp_tank", "label": "체력 높음", "color": "#34d399", "pct": 50, "champs": [long_name]},
-                    {"key": "armor_tank", "label": "방어 높음", "color": "#93c5fd", "pct": 40, "champs": []},
-                    {"key": "mr_stack", "label": "마저 높음", "color": "#7dd3fc", "pct": 10, "champs": []},
-                ],
-                "has_bulk": True, "bulk_total": 12.0,
-                "utility": [
-                    {"key": "heal_threat", "label": "치유 많음", "color": "#10b981", "pct": 100, "champs": [long_name, long_name]},
-                ],
-                "has_utility": True,
-                "hints": {"damage": "AP+AD 합계 100% · 치명타는 피해 위협 대비 %",
-                          "bulk": "체력+방어+마저 합계 100%",
-                          "utility": "치유+보호막 합계 100%"},
-            },
-            "alternatives": [
-                {"id": 3156, "name": long_name, "short": "치감 필요 - " + long_name, "reason": long_name, "axis": "heal_threat"},
-            ],
-            "tip_chips": [{"kind": "threat", "label": long_name, "text": long_name}],
         })
         self._pump()
-        for lbl in (ing.champ_name, ing.picks_label, ing.aug_hint,
-                    ing.enemy_empty_label, ing.alt_empty_label):
+        for lbl in (ing.champ_name, ing.picks_label, ing.aug_hint):
             self.assertTrue(lbl.wordWrap(), lbl.objectName())
         for lbl in ing.findChildren(QLabel):
             pm = lbl.pixmap()
@@ -1548,25 +1432,14 @@ class OverlaySmokeTests(unittest.TestCase):
 
 
     # ------------------------------------------------------------------ 19
-    def test_19_ingame_view_visual_sections_bars_and_tags(self):
+    def test_19_ingame_view_visual_sections_stats_only_three_cards(self):
         from PySide6.QtWidgets import QFrame
         w = self.win
         w.reset_all()
         store = w.store
-
-        def enemy(champ, level, items, k, d, a):
-            c = store.champion(champ)
-            return {
-                "champion_key": c["id"] if c else champ, "champion_name": c["id"] if c else champ,
-                "raw_champion_name": "", "level": level, "items": items,
-                "kills": k, "deaths": d, "assists": a, "creep_score": 0.0, "team": "CHAOS",
-            }
-
         enemies = [
-            enemy("Fiora", 15, [3072], 10, 1, 5),          # heal
-            enemy("Lux", 15, [3089, 6655, 3135], 9, 2, 4),  # AP
-            enemy("Jinx", 14, [3031, 3046, 3036, 3085], 8, 2, 4),  # crit
-            enemy("Malphite", 13, [3110, 3075, 3143, 3742], 3, 2, 7),  # armor
+            {"champion_key": "Fiora", "champion_name": "Fiora", "level": 15,
+             "items": [3072], "kills": 10, "deaths": 1, "assists": 5},
         ]
         w.apply_live_update({
             "in_game": True, "champion_name": "Jinx", "raw_champion_name": "", "level": 13,
@@ -1579,22 +1452,20 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(w.ingame_view.isVisible())
         ing = w.ingame_view
 
-        # ①–⑤ section order & content
+        # ①–③ section order & content: champion / augments / build only
         cards = [c for c in ing.findChildren(QFrame) if c.objectName() == "ingameCard" and c.parent() is ing]
-        self.assertEqual(len(cards), 5)
+        self.assertEqual(len(cards), 3)
         self.assertTrue(cards[0].isAncestorOf(ing.champ_name))
         self.assertTrue(cards[1].isAncestorOf(ing.aug_search))
         self.assertTrue(cards[2].isAncestorOf(ing.arch_row))
-        self.assertTrue(cards[3].isAncestorOf(ing.threat_host))
-        self.assertTrue(cards[4].isAncestorOf(ing.alt_host))
         self._pump()
         ys = [c.mapTo(ing, QPoint(0, 0)).y() for c in cards]
         self.assertEqual(ys, sorted(ys))
 
-        # ① champion portrait + build-type tags + small 변경 button
+        # ① champion portrait + build-type tag + small 변경 button
         self.assertEqual(ing.champ_name.text(), store.champion("Jinx")["name"])
         tag_texts = [l.text() for l in ing.champ_tags_row.findChildren(QLabel)]
-        self.assertEqual(tag_texts, [overlay.situational.direction_label(w.directions["selected"])])
+        self.assertEqual(tag_texts, [overlay.engine.direction_label(w.directions["selected"])])
         self.assertTrue(ing.btn_champ_change.isVisible())
         # ③ 6 core slots with owned ✓
         self.assertEqual(len(ing.build_cells), 6)
@@ -1603,96 +1474,18 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(owned_cells[0]["name"], "무한의 대검")
         self.assertTrue(any(c["order"] == 1 for c in ing.build_cells if not c["owned"]))
 
-        # ④ grouped enemy topics ------------------------------------------------
-        self.assertTrue(ing.threat_host.isVisible())
-        # ① 피해 구성: AP+AD stacked 100% + crit contributor tag
-        self.assertIsNotNone(ing.damage_split_bar)
-        self.assertEqual(ing.damage_split_bar.ap_pct() + ing.damage_split_bar.ad_pct(), 100)
-        self.assertEqual(ing.damage_ap_label.text(), f"AP {ing.damage_split_bar.ap_pct()}%")
-        self.assertEqual(ing.damage_ad_label.text(), f"AD {ing.damage_split_bar.ad_pct()}%")
-        self.assertEqual(ing.damage_ad_label.alignment() & Qt.AlignRight, Qt.AlignRight)
-        self.assertEqual(ing.damage_ap_label.alignment() & Qt.AlignLeft, Qt.AlignLeft)
-        self.assertIn("징크스", [t.text() for t in ing.crit_tag_labels])
-        self.assertTrue(ing.crit_tag_labels[0].toolTip())
-        # split bar paints both segments inside its own bounds
-        pm = QPixmap(ing.damage_split_bar.width(), ing.damage_split_bar.height())
-        pm.fill(Qt.transparent)
-        ing.damage_split_bar.render(pm)
-        self.assertGreater(pm.toImage().pixelColor(
-            max(1, int(ing.damage_split_bar.ap_rect().width() / 2)), ing.damage_split_bar.height() // 2).alpha(), 0)
-        self.assertLessEqual(ing.damage_split_bar.ap_rect().right(), ing.damage_split_bar.width() + 0.01)
-        # ② 맷집: 체력/방어/마저 3분할 비율 바 (합계 100%) + 항목별 챔피언 태그
-        self.assertIsNotNone(ing.bulk_ratio_bar)
-        self.assertEqual(ing.bulk_ratio_bar.keys(), ["hp_tank", "armor_tank", "mr_stack"])
-        self.assertEqual(ing.bulk_ratio_bar.total(), 100)
-        self.assertGreater(ing.bulk_ratio_bar.pct_for("armor_tank"), 0)
-        bulk = {r["key"]: r for r in ing.bulk_rows}
-        self.assertEqual(set(bulk), {"hp_tank", "armor_tank", "mr_stack"})
-        self.assertEqual([r["label"] for r in ing.bulk_rows], ["체력 높음", "방어 높음", "마저 높음"])
-        self.assertEqual(sum(r["pct"] for r in ing.bulk_rows), 100)
-        self.assertGreater(bulk["armor_tank"]["pct"], 0)
-        self.assertEqual(bulk["armor_tank"]["pct_label"].text(), f"{bulk['armor_tank']['pct']}%")
-        self.assertEqual(bulk["armor_tank"]["pct"], ing.bulk_ratio_bar.pct_for("armor_tank"))
-        self.assertIn("말파이트", bulk["armor_tank"]["champs"])
-        # ③ 변수: 치유 많음 / 보호막 많음 (present axes only)
-        util = {r["key"]: r for r in ing.utility_rows}
-        self.assertEqual(set(util), {"heal_threat", "shield_threat"})
-        self.assertEqual(util["heal_threat"]["label"], "치유 많음")
-        self.assertEqual(util["shield_threat"]["label"], "보호막 많음")
-        self.assertIn("피오라", util["heal_threat"]["champs"])
-        self.assertIn("럭스", util["shield_threat"]["champs"])
-        self.assertTrue(ing.utility_section.isVisible())
-        # ④ 우선 제압 is completely removed
-        self.assertFalse(hasattr(ing, "priority_rows"))
+        # no rule-based enemy analysis / alternatives / tips UI or data remain
+        for gone in ("threat_host", "threat_bars", "damage_split_bar", "bulk_ratio_bar",
+                     "utility_section", "alt_card", "alt_cards", "alt_host", "tip_chips", "tip_row",
+                     "enemy_card", "enemy_empty_label", "topic_hints", "threat_tag_labels"):
+            self.assertFalse(hasattr(ing, gone), gone)
+        for gone in ("ThreatBar", "SplitBar", "SegmentBar"):
+            self.assertFalse(hasattr(overlay, gone), gone)
+        self.assertFalse(hasattr(w, "situational"))
+        self.assertFalse(hasattr(w, "enemies"))
         all_text = " ".join(l.text() for l in ing.findChildren(QLabel))
-        self.assertNotIn("우선 제압", all_text)
-        # bars stay inside their bounds
-        for bar in ing.threat_bars:
-            self.assertIsInstance(bar, overlay.ThreatBar)
-            self.assertLessEqual(bar.bar_rect().width(), bar.width() + 0.01)
-        seg = ing.bulk_ratio_bar
-        self.assertLessEqual(max(r.right() for r in seg.segment_rects() if not r.isNull()), seg.width() + 0.01)
-        # short 100%-basis hints + tooltips
-        hint_texts = " ".join(h.text() for h in ing.topic_hints)
-        self.assertIn("AP+AD 합계 100%", hint_texts)
-        self.assertIn("체력+방어+마저 합계 100%", hint_texts)
-        self.assertTrue(ing.topic_hints[0].toolTip())
-        # contributor champion tags exist across topics
-        tags = [t.text() for t in ing.threat_tag_labels]
-        self.assertIn("피오라", tags)
-        self.assertIn("럭스", tags)
-        self.assertIn("징크스", tags)
-
-        # ⑤ alternatives: icon + `이유 - 챔피언` tag, full reason only in tooltip
-        self.assertTrue(w.situational and w.situational["items"])
-        self.assertTrue(ing.alt_cards)
-        for card, it in zip(ing.alt_cards, w.situational["items"][:len(ing.alt_cards)]):
-            self.assertEqual(card["name"], it["name"])
-            # 대안 label = champion names only (no '치명타 높음 - …' reason prefix)
-            self.assertEqual(card["tag"], overlay._alt_champ_names(it))
-            self.assertTrue(card["tag"])
-            self.assertNotIn(" - ", card["tag"])
-            self.assertNotIn("높음", card["tag"])
-            self.assertNotIn("필요", card["tag"])
-            self.assertNotIn("↑", card["tag"])
-            self.assertNotIn("↓", card["tag"])
-            self.assertTrue(any(n in card["tag"] for n in ("피오라", "럭스", "징크스", "말파이트")))
-            self.assertIn(it["reason"], card["widget"].toolTip())
-        # tip chips: short keyword labels, full sentence only in the tooltip
-        self.assertTrue(ing.tip_chips)
-        for chip in ing.tip_chips:
-            self.assertLessEqual(len(chip.text()), 16, chip.text())
-            self.assertTrue(chip.toolTip())
-            self.assertNotIn("↑", chip.text())
-            self.assertNotIn("↓", chip.text())
-            self.assertNotIn("↑", chip.toolTip())
-            self.assertNotIn("↓", chip.toolTip())
-        # no long threat sentences / empty-state text / arrows in the in-game view
-        texts = [l.text() for l in ing.findChildren(QLabel)]
-        joined = "\n".join(texts)
-        for banned in ("피해 비중", "잘 큰 위협", "오른쪽 대안 추천의", "마저템으로 버티세요", "먼저 올리세요",
-                       "시너지 없음", "대안 없음", "특이사항 없음", "팁 없음", "↑", "↓"):
-            self.assertNotIn(banned, joined)
+        for banned in ("상대 조합", "대안 추천", "우선 제압", "피해 비중", "잘 큰 위협", "팁"):
+            self.assertNotIn(banned, all_text)
 
     # ------------------------------------------------------------------ 20
     def test_20_ingame_view_augment_search_add_remove_clear_sync(self):
@@ -1791,40 +1584,26 @@ class OverlaySmokeTests(unittest.TestCase):
         w.toast.finish_now()
 
     # ------------------------------------------------------------------ 21
-    def test_21_item_bar_alt_label_wraps_champion_reasons(self):
+    def test_21_item_bar_strictly_fixed_228x43_without_alt(self):
         bar = overlay.ItemBarWindow(None)
         items = [{"id": 3036 + i, "name": str(i), "order": i + 1} for i in range(6)]
-        directions = [{"id": "default", "label": "기본", "auto": True}]
-        alts = [
-            {"id": 3033, "name": "필멸자의 운명", "short": "치감 필요 - 문도 박사, 피오라",
-             "reason": "적 치유가 강해요 — 고통스러운 상처 - 문도 박사, 피오라", "axis": "heal_threat"},
-            {"id": 3036, "name": "도미닉 경의 인사", "short": "방어 높음 - 말파이트",
-             "reason": "적 방어력이 높아요 — 방어구 관통 - 말파이트", "axis": "armor_tank"},
-        ]
-        bar.set_build(items, 6, owned_ids=set(), directions=directions,
-                      selected="default", auto="default", alternatives=alts)
-        st = bar.alt_state()
-        self.assertEqual([a["short"] for a in st], ["치감 필요 - 문도 박사, 피오라", "방어 높음 - 말파이트"])
-        for a in st:
-            self.assertNotIn("↑", a["short"])
-            self.assertNotIn("↓", a["short"])
-        fm = overlay.QFontMetrics(overlay._ui_font(int(bar._metrics()["alt_font_px"]), False))
-        for a in st:
-            self.assertTrue(1 <= len(a["lines"]) <= bar.ALT_MAX_LINES)
-            for line in a["lines"]:
-                self.assertLessEqual(fm.horizontalAdvance(line), a["text_rect"].width() + 1)
-            self.assertLessEqual(a["icon_rect"].right() + bar.ALT_ICON_GAP + a["text_rect"].width(),
-                                 bar.width() + 0.01)
-        self.assertIn("문도 박사", bar.tooltip_for_alt(0))
-        self.assertIn("피오라", bar.tooltip_for_alt(0))
-        self.assertIn("고통스러운 상처", bar.tooltip_for_alt(0))
-        # paints cleanly with wrapped alt labels
-        pm = QPixmap(bar.width(), bar.height())
-        pm.fill(Qt.transparent)
-        bar.render(pm)
-        self.assertGreater(pm.toImage().pixelColor(st[0]["icon_rect"].center().toPoint()).alpha(), 0)
+        bar.set_build(items, 6, owned_ids=set())
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual((bar.minimumWidth(), bar.minimumHeight()), (228, 43))
+        self.assertEqual((bar.maximumWidth(), bar.maximumHeight()), (228, 43))
+        self.assertEqual(len(bar.items_state()), 6)
+        self.assertEqual(bar._slot_rect(5).right(), float(bar.width() - bar.PAD))
+        self.assertEqual(bar._slot_rect(5).bottom(), float(bar.height() - bar.PAD))
+        # even a legacy oversized saved rect restores only its position at 228x43
+        geo = QRect(0, 0, 1920, 1080)
+        bar.place(geo, 1.0, saved_rect=[100, 200, 400, 90])
+        self.assertEqual((bar.width(), bar.height()), (228, 43))
+        self.assertEqual(bar.x(), 100)
+        self.assertEqual(bar.y() + bar.height(), 200 + 90)
+        # no alt API anywhere
+        for gone in ("alternatives", "alt_state", "ALT_TEXT_W", "ALT_MAX_LINES", "alt_at"):
+            self.assertFalse(hasattr(bar, gone), gone)
         bar.close()
-
 
     # ------------------------------------------------------------------ 22
     def test_22_single_build_hides_default_row_and_redundant_texts(self):
@@ -1848,8 +1627,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertFalse(w.directions["show_directions"])
         self.assertEqual(w.directions["options"], [])
         bar = w.item_bar
-        self.assertEqual(bar.direction_buttons_state(), [])
-        self.assertEqual(bar._layout_buttons(), [])
+        self.assertFalse(hasattr(bar, "direction_buttons_state"))
+        self.assertFalse(hasattr(bar, "_layout_buttons"))
         # no button row in the bar: the fixed 6-slot band has the same 5px padding everywhere
         self.assertEqual(bar._pad(), 5)
         self.assertEqual(bar._calc_size().height(), bar.SLOT + 2 * bar.PAD)
@@ -1885,9 +1664,8 @@ class OverlaySmokeTests(unittest.TestCase):
         labels = [o["label"] for o in w.directions["options"]]
         self.assertEqual(labels[0], "기본")
         # the mini bar never draws direction buttons (only the large view does)
-        self.assertEqual(w.item_bar.direction_buttons_state(), [])
         self.assertEqual(w.item_bar.height(), w.item_bar.SLOT + 2 * w.item_bar.PAD)
-        self.assertEqual(w.item_bar.tooltip_for_button("default"), "")
+        self.assertEqual((w.item_bar.width(), w.item_bar.height()), (228, 43))
         w.in_game = True
         w._render_main_view()
         self._pump()
@@ -1940,9 +1718,8 @@ class OverlaySmokeTests(unittest.TestCase):
         worker.cleared.connect(lambda: got_clear.append(1))
         worker.picked.connect(lambda a: got_pick.append(int(a)))
 
-        # first appearance needs 2 consistent frames
-        self.assertEqual(worker.on_frame(det_a, 0.0), "pending")
-        self.assertEqual(worker.on_frame(det_a, 0.1), "detected")
+        # a fully resolved (confident) 3-card row appears on the FIRST frame
+        self.assertEqual(worker.on_frame(det_a, 0.0), "detected")
         self.assertEqual(len(got_det), 1)
         self.assertEqual(got_clear, [])
 
@@ -1964,9 +1741,8 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(len(got_det), 1)
         self.assertEqual(got_clear, [])
 
-        # a real change (reroll) becomes visible after 2 consistent frames
-        self.assertEqual(worker.on_frame(det_b, 1.2), "pending")
-        self.assertEqual(worker.on_frame(det_b, 1.3), "detected")
+        # a real change (reroll) becomes visible on the first new frame
+        self.assertEqual(worker.on_frame(det_b, 1.2), "detected")
         self.assertEqual(len(got_det), 2)
         self.assertEqual([c.augment_id for c in got_det[-1].cards], pool[1:4])
 
@@ -1980,8 +1756,7 @@ class OverlaySmokeTests(unittest.TestCase):
 
         # time-based grace (~1.2 s) clears even with fewer frames
         t0 = time.monotonic()
-        self.assertEqual(worker.on_frame(det_a, t0), "pending")
-        self.assertEqual(worker.on_frame(det_a, t0 + 0.05), "detected")
+        self.assertEqual(worker.on_frame(det_a, t0), "detected")
         worker._pending_pick = (0, pool[0], t0)
         self.assertEqual(worker.on_frame(None, t0 + 0.1), "grace")
         self.assertEqual(worker.on_frame(None, t0 + 1.4), "cleared")
@@ -2130,8 +1905,8 @@ class OverlaySmokeTests(unittest.TestCase):
         worker.detected.connect(lambda d: events.append("detected"))
         worker.cleared.connect(lambda: events.append("cleared"))
         for i, det in enumerate((det0, det1, det2, det3)):
-            self.assertEqual(worker.on_frame(det, i * 1.0), "pending")
-            self.assertEqual(worker.on_frame(det, i * 1.0 + 0.1), "detected")
+            self.assertEqual(worker.on_frame(det, i * 1.0), "detected")
+            self.assertEqual(worker.on_frame(det, i * 1.0 + 0.1), "same")
         self.assertNotIn("cleared", events)
         self.assertTrue(worker._had_cards)
 
@@ -2156,6 +1931,133 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(len(pick_pills), 1)
         self.assertEqual(pick_pills[0]["text"], "★ 고르세요")
         w.card_overlay.clear()
+
+    # ------------------------------------------------------------------ 25
+    def test_25_search_finds_highest_scope_even_while_offered_in_slots(self):
+        """Regression for 목록검색에 최상급조준경이 안나오네."""
+        w = self.win
+        w.reset_all()
+        w.choose_champion("Jinx")
+        self._pump()
+        w.apply_live_update({
+            "in_game": True, "champion_name": "Jinx", "raw_champion_name": "",
+            "level": 13, "game_time": 500.0, "owned_item_ids": [], "enemies": [],
+        })
+        self._pump()
+        store = w.store
+        # the offered row on screen contains 최상급 조준경 부착 (1115) + 2 prismatic
+        rarity3 = [int(x) for x in store.pool_for_rarity(3) if int(x) != 1115]
+        offered = [1115, rarity3[0], rarity3[1]]
+        st = overlay.engine.apply_detected_cards(store, w.state, offered)
+        self.assertIsNotNone(st)
+        w.state = st
+        w.refresh()
+        self._pump()
+        self.assertIn(1115, [int(s["id"]) for s in w.state["slots"]])
+        ing = w.ingame_view
+        for q in ("최상급조준경", "최상급 조준경", "조준경", "최상급", "ㅊㅅㄱ"):
+            ing.aug_search.setText(q)
+            self._pump()
+            ids = [int(r["id"]) for r in ing.aug_results]
+            self.assertIn(1115, ids, q)
+            self.assertTrue(any("최상급 조준경 부착" in b.text() for b in ing.aug_result_buttons))
+        ing.aug_search.setText("최상급조준경")
+        self._pump()
+        btn = next(b for b in ing.aug_result_buttons if int(b.property("augment_id")) == 1115)
+        btn.click()
+        self._pump()
+        self.assertIn(1115, [int(p) for p in w.state["picks"]])
+        self.assertEqual(ing.aug_search.text(), "")
+        # once picked, it is excluded from results (only picked ids are excluded)
+        ing.aug_search.setText("최상급조준경")
+        self._pump()
+        self.assertNotIn(1115, [int(r["id"]) for r in ing.aug_results])
+        ing.aug_search.setText("")
+        self._pump()
+
+    # ------------------------------------------------------------------ 26
+    def test_26_capture_loop_reuses_unchanged_frames_and_rerolls_fast(self):
+        """No mouse movement needed: an unchanged frame skips detect_cards/OCR,
+        and a changed (rerolled) frame is detected on the next 0.05-0.1s poll."""
+        import time as _t
+        from unittest import mock
+        import numpy as np
+        store = self.win.store
+        p3 = [int(x) for x in store.pool_for_rarity(3) if int(x) != 1115][:4]
+        det_a = _fake_detection(p3[:3], store=store)
+        det_b = _fake_detection(p3[1:4], store=store)
+
+        class _FakeGrabber:
+            def __init__(self):
+                self.frame = np.zeros((360, 640, 3), dtype=np.uint8)
+                self.grabs = 0
+
+            def monitors(self):
+                return [{"left": 0, "top": 0, "width": 640, "height": 360},
+                        {"left": 0, "top": 0, "width": 640, "height": 360}]
+
+            def region(self):
+                return {"left": 0, "top": 0, "width": 640, "height": 360}
+
+            def grab(self):
+                self.grabs += 1
+                return self.frame.copy()
+
+            def close(self):
+                pass
+
+        box = {}
+
+        def _fake_grabber(*a, **k):
+            box["g"] = _FakeGrabber()
+            return box["g"]
+
+        calls = {"n": 0}
+
+        def _fake_detect(img, bank, **kw):
+            calls["n"] += 1
+            return det_a if calls["n"] == 1 else det_b
+
+        worker = overlay.CaptureWorker(store, interval=0.02)
+        worker.require_game = True
+        worker.set_game_active(True)
+        events = []
+        worker.detected.connect(lambda d: events.append([int(c.augment_id) for c in d.cards]))
+        with mock.patch.object(overlay.vision, "ScreenGrabber", _fake_grabber), \
+                mock.patch.object(overlay.vision, "detect_cards", _fake_detect), \
+                mock.patch.object(overlay, "_detect_log", lambda *a, **k: None):
+            worker.start()
+            try:
+                deadline = _t.monotonic() + 3.0
+                while not events and _t.monotonic() < deadline:
+                    self._pump()
+                    _t.sleep(0.01)
+                self.assertEqual(events[0], p3[:3])
+                self.assertEqual(calls["n"], 1)
+                # identical screen: the loop keeps grabbing but never re-runs detection
+                _t.sleep(0.25)
+                self._pump()
+                self.assertEqual(calls["n"], 1)
+                self.assertGreater(box["g"].grabs, 3)
+                # reroll: the changed frame triggers a fresh detection right away
+                box["g"].frame[:] = 120
+                t0 = _t.monotonic()
+                while len(events) < 2 and (_t.monotonic() - t0) < 1.5:
+                    self._pump()
+                    _t.sleep(0.01)
+                elapsed = _t.monotonic() - t0
+                self.assertEqual(len(events) >= 2, True)
+                self.assertEqual(events[1], p3[1:4])
+                self.assertLess(elapsed, 0.8)
+                self.assertEqual(calls["n"], 2)
+                # polling intervals are tight (no multi-second backoff on reroll)
+                self.assertLessEqual(worker.IDLE_POLL_SEC, 0.10)
+                self.assertLessEqual(worker.ACTIVE_POLL_SEC, 0.08)
+                self.assertLessEqual(worker.PENDING_POLL_SEC, 0.05)
+                self.assertEqual(worker.CONFIDENT_CONFIRM_FRAMES, 1)
+            finally:
+                worker.stop()
+                worker.wait(2000)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,10 @@ Run with:  python -m unittest discover -s tests -v
 from __future__ import annotations
 
 import sys
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -524,6 +526,66 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(diag3.get("stage"), "ok")
         self.assertEqual(diag3.get("count"), 3)
         self.assertEqual(diag3.get("ids"), ids)
+
+
+
+class TextMatcherSpeedTests(unittest.TestCase):
+    """Regression: the every-name NCC fallback must never stall a frame for seconds."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store = engine.DataStore.load()
+        font = vision.find_korean_font() or "/usr/share/fonts/opentype/unifont/unifont.otf"
+        if not Path(font).exists():
+            raise unittest.SkipTest("no font available for TextMatcher")
+        cls.tm = vision.TextMatcher(cls.store, font_path=font)
+        cls.listed = [int(a["id"]) for a in cls.store.listed_augments]
+        cls.gray = np.zeros((1080, 1920), dtype=np.float32)
+
+    def _weak_card(self, ocr_text=""):
+        return vision.CardMatch(x=640.0, y=300.0, size=107.0, scale=1.0, cell=0,
+                                icon_score=0.50, icon_margin=0.1, candidates=[], ocr_text=ocr_text)
+
+    def test_template_render_is_cached(self):
+        self.tm._tmpl_cache.clear()
+        a = self.tm._render_template("최상급 조준경 부착", 1.0, 1.5, 1.0)
+        b = self.tm._render_template("최상급 조준경 부착", 1.0, 1.5, 1.0)
+        self.assertIs(a, b)
+        self.assertGreaterEqual(len(self.tm._tmpl_cache), 1)
+
+    def test_all_name_fallback_respects_time_budget(self):
+        card = self._weak_card()
+        t0 = time.perf_counter()
+        self.tm.refine(self.gray, 1.5, [card], self.listed)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, vision.TEXT_FALLBACK_BUDGET_SEC + 0.35)
+        self.assertEqual(vision.TEXT_FALLBACK_BUDGET_SEC, 0.35)
+        # zeros image cannot match any real name
+        self.assertIsNone(card.augment_id)
+
+    def test_all_name_fallback_skipped_when_ocr_text_exists(self):
+        card = self._weak_card(ocr_text="최상급 조준경 부착")
+        seen = []
+        orig = self.tm.match_ids
+
+        def spy(gray, c, unit, ids, **kw):
+            seen.append((len(ids), kw.get("font_ks")))
+            return orig(gray, c, unit, ids, **kw)
+
+        with mock.patch.object(self.tm, "match_ids", side_effect=spy):
+            self.tm.refine(self.gray, 1.5, [card], self.listed)
+        # candidates is empty -> only the cheap candidates call (none); the
+        # 235-name image sweep is skipped because OCR already read text.
+        self.assertFalse(any(n == len(self.listed) for n, _ in seen))
+
+    def test_confident_unique_icon_skips_ncc(self):
+        card = vision.CardMatch(x=640.0, y=300.0, size=107.0, scale=1.0, cell=0,
+                                icon_score=0.93, icon_margin=0.2, candidates=[1152])
+        called = []
+        with mock.patch.object(self.tm, "match_ids", side_effect=lambda *a, **k: called.append(1) or []):
+            self.tm.refine(self.gray, 1.5, [card], self.listed)
+        self.assertEqual(called, [])
+        self.assertEqual(card.augment_id, 1152)
 
 
 if __name__ == "__main__":

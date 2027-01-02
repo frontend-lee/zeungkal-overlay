@@ -62,9 +62,10 @@ from PySide6.QtWidgets import (
     QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
+import numpy as np
+
 import engine
 import riot_api
-import situational
 import sync_data
 import vision
 import win_ocr
@@ -546,44 +547,6 @@ def _take_all(layout) -> None:
             sub = item.layout()
             if sub is not None:
                 _take_all(sub)
-
-
-def _wrap_elide_lines(text: str, fm: QFontMetrics, max_width: float, max_lines: int = 2) -> list[str]:
-    """Split `text` into at most `max_lines` lines that fit `max_width`.
-
-    The last line is elided with `…` when the text is still too long, so a
-    painted label never runs past its rect (used by the item bar 대안 reasons).
-    """
-    rest = str(text or "").strip()
-    width = float(max_width)
-    if not rest or width <= 1.0:
-        return []
-    lines: list[str] = []
-    while rest and len(lines) < max(1, int(max_lines)):
-        if fm.horizontalAdvance(rest) <= width:
-            lines.append(rest)
-            break
-        if len(lines) == max_lines - 1:
-            lines.append(fm.elidedText(rest, Qt.ElideRight, int(width)))
-            break
-        lo, hi = 1, len(rest)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if fm.horizontalAdvance(rest[:mid]) <= width:
-                lo = mid
-            else:
-                hi = mid - 1
-        cut = max(1, lo)
-        br = cut
-        for sep in (" ", ", ", " - "):
-            idx = rest.rfind(sep, 0, cut + 1)
-            if idx >= max(1, cut // 2):
-                br = idx + len(sep)
-                break
-        piece = rest[:br].rstrip()
-        lines.append(piece)
-        rest = rest[br:].lstrip()
-    return [ln for ln in lines if ln]
 
 
 class FlowLayout(QLayout):
@@ -1133,22 +1096,12 @@ QLabel#tagChip { background: rgba(255,255,255,0.07); border: 1px solid rgba(255,
 QLabel#buildChip { background: rgba(242,209,58,0.16); border: 1px solid #f2d13a; border-radius: 8px; padding: 0px 7px; font-size: 10px; font-weight: 800; color: #f2d13a; }
 QLabel#synergyChip { background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.55); border-radius: 8px; padding: 0px 6px; font-size: 10px; font-weight: 700; color: #6ee7b7; }
 QLabel#antiChip { background: rgba(251,113,133,0.12); border: 1px solid rgba(251,113,133,0.55); border-radius: 8px; padding: 0px 6px; font-size: 10px; font-weight: 700; color: #fda4af; }
-QLabel#tipChip { background: rgba(252,211,77,0.10); border: 1px solid rgba(252,211,77,0.50); border-radius: 8px; padding: 0px 6px; font-size: 10px; font-weight: 700; color: #fcd34d; }
-QLabel#champTag { border-radius: 8px; padding: 0px 6px; font-size: 10px; font-weight: 700; }
-QLabel#barLabel { color: #c9d3e6; font-size: 10px; font-weight: 800; }
-QLabel#barValue { color: #8fa0bb; font-size: 10px; font-weight: 700; }
-QLabel#altName { color: #eef2fb; font-size: 11px; font-weight: 800; }
-QLabel#altTag { color: #ffd28a; font-size: 10px; font-weight: 700; }
-QFrame#altCard { background: rgba(245,166,35,0.07); border: 1px solid rgba(245,166,35,0.28); border-radius: 8px; }
 QPushButton#archChip { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.20); border-radius: 7px; padding: 1px 5px; font-size: 10px; font-weight: 800; color: #c6cfe0; min-height: 0px; }
 QPushButton#archChip:hover { background: rgba(255,255,255,0.14); }
 QPushButton#archChip[active="true"] { background: #f2d13a; border: 1px solid #f2d13a; color: #0b0f1e; }
 QScrollArea#augResultsScroll { background: transparent; border: none; }
 QFrame#quickPick { background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.10); border-radius: 10px; }
 QFrame#settingsCard { background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; }
-QLabel#topicTitle { color: #dfe7f5; font-size: 11px; font-weight: 800; }
-QLabel#topicHint { color: #93a4c0; font-size: 10px; }
-QFrame#enemyTopic { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; }
 QFrame#waitingCard { background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; }
 QLabel#waitingTitle { color: #f4f7ff; font-size: 18px; font-weight: 800; }
 QLabel#waitingStatus { color: #c6cfe0; font-size: 11px; font-weight: 700; }
@@ -1672,13 +1625,21 @@ class CaptureWorker(QThread):
     detect_status = Signal(str)     # one-line recent recognition status (⚙ 설정 page only)
     monitor_info = Signal(dict)     # mss monitor rect (physical px)
 
-    # Flicker protection: brief misses / single-frame partial matches never hide
-    # or shuffle the visible overlay.
+    # Flicker protection: brief misses never hide the visible overlay; a fully
+    # resolved card row appears/rerolls on the FIRST frame (weak/ambiguous rows
+    # still need CONFIRM_FRAMES consistent frames).
     MISS_GRACE_FRAMES = 5           # consecutive empty frames before clearing
     MISS_GRACE_SEC = 1.2            # ~1.2 s grace even when frames are slow
-    CONFIRM_FRAMES = 2              # consistent frames needed for appear / reroll
+    CONFIRM_FRAMES = 2              # consistent frames needed for weak/ambiguous rows
+    CONFIDENT_CONFIRM_FRAMES = 1    # immediate appear/reroll for a resolved row
+    # Cheap frame reuse: identical/near-identical screens skip detect_cards
+    # (OCR + NCC) completely so the loop stays responsive for rerolls.
+    FRAME_REUSE_DIFF = 2.0          # mean |diff| of the 96x54 gray thumbnail (0..255)
+    IDLE_POLL_SEC = 0.10            # in-game poll while waiting for a card row
+    ACTIVE_POLL_SEC = 0.08          # while a card row is showing
+    PENDING_POLL_SEC = 0.05         # next frame right after a change was seen
 
-    def __init__(self, store: engine.DataStore, monitor: int = 1, roi=None, interval: float = 0.20,
+    def __init__(self, store: engine.DataStore, monitor: int = 1, roi=None, interval: float = 0.10,
                  require_game: bool = True, parent: Optional[QObject] = None):
         super().__init__(parent)
         self.store = store
@@ -1710,12 +1671,23 @@ class CaptureWorker(QThread):
         self._status_text = ""
         self._diag_log_key: Any = None
         self._last_diag: dict[str, Any] = {}
+        # frame-reuse cache (last processed frame thumbnail + result)
+        self._last_frame_thumb: Any = None
+        self._last_frame_det: Any = None
+        self._last_frame_diag: Optional[dict[str, Any]] = None
+        self._last_cycle_ms: float = 0.0
 
     def stop(self) -> None:
         self._stop.set()
 
     def set_game_active(self, active: bool) -> None:
+        was = self._game_active
         self._game_active = bool(active)
+        if self._game_active and not was:
+            # new game: never reuse a frame cached from the previous game
+            self._last_frame_thumb = None
+            self._last_frame_det = None
+            self._last_frame_diag = None
 
     def set_summoner_name(self, name: str) -> None:
         self._summoner_name = str(name or "")
@@ -1820,7 +1792,8 @@ class CaptureWorker(QThread):
             for c in det.cards
         ]
         self.status.emit("감지: " + " · ".join(names))
-        if self._streak >= self.CONFIRM_FRAMES and key != self._last_emit_key:
+        need = self.CONFIDENT_CONFIRM_FRAMES if self._is_confident_detection(det) else self.CONFIRM_FRAMES
+        if self._streak >= need and key != self._last_emit_key:
             was_showing = self._had_cards
             if was_showing:
                 self._pending_pick = None   # card changed -> reroll, not a pick
@@ -1848,6 +1821,35 @@ class CaptureWorker(QThread):
         self._last_rects = []
         self._last_card_ids = []
         self._pending_pick = None
+        self._last_frame_thumb = None
+        self._last_frame_det = None
+        self._last_frame_diag = None
+
+    @staticmethod
+    def _frame_thumb(img: Any) -> Any:
+        """Tiny 96x54-ish grayscale thumbnail for cheap frame-change detection."""
+        try:
+            h, w = img.shape[:2]
+            sy = max(1, h // 54)
+            sx = max(1, w // 96)
+            small = img[::sy, ::sx].astype(np.int16)
+            return small.mean(axis=2)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_confident_detection(det: Optional[vision.Detection]) -> bool:
+        """True when every card of a full 3-4 card row has a resolved id."""
+        cards = list(getattr(det, "cards", None) or [])
+        # a full 3-4 card row is required; a partial 2-card flicker still needs 2 frames
+        if len(cards) < 3:
+            return False
+        for c in cards:
+            if c.augment_id is None:
+                return False
+            if float(getattr(c, "icon_score", 1.0)) < 0.55 and c.method not in ("win_ocr", "text", "icon+text"):
+                return False
+        return True
 
     def _is_in_game(self) -> bool:
         if not self.require_game:
@@ -1898,6 +1900,22 @@ class CaptureWorker(QThread):
             extra += f" error={diag['error']}"
         return f"미감지 · {stage} ({_detect_reason_text(diag)}) · 점수 {sc}{extra} · ocr[{ocr_s}]"
 
+    @staticmethod
+    def _diag_timing_text(diag: dict[str, Any]) -> str:
+        """Compact latency breakdown: grab / detect (+ OCR, text NCC) ms."""
+        parts: list[str] = []
+        if diag.get("reused"):
+            parts.append(f"재사용(diff {float(diag.get('diff') or 0.0):.1f})")
+        if diag.get("grab_ms") is not None:
+            parts.append(f"grab {float(diag.get('grab_ms') or 0.0):.0f}ms")
+        if diag.get("detect_ms") is not None:
+            parts.append(f"detect {float(diag.get('detect_ms') or 0.0):.0f}ms")
+        if diag.get("ocr_ms") is not None:
+            parts.append(f"OCR {float(diag.get('ocr_ms') or 0.0):.0f}ms/{int(diag.get('ocr_crops') or 0)}장")
+        if diag.get("refine_ms") is not None:
+            parts.append(f"NCC {float(diag.get('refine_ms') or 0.0):.0f}ms")
+        return (" · " + " · ".join(parts)) if parts else ""
+
     def _record_diag(self, diag: dict[str, Any], det: Optional[vision.Detection] = None) -> None:
         """Record one frame's recognition outcome (status line + detect log)."""
         diag = dict(diag or {})
@@ -1908,15 +1926,20 @@ class CaptureWorker(QThread):
             ids_key = tuple(diag.get("ids") or ())
         except TypeError:
             ids_key = ()
+        slow = (
+            float(diag.get("detect_ms") or 0.0) >= 400.0
+            or float(diag.get("ocr_ms") or 0.0) >= 300.0
+            or float(diag.get("refine_ms") or 0.0) >= 200.0
+        )
         key = (
             stage, diag.get("count"), ids_key,
             tuple(diag.get("weak") or ()), str(diag.get("anvil_kind") or ""),
-            str(diag.get("error") or ""),
+            str(diag.get("error") or ""), bool(slow), bool(diag.get("reused")),
         )
         if key == self._diag_log_key:
             return
         self._diag_log_key = key
-        _detect_log(self._diag_log_line(diag))
+        _detect_log(self._diag_log_line(diag) + self._diag_timing_text(diag))
 
     def _poll_card_click(self) -> None:
         if not self._last_rects:
@@ -1975,6 +1998,9 @@ class CaptureWorker(QThread):
         last_none = None
         while not self._stop.is_set():
             if not self._is_in_game():
+                self._last_frame_thumb = None
+                self._last_frame_det = None
+                self._last_frame_diag = None
                 if self._had_cards:
                     self._reset_showing_state()
                     self._last_rects = []
@@ -1988,17 +2014,48 @@ class CaptureWorker(QThread):
                     self._diag_log_key = None
                 self._sleep(1.0, poll_click=False)
                 continue
+            cycle_t0 = time.perf_counter()
             diag: dict[str, Any] = {}
             try:
                 reg = grabber.region()
+                t_grab = time.perf_counter()
                 img = grabber.grab()
-                det = vision.detect_cards(
-                    img, bank, text_matcher=matcher, all_listed_ids=all_listed,
-                    origin=(int(reg["left"]), int(reg["top"])),
-                    ocr_engine=ocr, augment_names=all_names,
-                    in_offer_round=bool(self._had_cards),
-                    diag=diag,
-                )
+                grab_ms = (time.perf_counter() - t_grab) * 1000.0
+                thumb = self._frame_thumb(img)
+                diff = None
+                reused = False
+                if (thumb is not None and self._last_frame_thumb is not None
+                        and self._last_frame_diag is not None):
+                    try:
+                        diff = float(np.abs(thumb - self._last_frame_thumb).mean())
+                    except Exception:
+                        diff = None
+                    if diff is not None and diff <= float(self.FRAME_REUSE_DIFF):
+                        reused = True
+                if reused:
+                    # same screen: skip detect_cards (OCR + NCC) completely
+                    det = self._last_frame_det
+                    diag = dict(self._last_frame_diag or {})
+                    diag["reused"] = True
+                    diag["diff"] = round(float(diff), 2)
+                    diag["grab_ms"] = round(grab_ms, 1)
+                    diag["detect_ms"] = 0.0
+                else:
+                    t_det = time.perf_counter()
+                    det = vision.detect_cards(
+                        img, bank, text_matcher=matcher, all_listed_ids=all_listed,
+                        origin=(int(reg["left"]), int(reg["top"])),
+                        ocr_engine=ocr, augment_names=all_names,
+                        in_offer_round=bool(self._had_cards),
+                        diag=diag,
+                    )
+                    detect_ms = (time.perf_counter() - t_det) * 1000.0
+                    diag["grab_ms"] = round(grab_ms, 1)
+                    diag["detect_ms"] = round(detect_ms, 1)
+                    diag["diff"] = None if diff is None else round(float(diff), 2)
+                    self._last_frame_thumb = thumb
+                    self._last_frame_det = det
+                    self._last_frame_diag = dict(diag)
             except Exception as e:
                 self._record_diag({"stage": "error", "error": str(e)}, None)
                 self.status.emit(f"캡처 오류: {e}")
@@ -2013,16 +2070,18 @@ class CaptureWorker(QThread):
             except Exception:
                 pass
             action = self.on_frame(det)
+            self._last_cycle_ms = (time.perf_counter() - cycle_t0) * 1000.0
             if action in ("idle", "cleared", "grace"):
                 if action == "idle" or action == "cleared":
                     if last_none != "waiting":
                         last_none = "waiting"
                         self.status.emit(f"게임 중 · 증강이 뜨길 기다리는 중… ({self._ocr_label})")
-                self._sleep(self.interval, poll_click=self._had_cards)
+                self._sleep(float(self.interval), poll_click=self._had_cards)
             else:
                 last_none = None
-                # pending change → tight loop (~100ms); otherwise normal pace
-                self._sleep(0.08 if action == "pending" else 0.12, poll_click=self._had_cards)
+                # pending change → immediate next frame; showing → tight poll
+                wait = self.PENDING_POLL_SEC if action == "pending" else self.ACTIVE_POLL_SEC
+                self._sleep(wait, poll_click=self._had_cards)
         try:
             grabber.close()
         except Exception:
@@ -2034,13 +2093,16 @@ class CaptureWorker(QThread):
             pass
 
     def _sleep(self, seconds: float, poll_click: bool = False) -> None:
-        end = time.time() + seconds
-        while time.time() < end:
+        end = time.monotonic() + max(0.0, float(seconds))
+        while True:
             if self._stop.is_set():
                 return
             if poll_click:
                 self._poll_card_click()
-            time.sleep(0.04)
+            rem = end - time.monotonic()
+            if rem <= 0.0:
+                return
+            time.sleep(min(0.02, rem))
 
 
 class SyncWorker(QThread):
@@ -2409,21 +2471,6 @@ def _draw_glass_pill(p: QPainter, rect: QRectF, text: str, style: Any, font: QFo
 
 
 PANEL_BG = (8, 13, 24, 234)
-
-
-def _alt_champ_names(it: dict[str, Any]) -> str:
-    """Champion-name-only label for 대안 items (`징크스`, `피오라, 아리`).
-
-    No reason prefix (`AD 높음 - …` style is dropped from the 대안 label; the
-    full reason stays in the hover tooltip only).
-    """
-    names = [str(n).strip() for n in (it.get("contributors") or []) if str(n).strip()]
-    if names:
-        return ", ".join(names[:2])
-    short = str(it.get("short") or "")
-    if " - " in short:
-        return short.rsplit(" - ", 1)[-1].strip()
-    return ""
 
 
 def _draw_card_panel(p: QPainter, panel: dict[str, Any], shift: QPointF, flash: float,
@@ -2932,11 +2979,11 @@ class CardOverlayWindow(QWidget):
 
 
 class ItemBarWindow(FramelessResizeMixin, QWidget):
-    """Layer B: fixed-size in-game item bar — 6 item icons (+ optional 대안).
+    """Layer B: fixed-size in-game item bar — strictly 6 item icons.
 
-    * NO archetype/direction button row here: `기본 / 탱커 / AP …` chips live
-      only in the large `InGameView`.  This mini bar is just the 6-slot icon
-      band.
+    * NO archetype/direction buttons and NO right-side `대안` area: the build
+      chips live only in the large `InGameView`; this mini bar is just the
+      6-slot icon band.
     * Fixed layout: 33px icon tiles, 4px gaps and an IDENTICAL 5px padding on
       all four sides (top/bottom/left/right) inside the rounded pill.  The
       window is locked to `6*SLOT + 5*GAP + 2*PAD` × `SLOT + 2*PAD` (228×43 at
@@ -2944,12 +2991,7 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
       oversized rect only restores its position.
     * No order-number badges: the icons sit clean inside the tile; only the
       owned ✓ mark is drawn.
-    * Hovering a main slot shows ONLY its exact Korean item name.
-    * When enemy data yields situational counter items, a thin vertical
-      divider separates a right-hand `대안` area: 1–2 alternative item icons
-      with the target champion name(s) only beside each icon (no reason text;
-      the full reason stays in the hover tooltip).  The window grows to the
-      right for that area and shrinks back when it disappears.
+    * Hovering a slot shows ONLY its exact Korean item name.
     * Dragging the bar moves it (always clickable — no click-through toggle)
       and the position is kept inside the FULL monitor bounds (taskbar area
       included, never off-screen) and remembered in settings.json.
@@ -2958,15 +3000,8 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     SLOT = 33     # fixed item tile (아이콘) size in px
     GAP = 4       # gap between the 6 tiles
     PAD = 5       # same padding on top, bottom, left and right
-    ALT_TEXT_W = 122
-    ALT_ICON_GAP = 4
-    ALT_MAX_LINES = 2
-    ALT_ROW_GAP = 3
-    DIV_GAP = 8
     MIN_W = 2 * PAD + 6 * SLOT + 5 * GAP              # 228
     MIN_H = 2 * PAD + SLOT                            # 43
-
-    direction_clicked = Signal(str)
 
     def __init__(self, icons: Optional[ItemIconStore] = None, parent=None):
         super().__init__(parent)
@@ -2975,20 +3010,13 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         self.items: list[dict[str, Any]] = []
         self.steps = 0
         self.owned: set[int] = set()
-        self.directions: list[dict[str, Any]] = []
-        self.selected_direction: str = ""
-        self.auto_direction: str = ""
-        self.alternatives: list[dict[str, Any]] = []
         self.click_through = False
         self._drag: Optional[QPoint] = None
         self._screen_geo: Optional[QRect] = None
-        self._btn_rects: list[tuple[str, QRectF]] = []
         self._hover_item: Optional[int] = None
-        self._hover_btn: Optional[str] = None
-        self._hover_alt: Optional[int] = None
         self._last_tooltip = ""
         self.on_moved = None  # callback(x, y) when dragged
-        self.on_geometry_changed = None  # callback(x, y, w, h) after a move/resize settles
+        self.on_geometry_changed = None  # callback(x, y, w, h) after a move settles
         self.setWindowTitle("ARAM Mayhem Item Bar")
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
@@ -3052,24 +3080,10 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
     def _main_content_w(self) -> int:
         return 6 * self.SLOT + 5 * self.GAP
 
-    def _alt_col_w(self) -> int:
-        return (self.SLOT + self.ALT_ICON_GAP + self.ALT_TEXT_W) if self.alternatives else 0
-
-    def _divider_w(self) -> int:
-        return (self.DIV_GAP * 2 + 1) if self.alternatives else 0
-
-    def _band_h(self) -> int:
-        """Height of the slot band (main 6 slots / stacked alternatives)."""
-        n = len(self.alternatives)
-        main = self.SLOT
-        if n:
-            return max(main, n * self.SLOT + (n - 1) * self.ALT_ROW_GAP)
-        return main
-
     def _calc_size(self) -> QSize:
-        """Exact fixed size for the current content — identical PAD on all sides."""
-        w = self.PAD + self._main_content_w() + self._divider_w() + self._alt_col_w() + self.PAD
-        h = self.PAD + self._band_h() + self.PAD
+        """Exact fixed 6-slot size — identical PAD on all sides (228×43)."""
+        w = self.PAD + self._main_content_w() + self.PAD
+        h = self.PAD + self.SLOT + self.PAD
         return QSize(int(w), int(h))
 
     def _metrics(self) -> dict[str, Any]:
@@ -3078,60 +3092,22 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         H = float(max(1, self.height()))
         pad = float(self.PAD)
         main_w = float(self._main_content_w())
-        band_h = float(self._band_h())
         slot = float(self.SLOT)
         gap = float(self.GAP)
-        div_w = float(self._divider_w())
-        div_x = pad + main_w + float(self.DIV_GAP) + 0.5
-        alt_x0 = pad + main_w + div_w
         return {
             "W": W, "H": H, "ux": 1.0, "uy": 1.0, "us": 1.0,
             "pad_x": pad, "main_w": main_w,
-            "btn_top": pad, "btn_h": 0.0, "btn_gap": 0.0, "has_btn": False,
-            "band_top": pad, "band_h": band_h,
+            "band_top": pad, "band_h": slot,
             "slot": slot, "gap": gap, "slot_x0": pad, "slots_y": pad,
-            "div_x": div_x, "alt_x0": alt_x0, "alt_col_w": float(self._alt_col_w()),
-            "alt_text_w": float(self.ALT_TEXT_W),
-            "alt_icon_gap": float(self.ALT_ICON_GAP),
-            "alt_row_gap": float(self.ALT_ROW_GAP),
-            "btn_font_px": 9,
             "slot_font_px": 12,
             "badge_font_px": 12,
-            "alt_font_px": 9,
-            "alt_header_px": 9,
         }
-
-    def _layout_buttons(self) -> list[tuple[str, str, QRectF]]:
-        """The mini bar never draws direction buttons (they live in InGameView)."""
-        return []
 
     def _slot_rect(self, index: int) -> QRectF:
         m = self._metrics()
         slot = float(m["slot"])
         return QRectF(float(m["slot_x0"]) + float(index) * (slot + float(m["gap"])),
                       float(m["slots_y"]), slot, slot)
-
-    def _alt_icon_rect(self, index: int) -> QRectF:
-        m = self._metrics()
-        slot = float(m["slot"])
-        y = float(m["band_top"]) + float(index) * (slot + float(m["alt_row_gap"]))
-        return QRectF(float(m["alt_x0"]), y, slot, slot)
-
-    def _alt_text_rect(self, index: int) -> QRectF:
-        m = self._metrics()
-        ic = self._alt_icon_rect(index)
-        return QRectF(ic.right() + float(m["alt_icon_gap"]), ic.top(),
-                      float(m["alt_text_w"]), ic.height())
-
-    def _alt_row_rect(self, index: int) -> QRectF:
-        ic = self._alt_icon_rect(index)
-        tr = self._alt_text_rect(index)
-        return QRectF(ic.left(), ic.top(), (tr.right() - ic.left()), ic.height())
-
-    def _alt_header_rect(self) -> QRectF:
-        m = self._metrics()
-        return QRectF(float(m["alt_x0"]), float(m["btn_top"]),
-                      float(m["alt_col_w"]), float(m["btn_h"]))
 
     def slot_at(self, pos: QPointF) -> Optional[int]:
         """Index (0..5) of the main item slot under `pos`, or None."""
@@ -3140,31 +3116,12 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 return i
         return None
 
-    def alt_at(self, pos: QPointF) -> Optional[int]:
-        """Index of the right-side alternative under `pos`, or None."""
-        for i in range(len(self.alternatives)):
-            if self._alt_row_rect(i).contains(pos):
-                return i
-        return None
-
-    def button_at(self, pos: QPointF) -> Optional[str]:
-        """Direction id of the button under `pos`, or None."""
-        for did, _label, rect in self._layout_buttons():
-            if rect.contains(pos):
-                return did
-        return None
-
     # -- content ------------------------------------------------------------
     def set_build(
         self,
         items: list[dict[str, Any]],
         steps: int = 0,
         owned_ids: Optional[set[int] | list[int]] = None,
-        *,
-        directions: Optional[list[dict[str, Any]]] = None,
-        selected: Optional[str] = None,
-        auto: Optional[str] = None,
-        alternatives: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.items = list(items or [])[:6]
         self.steps = int(steps or 0)
@@ -3176,60 +3133,11 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 it["bought"] = int(it["id"]) in self.owned
                 if it.get("owned") is None:
                     it["owned"] = bool(it["bought"])
-        if directions is not None:
-            # Direction (archetype) buttons live ONLY in the large InGameView;
-            # the mini item bar never renders a button row.
-            self.directions = []
-        if selected is not None:
-            self.selected_direction = str(selected)
-        if auto is not None:
-            self.auto_direction = str(auto)
-        old_n = len(self.alternatives)
-        old_geo = QRect(self.geometry())
-        if alternatives is not None:
-            self.alternatives = []
-            for a in list(alternatives)[:2]:
-                if not isinstance(a, dict) or a.get("id") is None:
-                    continue
-                self.alternatives.append({
-                    "id": int(a["id"]),
-                    "name": str(a.get("name") or a["id"]),
-                    "reason": str(a.get("reason") or ""),
-                    # champion names only — no reason prefix in the mini bar
-                    "short": str(a.get("short") or ""),
-                    "axis": str(a.get("axis") or ""),
-                })
         if self.icons is not None:
             for it in self.items:
                 if it.get("id") is not None:
                     self.icons.request(int(it["id"]))
-            for a in self.alternatives:
-                self.icons.request(int(a["id"]))
         self._apply_min_size()
-        if len(self.alternatives) != old_n or self._calc_size() != old_geo.size():
-            self._resize_for_alt_change(old_n, old_geo)
-        else:
-            self.update()
-
-    def _resize_for_alt_change(self, old_n: int, old_geo: QRect) -> None:
-        """Alternatives appeared/disappeared: the main 6 slots keep their exact
-        fixed size and position; the window itself grows to the right for the
-        `대안` area (shifts left only if the screen edge would be crossed) and
-        shrinks back to the fixed 6-slot size when they disappear.
-        """
-        new = self._calc_size()
-        grow = len(self.alternatives) > old_n
-        nw, nh = int(new.width()), int(new.height())
-        if grow:
-            nw = max(nw, int(old_geo.width()))
-            nh = max(nh, int(old_geo.height()))
-        x = int(old_geo.x())
-        # keep the bottom edge anchored (bar sits above the item HUD)
-        y = int(old_geo.y()) + int(old_geo.height()) - nh
-        screens = [self._screen_geo] if self._screen_geo is not None else self._window_screens()
-        if screens:
-            x, y, nw, nh = _clamp_rect_to_screens(x, y, nw, nh, screens, nw, nh)
-        self.setGeometry(int(x), int(y), int(nw), int(nh))
         self.update()
 
     def _resize_keep_anchor(self) -> None:
@@ -3276,51 +3184,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 out.append({"id": None, "name": "", "dim": False, "bought": False})
         return out
 
-    def _alt_lines(self, index: int) -> list[str]:
-        """Wrapped label lines for alternative `index` (max 2, elided to fit).
-
-        Only the champion name(s) are shown (`short`) — no reason text.
-        """
-        if not (0 <= int(index) < len(self.alternatives)):
-            return []
-        a = self.alternatives[int(index)]
-        raw = str(a.get("short") or "").strip()
-        if not raw:
-            return []
-        m = self._metrics()
-        fm = QFontMetrics(_ui_font(int(m["alt_font_px"]), False))
-        rect = self._alt_text_rect(int(index))
-        return _wrap_elide_lines(raw, fm, float(rect.width()), self.ALT_MAX_LINES)
-
-    def alt_state(self) -> list[dict[str, Any]]:
-        """Right-side alternative recommendation entries with rects and reasons."""
-        out: list[dict[str, Any]] = []
-        for i, a in enumerate(self.alternatives):
-            out.append({
-                "id": int(a["id"]),
-                "name": str(a.get("name", "")),
-                "short": str(a.get("short", "")),
-                "reason": str(a.get("reason", "")),
-                "axis": str(a.get("axis", "")),
-                "icon_rect": self._alt_icon_rect(i),
-                "text_rect": self._alt_text_rect(i),
-                "lines": self._alt_lines(i),
-            })
-        return out
-
-    def direction_buttons_state(self) -> list[dict[str, Any]]:
-        """Direction buttons as painted (id, label, selected, auto, rect)."""
-        out = []
-        for did, label, rect in self._layout_buttons():
-            out.append({
-                "id": did,
-                "label": label,
-                "selected": did == self.selected_direction,
-                "auto": did == self.auto_direction,
-                "rect": rect,
-            })
-        return out
-
     def tooltip_for_slot(self, index: int) -> str:
         """Exact Korean item name ONLY — no 추천 순번 / 보유 완료 text."""
         st = self.items_state()
@@ -3331,22 +3194,13 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
             return ""
         return str(row["name"] or row["id"])
 
-    def tooltip_for_alt(self, index: int) -> str:
-        """Alternative item hover tooltip: name + full situational reason."""
-        if not (0 <= int(index) < len(self.alternatives)):
-            return ""
-        a = self.alternatives[int(index)]
-        name = str(a.get("name") or a.get("id") or "")
-        reason = str(a.get("reason") or "")
-        return f"{name} — {reason}" if reason else name
-
-    def tooltip_for_button(self, direction_id: str) -> str:
-        d = next((x for x in self.directions if str(x.get("id")) == str(direction_id)), None)
-        if d is None:
-            return ""
-        label = str(d.get("label", ""))
-        title = situational.DIRECTION_TITLES.get(str(d.get("id")), label)
-        return f"{label} — {title}"
+    def _resize_keep_anchor(self) -> None:
+        new = self._calc_size()
+        if new == self.size():
+            self.update()
+            return
+        self.resize(new)
+        self.update()
 
     # -- placement / dragging ----------------------------------------------
     def place(self, screen_geo: QRect, dpr: float = 1.0, saved_pos: Optional[list[int]] = None,
@@ -3405,24 +3259,12 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
 
     # -- mouse / tooltip ----------------------------------------------------
     def _update_hover(self, pos: QPointF) -> None:
-        btn = self.button_at(pos)
-        idx = None
-        alt_idx = None
-        if btn is not None:
-            tip = self.tooltip_for_button(btn)
-        else:
-            alt_idx = self.alt_at(pos)
-            if alt_idx is not None:
-                tip = self.tooltip_for_alt(alt_idx)
-            else:
-                idx = self.slot_at(pos)
-                tip = self.tooltip_for_slot(idx) if idx is not None else ""
-        if btn == self._hover_btn and idx == self._hover_item and alt_idx == self._hover_alt:
+        idx = self.slot_at(pos)
+        tip = self.tooltip_for_slot(idx) if idx is not None else ""
+        if idx == self._hover_item:
             # same element: keep the shown tooltip (avoid re-showing every move)
             return
-        self._hover_btn = btn
         self._hover_item = idx
-        self._hover_alt = alt_idx
         if tip:
             self._last_tooltip = tip
             try:
@@ -3439,8 +3281,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
 
     def leaveEvent(self, e):  # noqa: N802
         self._hover_item = None
-        self._hover_btn = None
-        self._hover_alt = None
         if not self._resize_edges:
             self.unsetCursor()
         try:
@@ -3457,11 +3297,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         edges = self._edges_at(pos)
         if edges:
             self._begin_edge_resize(edges, e.globalPosition().toPoint())
-            e.accept()
-            return
-        did = self.button_at(e.position())
-        if did is not None:
-            self.direction_clicked.emit(str(did))
             e.accept()
             return
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -3529,13 +3364,9 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)
 
-        # --- archetype buttons row (left aligned) ---
         m = self._metrics()
-        us = float(m["us"])
-        # Direction/archetype buttons are NOT drawn here — they live only in
-        # the large InGameView.  The mini bar is just the 6 item icons (+ alts).
 
-        # --- main 6 item slots (left aligned, compact) ---
+        # --- 6 fixed item slots (left aligned, compact) ---
         states = self.items_state()
         slot = float(m["slot"])
         rad = max(2.0, min(7.0, slot * 0.2))
@@ -3595,53 +3426,6 @@ class ItemBarWindow(FramelessResizeMixin, QWidget):
                 p.setPen(QColor(4, 36, 26))
                 p.drawText(_aligned(QRectF(c.x() - br, c.y() - br, br * 2.0, br * 2.0)), Qt.AlignCenter, "✓")
             # order-number badges are gone — the player chooses the order.
-
-
-        # --- right-side alternatives: divider + 대안 header + reason labels ---
-        alts = self.alternatives
-        if alts:
-            dp = QPen(QColor(255, 255, 255, 52))
-            dp.setWidthF(max(1.0, us))
-            p.setPen(dp)
-            p.drawLine(QPointF(float(m["div_x"]), float(m["band_top"])),
-                       QPointF(float(m["div_x"]), float(m["band_top"]) + float(m["band_h"])))
-            alt_font = _ui_font(int(m["alt_font_px"]), False)
-            fm = QFontMetrics(alt_font)
-            for ai, a in enumerate(alts):
-                box = self._alt_icon_rect(ai)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(245, 166, 35, 28))
-                p.drawRoundedRect(box, rad, rad)
-                pm = self.icons.pixmap(int(a["id"])) if self.icons is not None else None
-                if pm is not None and not pm.isNull():
-                    clip = QPainterPath()
-                    clip.addRoundedRect(box.adjusted(2.0, 2.0, -2.0, -2.0), max(1.5, rad - 2.0), max(1.5, rad - 2.0))
-                    p.save()
-                    p.setClipPath(clip)
-                    p.drawPixmap(QRectF(box.adjusted(inset, inset, -inset, -inset)).toRect(), pm)
-                    p.restore()
-                else:
-                    p.setFont(slot_font)
-                    p.setPen(QColor(225, 232, 246))
-                    p.drawText(_aligned(box), Qt.AlignCenter, (a["name"] or str(a["id"]))[:2])
-                hovered = self._hover_alt == ai
-                ap = QPen(QColor(245, 166, 35, 240 if hovered else 170))
-                ap.setWidthF(1.5 if hovered else 1.1)
-                p.setPen(ap)
-                p.setBrush(Qt.NoBrush)
-                p.drawRoundedRect(box, rad, rad)
-                trect = self._alt_text_rect(ai)
-                raw = str(a.get("short") or "").strip()   # champion names only
-                lines = _wrap_elide_lines(raw, fm, float(trect.width()), self.ALT_MAX_LINES) if raw else []
-                p.setFont(alt_font)
-                p.setPen(QColor("#ffe2a8") if hovered else QColor("#d5dde9"))
-                if lines:
-                    line_h = min(float(fm.height()), float(trect.height()) / float(len(lines)))
-                    total_h = line_h * len(lines)
-                    y0 = trect.top() + (trect.height() - total_h) / 2.0
-                    for li, line in enumerate(lines):
-                        lrect = QRectF(trect.left(), y0 + li * line_h, trect.width(), line_h)
-                        p.drawText(_aligned(lrect), Qt.AlignLeft | Qt.AlignVCenter, line)
         p.end()
 
 # ---------------------------------------------------------------------------
@@ -3754,200 +3538,6 @@ class ToastWindow(QWidget):
 # ---------------------------------------------------------------------------
 
 
-class ThreatBar(QWidget):
-    """Tiny horizontal colored bar (0..100) for the in-game threat summary."""
-
-    def __init__(self, axis_key: str = "", color: str = "#7c9cff", value: int = 0, parent=None):
-        super().__init__(parent)
-        self.axis_key = str(axis_key)
-        self.color = QColor(str(color))
-        self._value = max(0, min(100, int(value)))
-        self.setFixedHeight(10)
-        self.setMinimumWidth(40)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-    def value(self) -> int:
-        return int(self._value)
-
-    def set_value(self, value: int) -> None:
-        v = max(0, min(100, int(value)))
-        if v != self._value:
-            self._value = v
-            self.update()
-
-    def fill_ratio(self) -> float:
-        return float(self._value) / 100.0
-
-    def bar_rect(self) -> QRectF:
-        r = QRectF(self.rect())
-        w = r.width() * self.fill_ratio()
-        if self._value > 0:
-            w = max(w, min(r.width(), 3.0))
-        return QRectF(r.left(), r.top(), max(0.0, w), r.height())
-
-    def paintEvent(self, e):  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        if r.width() <= 0 or r.height() <= 0:
-            p.end()
-            return
-        rad = r.height() / 2.0
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 20))
-        p.drawRoundedRect(r, rad, rad)
-        fr = self.bar_rect()
-        if fr.width() > 0.5:
-            fr = fr.adjusted(0.0, 0.5, 0.0, -0.5)
-            p.setBrush(self.color)
-            p.drawRoundedRect(fr, fr.height() / 2.0, fr.height() / 2.0)
-        p.end()
-
-
-class SplitBar(QWidget):
-    """Stacked 100% ratio bar (AP vs AD) for the in-game damage topic."""
-
-    def __init__(self, ap_color: str = "#a78bfa", ad_color: str = "#fb923c", parent=None):
-        super().__init__(parent)
-        self.ap_color = QColor(str(ap_color))
-        self.ad_color = QColor(str(ad_color))
-        self._ap = 0
-        self._ad = 0
-        self.setFixedHeight(12)
-        self.setMinimumWidth(40)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-    def ap_pct(self) -> int:
-        return int(self._ap)
-
-    def ad_pct(self) -> int:
-        return int(self._ad)
-
-    def set_values(self, ap_pct: int, ad_pct: int) -> None:
-        ap = max(0, min(100, int(ap_pct)))
-        ad = max(0, min(100, int(ad_pct)))
-        if ap != self._ap or ad != self._ad:
-            self._ap, self._ad = ap, ad
-            self.update()
-
-    def _inner(self) -> QRectF:
-        return QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-
-    def ap_rect(self) -> QRectF:
-        r = self._inner()
-        total = self._ap + self._ad
-        if r.width() <= 0 or r.height() <= 0 or total <= 0:
-            return QRectF()
-        return QRectF(r.left(), r.top(), max(0.0, r.width() * (float(self._ap) / float(total))), r.height())
-
-    def ad_rect(self) -> QRectF:
-        r = self._inner()
-        ap = self.ap_rect()
-        if r.width() <= 0 or r.height() <= 0 or (self._ap + self._ad) <= 0:
-            return QRectF()
-        return QRectF(ap.right(), r.top(), max(0.0, r.right() - ap.right()), r.height())
-
-    def paintEvent(self, e):  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        r = self._inner()
-        if r.width() <= 0 or r.height() <= 0:
-            p.end()
-            return
-        rad = r.height() / 2.0
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 22))
-        p.drawRoundedRect(r, rad, rad)
-        path = QPainterPath()
-        path.addRoundedRect(r, rad, rad)
-        p.setClipPath(path)
-        ap = self.ap_rect()
-        ad = self.ad_rect()
-        if ap.width() > 0.0:
-            p.setBrush(self.ap_color)
-            p.drawRect(ap)
-        if ad.width() > 0.0:
-            p.setBrush(self.ad_color)
-            p.drawRect(ad)
-        p.end()
-
-
-class SegmentBar(QWidget):
-    """Stacked multi-segment ratio bar (e.g. 체력 + 방어 + 마저 = 100%)."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._segments: list[dict[str, Any]] = []
-        self.setFixedHeight(12)
-        self.setMinimumWidth(40)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-    def segments(self) -> list[dict[str, Any]]:
-        return [dict(s) for s in self._segments]
-
-    def pct_for(self, key: str) -> int:
-        for s in self._segments:
-            if s["key"] == str(key):
-                return int(s["pct"])
-        return 0
-
-    def keys(self) -> list[str]:
-        return [str(s["key"]) for s in self._segments]
-
-    def total(self) -> int:
-        return sum(int(s["pct"]) for s in self._segments)
-
-    def set_segments(self, segments) -> None:
-        out: list[dict[str, Any]] = []
-        for seg in segments or []:
-            if not isinstance(seg, dict):
-                continue
-            out.append({
-                "key": str(seg.get("key") or ""),
-                "color": str(seg.get("color") or "#94a3b8"),
-                "pct": max(0, min(100, int(seg.get("pct") or 0))),
-            })
-        if out != self._segments:
-            self._segments = out
-            self.update()
-
-    def _inner(self) -> QRectF:
-        return QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-
-    def segment_rects(self) -> list[QRectF]:
-        r = self._inner()
-        total = self.total()
-        if r.width() <= 0 or r.height() <= 0 or total <= 0:
-            return [QRectF() for _ in self._segments]
-        out: list[QRectF] = []
-        x = r.left()
-        for s in self._segments:
-            w = r.width() * (float(s["pct"]) / float(total))
-            out.append(QRectF(x, r.top(), max(0.0, w), r.height()))
-            x += w
-        return out
-
-    def paintEvent(self, e):  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        r = self._inner()
-        if r.width() <= 0 or r.height() <= 0:
-            p.end()
-            return
-        rad = r.height() / 2.0
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 22))
-        p.drawRoundedRect(r, rad, rad)
-        path = QPainterPath()
-        path.addRoundedRect(r, rad, rad)
-        p.setClipPath(path)
-        for seg, sr in zip(self._segments, self.segment_rects()):
-            if sr.width() > 0.0:
-                p.setBrush(QColor(str(seg["color"])))
-                p.drawRect(sr)
-        p.end()
-
-
 def _augment_result_button(owner: Any, row: dict[str, Any], on_add, *, icon_size: int = 22) -> QPushButton:
     """Shared rarity-agnostic augment search result row (manual panel + in-game view)."""
     aid = int(row["id"])
@@ -4022,13 +3612,11 @@ def _wrap_tag_label(text: str, object_name: str = "tagChip", tooltip: str = "") 
 
 
 class InGameView(QFrame):
-    """Page 2 `인게임 뷰`: 5-section visual in-game dashboard.
+    """`인게임 뷰`: 3-section stats-only in-game dashboard.
 
     ① champion portrait + build-type tags
     ② augments — selected chips (click ✕ to remove / 전체 초기화) + unified search
-    ③ recommended core build — archetype chips + 6 item icons (owned ✓)
-    ④ enemy composition — mini threat bar graph + contributor champion tags
-    ⑤ alternatives — icon + `이유 - 챔피언` tag cards, plus compact tip chips
+    ③ recommended core build — onnj.gg archetype chips + 6 item icons (owned ✓)
     """
 
     AUG_MAX_RESULTS = 8
@@ -4046,27 +3634,7 @@ class InGameView(QFrame):
         self.aug_result_buttons: list[QPushButton] = []
         self.pick_chip_buttons: list[QPushButton] = []
         self.build_cells: list[dict[str, Any]] = []
-        self.threat_bars: list[ThreatBar] = []
-        self.threat_tag_labels: list[QLabel] = []
-        self.alt_cards: list[dict[str, Any]] = []
-        self.tip_chips: list[QLabel] = []
         self.arch_buttons: list[QPushButton] = []
-        # grouped enemy-composition topics (see _render_enemies)
-        self.damage_split_bar: Optional[SplitBar] = None
-        self.damage_share_label: Optional[QLabel] = None
-        self.damage_ap_label: Optional[QLabel] = None
-        self.damage_ad_label: Optional[QLabel] = None
-        self.damage_label_chip: Optional[QLabel] = None
-        self.crit_pct_label: Optional[QLabel] = None
-        self.crit_tag_labels: list[QLabel] = []
-        self.bulk_section: Optional[QWidget] = None
-        self.bulk_ratio_bar: Optional[SegmentBar] = None
-        self.bulk_rows: list[dict[str, Any]] = []
-        self.utility_rows: list[dict[str, Any]] = []
-        self.utility_section: Optional[QWidget] = None
-        self.utility_split_bar: Optional[SplitBar] = None
-        self.topic_titles: dict[str, QLabel] = {}
-        self.topic_hints: list[QLabel] = []
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -4201,60 +3769,6 @@ class InGameView(QFrame):
         self.build_icons_row, self.build_icons_layout = _flow_row(hspacing=4, vspacing=4)
         lb.addWidget(self.build_icons_row)
         lay.addWidget(c_build)
-
-        # ===== ④ 상대 조합 (주제별 3개: 피해 구성·맷집·변수 — 우선 제압 없음) =====
-        c_enemy = QFrame()
-        c_enemy.setObjectName("ingameCard")
-        self.enemy_card = c_enemy
-        le = QVBoxLayout(c_enemy)
-        le.setContentsMargins(8, 6, 8, 6)
-        le.setSpacing(4)
-        t_enemy = QLabel("상대 조합")
-        t_enemy.setObjectName("sectionTitle")
-        le.addWidget(t_enemy)
-        self.enemy_empty_label = QLabel("")
-        self.enemy_empty_label.setObjectName("ingameDim")
-        self.enemy_empty_label.setWordWrap(True)
-        self.enemy_empty_label.setMinimumWidth(0)
-        self.enemy_empty_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.enemy_empty_label.setVisible(False)   # empty state → hide the section, no text
-        le.addWidget(self.enemy_empty_label)
-        self.threat_host = QWidget()
-        self.threat_layout = QVBoxLayout(self.threat_host)
-        self.threat_layout.setContentsMargins(0, 0, 0, 0)
-        self.threat_layout.setSpacing(5)
-        le.addWidget(self.threat_host)
-        lay.addWidget(c_enemy)
-
-        # ===== ⑤ 대안 추천 (아이콘 + 이유-챔피언 태그) + 팁 태그 =====
-        c_alt = QFrame()
-        c_alt.setObjectName("ingameCard")
-        self.alt_card = c_alt
-        lalt = QVBoxLayout(c_alt)
-        lalt.setContentsMargins(8, 6, 8, 6)
-        lalt.setSpacing(4)
-        t_alt = QLabel("대안 추천")
-        t_alt.setObjectName("sectionTitle")
-        self.alt_title = t_alt
-        lalt.addWidget(t_alt)
-        self.alt_empty_label = QLabel("")
-        self.alt_empty_label.setObjectName("ingameDim")
-        self.alt_empty_label.setWordWrap(True)
-        self.alt_empty_label.setMinimumWidth(0)
-        self.alt_empty_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.alt_empty_label.setVisible(False)
-        lalt.addWidget(self.alt_empty_label)
-        self.alt_host = QWidget()
-        self.alt_layout = QVBoxLayout(self.alt_host)
-        self.alt_layout.setContentsMargins(0, 0, 0, 0)
-        self.alt_layout.setSpacing(4)
-        lalt.addWidget(self.alt_host)
-        self.tip_head = QLabel("팁")
-        self.tip_head.setObjectName("sectionTitle")
-        lalt.addWidget(self.tip_head)
-        self.tip_row, self.tip_layout = _flow_row(hspacing=4, vspacing=3)
-        lalt.addWidget(self.tip_row)
-        lay.addWidget(c_alt)
         lay.addStretch(1)
 
     # -- helpers -----------------------------------------------------------
@@ -4267,14 +3781,14 @@ class InGameView(QFrame):
 
     # -- augment editing (shared state: owner.state["picks"]) ----------------
     def _aug_excluded(self) -> set[int]:
+        """Already-picked augments only.
+
+        Currently offered cards (`state['slots']`) MUST stay searchable: while
+        the augment offer is on screen (e.g. `최상급 조준경 부착`) the player can
+        look it up and add it, instead of the search list silently hiding it.
+        """
         st = getattr(self.owner, "state", {}) or {}
-        ex = {int(x) for x in (st.get("picks") or [])}
-        for s in st.get("slots") or []:
-            try:
-                ex.add(int(s["id"]))
-            except Exception:
-                pass
-        return ex
+        return {int(x) for x in (st.get("picks") or [])}
 
     def _remove_pick(self, aug_id: int) -> None:
         owner = self.owner
@@ -4352,8 +3866,6 @@ class InGameView(QFrame):
         self._render_champion(d)
         self._render_augments(d)
         self._render_build(d)
-        self._render_enemies(d)
-        self._render_alternatives(d)
         if self.owner is not None and self.aug_results_host is not None and self.aug_search.text().strip():
             self._fill_augments()
 
@@ -4478,455 +3990,6 @@ class InGameView(QFrame):
         owner = self.owner
         if owner is not None and hasattr(owner, "open_champion_picker"):
             owner.open_champion_picker()
-
-    # -- enemy topic helpers ------------------------------------------------
-    def _topic_header(self, layout: QVBoxLayout, title: str, hint: str, tooltip: str = "") -> QLabel:
-        row = QWidget()
-        rl = QHBoxLayout(row)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(5)
-        t = QLabel(title)
-        t.setObjectName("topicTitle")
-        t.setWordWrap(True)
-        t.setMinimumWidth(0)
-        t.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        rl.addWidget(t)
-        h = QLabel(f"기준: {hint}" if hint else "")
-        h.setObjectName("topicHint")
-        h.setWordWrap(True)
-        h.setMinimumWidth(0)
-        h.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        rl.addWidget(h, 1)
-        self.topic_hints.append(h)
-        if tooltip:
-            for wd in (row, t, h):
-                wd.setToolTip(tooltip)
-        layout.addWidget(row)
-        return t
-
-    def _topic_box(self, key: str, title: str, hint: str,
-                   tooltip: str = "") -> tuple[QFrame, QVBoxLayout, QLabel]:
-        box = QFrame()
-        box.setObjectName("enemyTopic")
-        bl = QVBoxLayout(box)
-        bl.setContentsMargins(0, 2, 0, 2)
-        bl.setSpacing(3)
-        t = self._topic_header(bl, title, hint, tooltip)
-        self.topic_titles[key] = t
-        return box, bl, t
-
-    def _topic_tags(self, names: list[str], color: str, tip: str, align: str = "left") -> QWidget:
-        host, fl = _flow_row(hspacing=4, vspacing=2, align=align)
-        for cname in names:
-            cname = str(cname)
-            t = _wrap_tag_label(cname, "champTag", f"{tip} 기여 챔피언: {cname}")
-            t.setStyleSheet(
-                "QLabel { background: rgba(255,255,255,0.06); border: 1px solid %s;"
-                " color: #e6ecf8; border-radius: 8px; padding: 0px 6px;"
-                " font-size: 10px; font-weight: 700; }" % color)
-            fl.addWidget(t)
-            self.threat_tag_labels.append(t)
-        return host
-
-    def _topic_bar_row(self, row: dict[str, Any]) -> tuple[QWidget, ThreatBar, QLabel]:
-        key = str(row.get("key") or "")
-        color = str(row.get("color") or "#7c9cff")
-        val = max(0, min(100, int(row.get("pct") or 0)))
-        block = QWidget()
-        bl = QVBoxLayout(block)
-        bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(2)
-        line = QWidget()
-        rl = QHBoxLayout(line)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(5)
-        lbl = QLabel(str(row.get("label") or key))
-        lbl.setObjectName("barLabel")
-        lbl.setFixedWidth(54)
-        lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        rl.addWidget(lbl)
-        bar = ThreatBar(key, color, val)
-        bar.setToolTip(f"{lbl.text()} — 그룹 합계 대비 {val}%")
-        rl.addWidget(bar, 1)
-        pct = QLabel(f"{val}%")
-        pct.setObjectName("barValue")
-        pct.setFixedWidth(34)
-        pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        pct.setToolTip(f"{lbl.text()} — 그룹 합계 대비 {val}%")
-        rl.addWidget(pct)
-        bl.addWidget(line)
-        self.threat_bars.append(bar)
-        champs = [str(c) for c in (row.get("champs") or []) if str(c).strip()]
-        if champs:
-            bl.addWidget(self._topic_tags(champs, color, str(row.get("label") or key)))
-        return block, bar, pct
-
-    def _topic_stat_row(self, row: dict[str, Any], base: str = "그룹 합계 대비",
-                        halign: Any = None, align: str = "left") -> tuple[QWidget, QLabel]:
-        """Compact stat column: colored label + `N%` + contributor champion tags.
-
-        `halign` / `align` (`left`/`center`/`right`) place the column contents so
-        they line up with the matching segment of the ratio bar above.
-        """
-        if halign is None:
-            halign = Qt.AlignLeft
-        key = str(row.get("key") or "")
-        color = str(row.get("color") or "#7c9cff")
-        val = max(0, min(100, int(row.get("pct") or 0)))
-        label_txt = str(row.get("label") or key)
-        block = QWidget()
-        bl = QVBoxLayout(block)
-        bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(1)
-        lbl = QLabel(label_txt)
-        lbl.setObjectName("barLabel")
-        lbl.setWordWrap(True)
-        lbl.setMinimumWidth(0)
-        lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        lbl.setAlignment(halign | Qt.AlignVCenter)
-        lbl.setStyleSheet("QLabel { color: %s; }" % color)
-        lbl.setToolTip(f"{label_txt} — {base} {val}%")
-        bl.addWidget(lbl)
-        pct = QLabel(f"{val}%")
-        pct.setObjectName("barValue")
-        pct.setWordWrap(True)
-        pct.setMinimumWidth(0)
-        pct.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        pct.setAlignment(halign | Qt.AlignVCenter)
-        pct.setToolTip(f"{label_txt} — {base} {val}%")
-        bl.addWidget(pct)
-        champs = [str(c) for c in (row.get("champs") or []) if str(c).strip()]
-        if champs:
-            bl.addWidget(self._topic_tags(champs, color, label_txt, align=align))
-        return block, pct
-
-    def _render_enemies(self, d: dict[str, Any]) -> None:
-        topics = d.get("enemy_topics") if isinstance(d.get("enemy_topics"), dict) else {}
-        has_data = bool(topics.get("has_data"))
-        _take_all(self.threat_layout)
-        self.threat_bars = []
-        self.threat_tag_labels = []
-        self.damage_split_bar = None
-        self.damage_share_label = None
-        self.damage_ap_label = None
-        self.damage_ad_label = None
-        self.damage_label_chip = None
-        self.crit_pct_label = None
-        self.crit_tag_labels = []
-        self.bulk_section = None
-        self.bulk_ratio_bar = None
-        self.bulk_rows = []
-        self.utility_rows = []
-        self.utility_section = None
-        self.utility_split_bar = None
-        self.topic_titles = {}
-        self.topic_hints = []
-        self.enemy_empty_label.setVisible(False)   # never show an empty-state label
-        self.threat_host.setVisible(has_data)
-        self.enemy_card.setVisible(has_data)
-        if not has_data:
-            return
-        hints = topics.get("hints") or {}
-
-        # ---------- ① 피해 구성: AP(왼쪽) | AD(오른쪽) 100% + 치명타 비중 ----------
-        dmg = topics.get("damage") or {}
-        box, bl, _t = self._topic_box(
-            "damage", "① 피해 구성", str(hints.get("damage") or "AP+AD 합계 100%"),
-            "AP·AD 위협을 합쳐 100%로 나눈 비율과 치명타 비중(AP+AD+치명타 위협 대비) — 마저템과 방어템 중 무엇이 급한지 판단",
-        )
-        ap_pct, ad_pct = int(dmg.get("ap_pct") or 0), int(dmg.get("ad_pct") or 0)
-        ap_names = [str(c) for c in (dmg.get("ap_champs") or []) if str(c).strip()]
-        ad_names = [str(c) for c in (dmg.get("ad_champs") or []) if str(c).strip()]
-        crit_names = [str(c) for c in (dmg.get("crit_champs") or []) if str(c).strip()]
-        label_txt = str(dmg.get("label") or "")
-        crit_pct = int(dmg.get("crit_pct") or 0)
-
-        # left column = AP share + AP champion tags, right column = AD share + AD tags
-        share = QLabel(f"AP {ap_pct}%")
-        share.setObjectName("barLabel")
-        share.setWordWrap(True)
-        share.setMinimumWidth(0)
-        share.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        share.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        share.setToolTip(f"AP {ap_pct}% + AD {ad_pct}% = 100%")
-        ad_lbl = QLabel(f"AD {ad_pct}%")
-        ad_lbl.setObjectName("barLabel")
-        ad_lbl.setWordWrap(True)
-        ad_lbl.setMinimumWidth(0)
-        ad_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        ad_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        ad_lbl.setToolTip(f"AP {ap_pct}% + AD {ad_pct}% = 100%")
-        left_col = QWidget()
-        lv = QVBoxLayout(left_col)
-        lv.setContentsMargins(0, 0, 0, 0)
-        lv.setSpacing(2)
-        lv.addWidget(share)
-        if ap_names:
-            lv.addWidget(self._topic_tags(ap_names, "#a78bfa", "AP", align="left"))
-        right_col = QWidget()
-        rv = QVBoxLayout(right_col)
-        rv.setContentsMargins(0, 0, 0, 0)
-        rv.setSpacing(2)
-        rv.addWidget(ad_lbl)
-        if ad_names:
-            rv.addWidget(self._topic_tags(ad_names, "#fb923c", "AD", align="right"))
-        cols = QWidget()
-        cl = QHBoxLayout(cols)
-        cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(6)
-        cl.addWidget(left_col, 1)
-        cl.addWidget(right_col, 1)
-        bl.addWidget(cols)
-        self.damage_share_label = share
-        self.damage_ap_label = share
-        self.damage_ad_label = ad_lbl
-        split = SplitBar("#a78bfa", "#fb923c")
-        split.set_values(ap_pct, ad_pct)
-        split.setToolTip(f"AP {ap_pct}% · AD {ad_pct}% (합계 100%)")
-        bl.addWidget(split)
-        self.damage_split_bar = split
-        chip = None
-        crit_pct_lbl = None
-        if crit_pct > 0 or crit_names or label_txt:
-            crit_row = QWidget()
-            crl = QHBoxLayout(crit_row)
-            crl.setContentsMargins(0, 0, 0, 0)
-            crl.setSpacing(5)
-            if crit_pct > 0:
-                crit_pct_lbl = QLabel(f"치명타 {crit_pct}%")
-                crit_pct_lbl.setObjectName("barLabel")
-                crit_pct_lbl.setWordWrap(True)
-                crit_pct_lbl.setMinimumWidth(0)
-                crit_pct_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-                crit_pct_lbl.setStyleSheet("QLabel { color: #f2d13a; }")
-                crit_pct_lbl.setToolTip(f"치명타 {crit_pct}% — AP+AD+치명타 위협 대비 비중")
-                crl.addWidget(crit_pct_lbl, 0, Qt.AlignVCenter)
-            if crit_names:
-                ct = self._topic_tags(crit_names, "#f2d13a", "치명타", align="left")
-                for t in ct.findChildren(QLabel):
-                    self.crit_tag_labels.append(t)
-                crl.addWidget(ct, 1)
-            elif label_txt:
-                crl.addStretch(1)
-            if label_txt:
-                chip = _wrap_tag_label(label_txt, "buildChip", "적 피해 성향")
-                crl.addWidget(chip, 0, Qt.AlignVCenter)
-            elif not crit_names:
-                crl.addStretch(1)
-            bl.addWidget(crit_row)
-        self.damage_label_chip = chip
-        self.crit_pct_label = crit_pct_lbl
-        self.threat_layout.addWidget(box)
-
-        # ---------- ② 맷집: 체력/방어/마저 3분할 비율 바 (합계 100%) ----------
-        bulk = [r for r in (topics.get("bulk") or []) if isinstance(r, dict)]
-        if topics.get("has_bulk") and bulk:
-            box, bl, _t = self._topic_box(
-                "bulk", "② 맷집", str(hints.get("bulk") or "체력+방어+마저 합계 100%"),
-                "적 성장 가중치 기준 체력·방어·마저 3분할 비율(합계 100%) — 퍼뎀/방관/마관 중 무엇이 필요한지 판단",
-            )
-            seg = SegmentBar()
-            seg.set_segments([
-                {"key": str(r.get("key") or ""), "color": str(r.get("color") or "#94a3b8"),
-                 "pct": int(r.get("pct") or 0)}
-                for r in bulk
-            ])
-            seg.setToolTip("체력+방어+마저 = 100% · " + " · ".join(
-                f"{r.get('label', r.get('key', ''))} {int(r.get('pct') or 0)}%" for r in bulk))
-            bl.addWidget(seg)
-            self.bulk_ratio_bar = seg
-            self.bulk_section = box
-            # columns aligned with the segment order: left / center / right
-            cols_host = QWidget()
-            cols_l = QHBoxLayout(cols_host)
-            cols_l.setContentsMargins(0, 0, 0, 0)
-            cols_l.setSpacing(6)
-            n_bulk = len(bulk)
-            for i, row in enumerate(bulk):
-                if n_bulk <= 1:
-                    h_align, a_str = Qt.AlignHCenter, "center"
-                elif i == 0:
-                    h_align, a_str = Qt.AlignLeft, "left"
-                elif i == n_bulk - 1:
-                    h_align, a_str = Qt.AlignRight, "right"
-                else:
-                    h_align, a_str = Qt.AlignHCenter, "center"
-                wd, pct_lbl = self._topic_stat_row(row, "체력+방어+마저 합계 대비",
-                                                   halign=h_align, align=a_str)
-                cols_l.addWidget(wd, 1)
-                self.bulk_rows.append({
-                    "key": str(row.get("key") or ""), "label": str(row.get("label") or ""),
-                    "pct": int(row.get("pct") or 0), "champs": list(row.get("champs") or []),
-                    "pct_label": pct_lbl, "widget": wd, "align": a_str,
-                })
-            bl.addWidget(cols_host)
-            self.threat_layout.addWidget(box)
-
-        # ---------- ③ 변수: 치유(왼쪽) | 보호막(오른쪽) (있을 때만) ----------
-        util = [r for r in (topics.get("utility") or []) if isinstance(r, dict)]
-        if util:
-            box, bl, _t = self._topic_box(
-                "utility", "③ 변수", str(hints.get("utility") or "치유+보호막 합계 100%"),
-                "적 성장 가중치 기준 치유·보호막 비중(합계 100%) — 치감·보호막 파괴 아이템 판단",
-            )
-            self.utility_section = box
-            by_key = {str(r.get("key") or ""): r for r in util}
-            heal_row = by_key.get("heal_threat")
-            shield_row = by_key.get("shield_threat")
-            color_heal, color_shield = "#10b981", "#38bdf8"
-            heal_pct = int(heal_row.get("pct") or 0) if heal_row else 0
-            shield_pct = int(shield_row.get("pct") or 0) if shield_row else 0
-
-            def _util_col(row: Optional[dict[str, Any]], color: str, qalign: Any, a_str: str):
-                col = QWidget()
-                cv = QVBoxLayout(col)
-                cv.setContentsMargins(0, 0, 0, 0)
-                cv.setSpacing(2)
-                head = QWidget()
-                hl = QHBoxLayout(head)
-                hl.setContentsMargins(0, 0, 0, 0)
-                hl.setSpacing(4)
-                name_l = QLabel(str(row.get("label") or row.get("key") or ""))
-                name_l.setObjectName("barLabel")
-                name_l.setWordWrap(True)
-                name_l.setMinimumWidth(0)
-                name_l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-                name_l.setAlignment(qalign | Qt.AlignVCenter)
-                name_l.setStyleSheet("QLabel { color: %s; }" % color)
-                val = int(row.get("pct") or 0)
-                pct_l = QLabel(f"{val}%")
-                pct_l.setObjectName("barValue")
-                pct_l.setWordWrap(True)
-                pct_l.setMinimumWidth(0)
-                pct_l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-                pct_l.setAlignment(qalign | Qt.AlignVCenter)
-                label_txt_u = str(row.get("label") or row.get("key") or "")
-                base_tip = "치유+보호막 합계 대비"
-                name_l.setToolTip(f"{label_txt_u} — {base_tip} {val}%")
-                pct_l.setToolTip(f"{label_txt_u} — {base_tip} {val}%")
-                if qalign == Qt.AlignRight:
-                    hl.addStretch(1)
-                    hl.addWidget(name_l)
-                    hl.addWidget(pct_l)
-                else:
-                    hl.addWidget(name_l)
-                    hl.addWidget(pct_l)
-                    hl.addStretch(1)
-                cv.addWidget(head)
-                champs = [str(c) for c in (row.get("champs") or []) if str(c).strip()]
-                if champs:
-                    cv.addWidget(self._topic_tags(champs, color, label_txt_u, align=a_str))
-                return col, pct_l
-
-            util_cols = QWidget()
-            ucl = QHBoxLayout(util_cols)
-            ucl.setContentsMargins(0, 0, 0, 0)
-            ucl.setSpacing(6)
-            util_widgets: dict[str, tuple[QWidget, QLabel]] = {}
-            if heal_row is not None:
-                col, pct_l = _util_col(heal_row, color_heal, Qt.AlignLeft, "left")
-                util_widgets["heal_threat"] = (col, pct_l)
-                ucl.addWidget(col, 1)
-            else:
-                ucl.addStretch(1)
-            if shield_row is not None:
-                col, pct_l = _util_col(shield_row, color_shield, Qt.AlignRight, "right")
-                util_widgets["shield_threat"] = (col, pct_l)
-                ucl.addWidget(col, 1)
-            else:
-                ucl.addStretch(1)
-            # fall back to generic columns if an unexpected utility key appears
-            for row in util:
-                rk = str(row.get("key") or "")
-                if rk in util_widgets:
-                    continue
-                col, pct_l = _util_col(row, str(row.get("color") or "#94a3b8"), Qt.AlignLeft, "left")
-                util_widgets[rk] = (col, pct_l)
-                ucl.addWidget(col, 1)
-            bl.addWidget(util_cols)
-            split_u = SplitBar(color_heal, color_shield)
-            split_u.set_values(heal_pct, shield_pct)
-            split_u.setToolTip(f"치유 {heal_pct}% · 보호막 {shield_pct}% (합계 100%)")
-            bl.addWidget(split_u)
-            self.utility_split_bar = split_u
-            for row in util:
-                rk = str(row.get("key") or "")
-                col, pct_l = util_widgets.get(rk, (None, None))
-                self.utility_rows.append({
-                    "key": rk, "label": str(row.get("label") or ""),
-                    "pct": int(row.get("pct") or 0), "champs": list(row.get("champs") or []),
-                    "bar": split_u, "pct_label": pct_l, "widget": col,
-                })
-            self.threat_layout.addWidget(box)
-
-    def _render_alternatives(self, d: dict[str, Any]) -> None:
-        alts = [a for a in (d.get("alternatives") or []) if isinstance(a, dict)]
-        _take_all(self.alt_layout)
-        self.alt_cards = []
-        self.alt_empty_label.setVisible(False)
-        self.alt_host.setVisible(bool(alts))
-        for a in alts:
-            iid = int(a.get("id") or 0)
-            name = str(a.get("name") or iid)
-            tag = str(a.get("short") or "")
-            reason = str(a.get("reason") or tag)
-            card = QFrame()
-            card.setObjectName("altCard")
-            cl = QHBoxLayout(card)
-            cl.setContentsMargins(6, 4, 6, 4)
-            cl.setSpacing(6)
-            ic = QLabel()
-            ic.setFixedSize(self.ITEM_ICON, self.ITEM_ICON)
-            ic.setAlignment(Qt.AlignCenter)
-            pm = self.item_icons.pixmap(iid) if self.item_icons is not None else None
-            if pm is not None and not pm.isNull():
-                ic.setPixmap(pm.scaled(self.ITEM_ICON - 2, self.ITEM_ICON - 2,
-                                       Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            else:
-                ic.setText(name[:2])
-                ic.setStyleSheet("background: rgba(255,255,255,0.08); border-radius: 5px; font-size: 9px;")
-            cl.addWidget(ic, 0, Qt.AlignTop)
-            col = QVBoxLayout()
-            col.setContentsMargins(0, 0, 0, 0)
-            col.setSpacing(1)
-            name_l = QLabel(name)
-            name_l.setObjectName("altName")
-            name_l.setWordWrap(True)
-            name_l.setMinimumWidth(0)
-            name_l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            col.addWidget(name_l)
-            tag_l = QLabel(tag)
-            tag_l.setObjectName("altTag")
-            tag_l.setWordWrap(True)
-            tag_l.setMinimumWidth(0)
-            tag_l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            tag_l.setVisible(bool(tag))
-            col.addWidget(tag_l)
-            cl.addLayout(col, 1)
-            tip = f"{name} — {reason}" if reason else name
-            card.setToolTip(tip)
-            ic.setToolTip(tip)
-            name_l.setToolTip(tip)
-            tag_l.setToolTip(tip)
-            self.alt_layout.addWidget(card)
-            self.alt_cards.append({
-                "id": iid, "name": name, "tag": tag, "reason": reason, "widget": card,
-            })
-        tips = [t for t in (d.get("tip_chips") or []) if isinstance(t, dict)]
-        _take_all(self.tip_layout)
-        self.tip_chips = []
-        for t in tips:
-            lbl = _wrap_tag_label(str(t.get("label") or ""), "tipChip", str(t.get("text") or ""))
-            self.tip_layout.addWidget(lbl)
-            self.tip_chips.append(lbl)
-        self.tip_head.setVisible(bool(tips))
-        self.tip_row.setVisible(bool(tips))
-        # no empty-state text: hide the whole alternatives section when empty,
-        # and hide the `대안 추천` heading itself when there are no alternatives
-        self.alt_title.setVisible(bool(alts))
-        self.alt_empty_label.setVisible(False)
-        self.alt_host.setVisible(bool(alts))
-        self.alt_card.setVisible(bool(alts or tips))
 
 
 # ---------------------------------------------------------------------------
@@ -5323,8 +4386,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         # live / LCU state
         self.in_game = False
         self.owned_item_ids: set[int] = set()
-        self.enemies: list[dict[str, Any]] = []
-        self.situational: Optional[dict[str, Any]] = None
         self.directions: Optional[dict[str, Any]] = None
         self.selected_direction: Optional[str] = None
         self.live_info: dict[str, Any] = {}
@@ -5361,7 +4422,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self.item_bar_visible = True   # always-on item bar (no toggle)
         self.item_bar.on_moved = self._on_item_bar_moved
         self.item_bar.on_geometry_changed = self._on_item_bar_geometry_changed
-        self.item_bar.direction_clicked.connect(self.choose_direction)
         self.toast = ToastWindow(parent=None)
 
         self.setWindowTitle(APP_NAME)
@@ -5884,12 +4944,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self.directions = None
             return
         try:
-            rec = situational.build_direction_options(
+            rec = engine.build_direction_options(
                 self.store,
                 champion=ch,
                 picks=self.state.get("picks") or [],
                 owned_items=self.owned_item_ids,
-                enemies=self.enemies,
                 build_type=self.state.get("build"),
                 selected=self.selected_direction,
             )
@@ -5919,7 +4978,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         if did not in ids:
             return
         self.selected_direction = did
-        label = situational.direction_label(did)
+        label = engine.direction_label(did)
         self._note = label
         self._note_is_warn = False
         self.refresh()
@@ -6000,19 +5059,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
 
     # -- page 2 in-game view (#7) -------------------------------------------
     def _build_ingame_data(self) -> dict[str, Any]:
-        """Visual in-game dashboard data: ① champion ② augments ③ build ④ threats ⑤ alts."""
+        """Stats-only in-game dashboard data: ① champion ② augments ③ build."""
         ch = self.store.champion(self.state.get("champion"))
         picks = list(self.view.get("picks") or [])
         syn = engine.augment_synergy_summary(self.store, [int(p["id"]) for p in picks])
         rec = self.directions or {}
-        an = rec.get("threats")
-        es = situational.enemy_summary(an if an is not None else None)
-        if not ch and not self.enemies:
-            es = situational.enemy_summary(None)
-        tip_chips = situational.ingame_tip_chips(
-            self.store, direction=rec, enemies_summary=es,
-            picks=[int(p["id"]) for p in picks], owned_items=self.owned_item_ids,
-        )
         options = rec.get("options") or []
         sel = rec.get("selected")
         auto = rec.get("auto")
@@ -6026,23 +5077,9 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             for o in options
         ]
         slots = rec.get("slots") or []
-        alternatives = []
-        for it in ((self.situational or {}).get("items") or []):
-            if not isinstance(it, dict) or it.get("id") is None:
-                continue
-            alternatives.append({
-                "id": int(it["id"]),
-                "name": str(it.get("name", "")),
-                "short": _alt_champ_names(it),
-                "reason": str(it.get("reason", "")),
-                "axis": str(it.get("axis", "")),
-            })
-        bars = situational.enemy_threat_bars(an if an is not None else None) if (ch or self.enemies) else []
-        topics = situational.enemy_topic_groups(an if (ch or self.enemies) else None)
         return {
             "champion": {"id": ch["id"], "name": ch["name"]} if ch else None,
             "champion_key": str(ch.get("id") or "") if ch else "",
-            "role_label": str(rec.get("role_label") or ""),
             "build_label": str(cur["label"]) if cur else "",
             "build_title": str(cur.get("title") or "") if cur else "",
             "auto_label": str(aut["label"]) if aut else "",
@@ -6050,10 +5087,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             "picks": picks,
             "synergy": [{"text": s["text"], "kind": s["kind"]} for s in syn],
             "slots": slots,
-            "bars": bars,
-            "enemy_topics": topics,
-            "alternatives": alternatives,
-            "tip_chips": tip_chips,
         }
 
     def _on_champ_icon_updated(self, cid: str) -> None:
@@ -6105,7 +5138,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self,
         *,
         champion: Any = _KEEP,
-        enemies: Optional[list[dict[str, Any]]] = None,
         owned: Optional[list[int]] = None,
         refresh: bool = True,
     ) -> None:
@@ -6121,8 +5153,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
         self._note = None
         self.last_detection = None
         self.card_overlay.clear()
-        if enemies is not None:
-            self.enemies = list(enemies)
         if owned is not None:
             self.owned_item_ids = set(int(x) for x in owned)
         if refresh:
@@ -6148,17 +5178,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             )
             owned = tuple(sorted(int(x) for x in (info.get("owned_item_ids") or [])))
             lvl = int(info.get("level") or 0)
-            enemies = [e for e in (info.get("enemies") or []) if isinstance(e, dict)]
-            enemy_sig = tuple(
-                (
-                    str(e.get("champion_name") or ""),
-                    str(e.get("champion_key") or ""),
-                    _int_or(e.get("level")),
-                    tuple(_int_or(x) for x in (e.get("items") or []) if _int_or(x) > 0),
-                    _int_or(e.get("kills")), _int_or(e.get("deaths")), _int_or(e.get("assists")),
-                )
-                for e in enemies
-            )
             new_game_started = False
             if not prev_in_game:
                 new_game_started = True
@@ -6169,7 +5188,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
                     new_game_started = True
             except (TypeError, ValueError):
                 pass
-            key_tuple = ("live", champ_raw, lvl, owned, new_game_started, enemy_sig)
+            key_tuple = ("live", champ_raw, lvl, owned, new_game_started)
             if key_tuple == self._last_live_key:
                 return
             self._last_live_key = key_tuple
@@ -6178,19 +5197,17 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self.in_game = True
             if not prev_in_game or new_game_started:
                 # game start: reset last game's leftovers (picks / slots /
-                # rerolled_slots / enemies / detection) but keep the freshly
-                # detected champion, then switch the main view to the HUD
+                # rerolled_slots / detection) but keep the freshly detected
+                # champion, then switch the main view to the HUD
                 keep = key or self.state.get("champion")
-                self._reset_round_state(champion=keep, enemies=enemies, owned=owned)
+                self._reset_round_state(champion=keep, owned=owned)
                 if self.current_page != 0:
                     self.show_page(0)
             elif key and self.state.get("champion") != key:
-                self.enemies = enemies
                 self.owned_item_ids = set(owned)
                 self.choose_champion(key)
             else:
-                # owned items / enemies changed → recompute directions + dynamic build
-                self.enemies = enemies
+                # owned items changed → recompute directions + dynamic build
                 self.owned_item_ids = set(owned)
                 self.refresh()
         else:
@@ -6201,7 +5218,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             if prev_in_game:
                 # game ended: auto reset (picks / slots / rerolled_slots /
                 # card_overlay / item_bar / last_detection …) → 대기 중 화면
-                self._reset_round_state(champion=None, enemies=[], owned=[], refresh=False)
+                self._reset_round_state(champion=None, owned=[], refresh=False)
                 if self.item_bar.isVisible():
                     self.item_bar.hide()
                 try:
@@ -6219,7 +5236,6 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self._last_live_key = key_tuple
             if self.owned_item_ids:
                 self.owned_item_ids = set()
-            self.enemies = []
             if key:
                 self._live_chip = f"챔피언 선택: {self.store.champion_name(key)}"
                 if self.state.get("champion") != key:
@@ -6391,46 +5407,11 @@ class ControlWindow(FramelessResizeMixin, QWidget):
             self._ensure_overlay_screen()
         ch = self.store.champion(self.state.get("champion"))
         rec = self.directions
-        # Right-side alternative recommendation: situational counter items from
-        # enemy composition, shown ONLY in the bar's right `대안` area with a
-        # short reason (they are no longer build-direction buttons).
-        sit: Optional[dict[str, Any]] = None
-        alts: list[dict[str, Any]] = []
-        if ch and self.enemies:
-            try:
-                main_ids = {int(s["id"]) for s in (rec.get("slots") or [])} if rec else set()
-                sit = situational.recommend_situational(
-                    self.store, champion=ch,
-                    owned_items=set(self.owned_item_ids) | main_ids,
-                    enemies=self.enemies, max_items=2,
-                )
-            except Exception:
-                sit = None
-            if sit:
-                alts = [
-                    {
-                        "id": int(it["id"]), "name": str(it.get("name", "")),
-                        "reason": str(it.get("reason", "")),
-                        "short": _alt_champ_names(it),
-                        "axis": str(it.get("axis", "")),
-                    }
-                    for it in (sit.get("items") or [])[:2]
-                ]
-        self.situational = sit
         if rec and ch:
-            options = [
-                {"id": o["id"], "label": o["label"], "auto": bool(o.get("auto"))}
-                for o in rec.get("options") or []
-            ]
-            self.item_bar.set_build(
-                rec.get("slots") or [], int(rec.get("steps") or 0), self.owned_item_ids,
-                directions=options, selected=rec.get("selected"), auto=rec.get("auto"),
-                alternatives=alts,
-            )
+            self.item_bar.set_build(rec.get("slots") or [], int(rec.get("steps") or 0), self.owned_item_ids)
             show = bool(self.item_bar_visible and (rec.get("slots") or []))
         else:
-            self.item_bar.set_build([], 0, self.owned_item_ids, directions=[], selected="", auto="",
-                                    alternatives=[])
+            self.item_bar.set_build([], 0, self.owned_item_ids)
             show = False
         if show:
             self.item_bar.show_overlay()
@@ -6635,7 +5616,7 @@ class ControlWindow(FramelessResizeMixin, QWidget):
     def start_capture(self) -> None:
         if self.capture_worker is not None:
             return
-        self.capture_worker = CaptureWorker(self.store, self.monitor, self.roi, interval=0.20)
+        self.capture_worker = CaptureWorker(self.store, self.monitor, self.roi, interval=0.10)
         self.capture_worker.detected.connect(self.on_detected)
         self.capture_worker.cleared.connect(self._on_capture_cleared)
         self.capture_worker.picked.connect(self._on_auto_picked)

@@ -317,11 +317,11 @@ class TempDataTests(unittest.TestCase):
         self.assertIn(507, res[0]["items"])
         self.assertNotIn(504, res[0]["items"])
         self.assertNotIn(506, res[0]["items"])   # pick 10 < 15 and no gain
-        # with augment 1152 -> adds item 3084 to the front of the build
+        # no hardcoded augment→item map any more: 1152 adds no item of its own
         res = engine.build_for_picks(champ, [1152])
-        self.assertEqual(res[0]["items"][0], 3084)
-        self.assertEqual(res[0]["items"][:5], [3084, 501, 502, 503, 504])
-        self.assertEqual(res[0]["steps"], 5)
+        self.assertNotIn(3084, res[0]["items"])
+        self.assertEqual(res[0]["items"][:4], [501, 502, 503, 504])
+        self.assertEqual(res[0]["steps"], 4)
         # weapon augment 3081 -> weapon item first + hint text
         res = engine.build_for_picks(champ, [3081])
         self.assertEqual(res[0]["items"][0], 900)
@@ -430,14 +430,13 @@ class ReasonAndItemSetTests(unittest.TestCase):
 
     def test_fixed_item_reason_line(self):
         s = self._FakeStore()
-        # 2141 -> B map [3074, 3748, 6698]
-        rs = engine.card_reasons(s, aug_id=2141, tier="A")
-        self.assertEqual(len(rs), 1)
-        self.assertEqual(rs[0]["kind"], engine.REASON_ITEM)
-        self.assertEqual(rs[0]["text"], "이 증강을 고르면 선체 파괴자, 거대한 아홉이, 죽음의 춤 아이템을 함께 올려요.")
-        # 3081 (운명의 무기) -> champion's weapon item
+        # the hardcoded augment→item map is gone: 2141 has no item reason now
+        self.assertEqual(engine.card_reasons(s, aug_id=2141, tier="A"), [])
+        # 3081 (운명의 무기) -> champion's onnj.gg weapon item
         champ = {"weapon": {"items": [2517], "strong": False}}
         rs = engine.card_reasons(s, aug_id=3081, tier="B", champion=champ)
+        self.assertEqual(len(rs), 1)
+        self.assertEqual(rs[0]["kind"], engine.REASON_ITEM)
         self.assertEqual(rs[0]["text"], "이 증강을 고르면 운명템 아이템을 함께 올려요.")
         # plain mid-tier augment → no reason line at all (no filler text)
         for tier in ("A", "B", "C"):
@@ -559,7 +558,6 @@ class ReasonAndItemSetTests(unittest.TestCase):
             dict(aug_id=5, tier="B", pick_deltas=[(3, -2), (7, 1)]),
             dict(aug_id=5, tier="A", build_type="tank", build_fit=-1),
             dict(aug_id=5, tier="C", build_type="crit", build_fit=2),
-            dict(aug_id=2141, tier="A"),
             dict(aug_id=3081, tier="B", champion={"weapon": {"items": [2517]}}),
             dict(aug_id=5, tier="C", risky={"tier": "S", "partners": ["X", "Y"]}),
             dict(aug_id=5, tier="D"),
@@ -689,28 +687,26 @@ class RealDataTests(unittest.TestCase):
         )
 
     def test_golden_build_matches_site_js(self):
-        """These outputs were produced by the original ONNJ client chunk, now
-        post-filtered by EXCLUSIVE_GROUPS: Hydra items (3074/3748/6698 from
-        augment 2141) and Immolate items (3068/6664 from augment 1361) can no
-        longer appear twice in one build."""
+        """Stats-only build: no hardcoded augment→item map; only the onnj.gg
+        weapon item (3081) is added, and EXCLUSIVE_GROUPS still filters clashes."""
         s = self.store
         garen = s.champion("Garen")
         r = engine.build_for_picks(garen, [1152, 2141, 3081], None)[0]
-        self.assertEqual(r["items"], [2517, 3084, 3074, 3083, 3046, 2502])
+        self.assertEqual(r["items"], [2517, 3084, 6631, 3046])
         self.assertEqual(len(r["items"]), len(set(r["items"])))
         self.assertFalse(engine.exclusive_conflict(r["items"], ignore_duplicates=True))
-        self.assertEqual(r["steps"], 0)
+        self.assertEqual(r["steps"], 4)
         self.assertEqual(r["weapon"], {"items": [2517], "strong": False})
 
         r = engine.build_for_picks(garen, [1152, 2141, 3081], "crit")[0]
-        self.assertEqual(r["items"], [2517, 3084, 3074, 3046, 3031, 3036])
-        self.assertEqual(r["steps"], 0)
+        self.assertEqual(r["items"], [2517, 3084, 6631, 3046])
+        self.assertEqual(r["steps"], 4)
         self.assertFalse(engine.exclusive_conflict(r["items"], ignore_duplicates=True))
 
         r = engine.build_for_picks(garen, [1361, 3081], "tank")[0]
-        # augment 1361 lists both Sunfire Aegis and Hollow Radiance (Immolate) → only one
-        self.assertEqual(r["items"], [2517, 3068, 3084, 3083, 3075, 2502])
-        self.assertIn(3068, r["items"])
+        # 1361 no longer injects Immolate items; the build is pure onnj.gg stats
+        self.assertEqual(r["items"], [2517, 3084, 3083, 3075, 2502, 3065])
+        self.assertNotIn(3068, r["items"])
         self.assertNotIn(6664, r["items"])
         self.assertEqual(r["steps"], 0)
         self.assertFalse(engine.exclusive_conflict(r["items"], ignore_duplicates=True))
@@ -719,8 +715,6 @@ class RealDataTests(unittest.TestCase):
         """Sunfire Aegis + Hollow Radiance must never be recommended together,
         and orders/pool/shop item set all pass through the exclusive filter."""
         s = self.store
-        # fixed items of augment 1361 = [3068, 6664] (both Immolate)
-        self.assertEqual(engine.AUGMENT_ITEMS[1361], [3068, 6664])
         for champ in s.champions[:40]:
             for picks in ([1361], [1361, 3081], [2141]):
                 for bt in [None] + [b.get("type") for b in (champ.get("builds") or [])]:
@@ -730,30 +724,30 @@ class RealDataTests(unittest.TestCase):
                         self.assertEqual(len(ids), len(set(ids)))
                         self.assertFalse(engine.exclusive_conflict(ids, ignore_duplicates=True), (champ["id"], picks, bt, ids))
                         self.assertFalse(3068 in ids and 6664 in ids, (champ["id"], picks, bt))
-        # pool/order stage: a fake champion whose best order clashes with a fixed
-        # Sunfire Aegis must fall back to an exclusive-safe order / item list
+        # pool/order stage: a fake champion whose best order clashes with its
+        # onnj.gg weapon item (3081) must fall back to an exclusive-safe order
         champ = {
             "id": "T", "name": "테스트", "key": 1,
             "tiers": [[1], [2], [3], [4], [5]],
-            "must": [], "weapon": {"items": [900], "strong": False},
+            "must": [], "weapon": {"items": [3068], "strong": False},
             "items": [9998, 9997, 9996, 9995, 9994, 9993],
             "camps": None,
             "orders": [
-                {"ids": [6664, 9998, 9997], "win": 99.0},   # clashes with fix (3068/6664)
+                {"ids": [6664, 9998, 9997], "win": 99.0},   # clashes with weapon 3068 (Immolate)
                 {"ids": [9998, 9997, 9996], "win": 40.0},   # safe alternative
             ],
             "pool": [
-                {"id": 6664, "value": 9.0, "pick": 50.0},   # clashes with 3068/3064 fixed
+                {"id": 6664, "value": 9.0, "pick": 50.0},   # clashes with weapon 3068
                 {"id": 9995, "value": 1.0, "pick": 20.0},
             ],
             "gain": {}, "out": {}, "with": {},
         }
-        r = engine.build_for_picks(champ, [1361])[0]
-        self.assertEqual(r["items"][0], 3068)          # first Immolate fixed item kept
-        self.assertNotIn(6664, r["items"])             # clashing fixed item dropped
-        self.assertNotIn(6664, r["items"][1:])         # clashing order/pool item dropped
+        r = engine.build_for_picks(champ, [3081])[0]
+        self.assertEqual(r["items"][0], 3068)          # weapon item kept first
+        self.assertNotIn(6664, r["items"])             # clashing order/pool item dropped
         self.assertIn(9995, r["items"])
-        self.assertEqual(r["steps"], 4)                # 3068 + the safe 3-item order
+        self.assertEqual(r["items"], [3068, 9998, 9997, 9996, 9995])
+        self.assertEqual(r["steps"], 4)                # weapon + safe 3-item order
         # shop item set guard: even a pre-built view with both is filtered
         view = {"recommended": {"builds": [{"steps": 2, "items": [
             {"id": 3068}, {"id": 6664}, {"id": 3084}, {"id": 3068},
@@ -987,18 +981,18 @@ class RealDataTests(unittest.TestCase):
         else:
             self.assertEqual(fit_lines[0], f"선택한 {label} 빌드와 안 맞아요.")
 
-        # fixed item line from the B map (2141 -> 3074, 3748, 6698) on a card
+        # weapon item line from onnj.gg champion.weapon (3081 -> Garen's 2517)
         garen = s.champion("Garen")
-        st2 = engine.empty_state(champion="Garen", rarity=s.rarity_of(2141) or 2)
-        for x in [2141] + [p for p in s.pool_for_rarity(s.rarity_of(2141) or 2) if p != 2141][:2]:
+        rar = s.rarity_of(3081) or 2
+        st2 = engine.empty_state(champion="Garen", rarity=rar)
+        for x in [3081] + [p for p in s.pool_for_rarity(rar) if p != 3081][:2]:
             st2 = engine.pick_offer_augment(s, st2, x)
         view2 = engine.compute_view(s, st2)
-        card2 = next(c for c in view2["cards"] if c["id"] == 2141)
+        card2 = next(c for c in view2["cards"] if c["id"] == 3081)
         item_lines = [r["text"] for r in card2["reasons"] if r["kind"] == engine.REASON_ITEM]
         self.assertEqual(len(item_lines), 1)
         self.assertTrue(item_lines[0].startswith("이 증강을 고르면 "))
-        self.assertIn(s.item_name(3074), item_lines[0])
-        self.assertIn(s.item_name(6698), item_lines[0])
+        self.assertIn(s.item_name(2517), item_lines[0])
         _ = garen
 
     def test_view_reasons_global_tier_when_champion_tier_none(self):
@@ -1080,13 +1074,114 @@ class RealDataTests(unittest.TestCase):
         item_set2 = engine.build_shop_item_set(view2, garen["key"], garen["name"])
         self.assertIsNotNone(item_set2)
         ids2 = [i["id"] for b in item_set2["blocks"] for i in b["items"]]
-        self.assertEqual(ids2, ["2517", "3084", "3074", "3083", "3046", "2502"])
+        self.assertEqual(ids2, ["2517", "3084", "6631", "3046"])
         self.assertEqual(len(ids2), len(set(ids2)))
         int_ids = [int(x) for x in ids2]
         self.assertFalse(engine.exclusive_conflict(int_ids, ignore_duplicates=True))
         self.assertNotIn("6664", ids2)
         # weapon block is not duplicated when the weapon item is already in the core list
         self.assertNotIn("운명의 무기", [b["type"] for b in item_set2["blocks"]])
+
+
+@unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
+class HighestScopeSearchTests(unittest.TestCase):
+    """Regression: searching '최상급조준경' must find '최상급 조준경 부착' (id 1115)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.s = engine.DataStore.load()
+
+    def test_highest_scope_name_has_spaces_and_is_listed(self):
+        aug = self.s.augment(1115)
+        self.assertIsNotNone(aug)
+        self.assertEqual(aug["name"], "최상급 조준경 부착")
+        self.assertEqual(int(aug["rarity"]), 3)
+        self.assertFalse(aug.get("unlisted"))
+
+    def test_search_variants_find_it(self):
+        for q in ("최상급조준경", "최상급 조준경", "최상급", "조준경", "ㅊㅅㄱ", "ㅊㅅㄱㅈㅈㄱ", "ctrwwr"):
+            ids = [int(a["id"]) for a in self.s.search_augments_unified(q, limit=10)]
+            self.assertIn(1115, ids, q)
+            plain = [int(a["id"]) for a in self.s.search_augments(q)]
+            self.assertIn(1115, plain, q)
+
+    def test_decomposed_nfd_query_still_matches(self):
+        import unicodedata
+        q = unicodedata.normalize("NFD", "최상급조준경")
+        self.assertNotEqual(q, "최상급조준경")
+        rows = self.s.search_augments_unified(q, limit=10)
+        self.assertIn(1115, [int(a["id"]) for a in rows])
+
+    def test_excluded_pick_is_the_only_filter(self):
+        rows = self.s.search_augments_unified("최상급조준경", exclude=[1115], limit=10)
+        self.assertNotIn(1115, [int(a["id"]) for a in rows])
+        # excluding some other id never hides it
+        rows = self.s.search_augments_unified("최상급조준경", exclude=[1170, 1071], limit=10)
+        self.assertIn(1115, [int(a["id"]) for a in rows])
+
+
+@unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")
+class DirectionOptionsTests(unittest.TestCase):
+    """Stats-only build direction (onnj.gg archetypes) + owned-item dynamic build."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.s = engine.DataStore.load()
+
+    def test_archetypes_only_from_onnj_builds(self):
+        jinx = self.s.champion("Jinx")
+        rec = engine.build_direction_options(self.s, champion=jinx)
+        self.assertEqual([o["id"] for o in rec["options"]], ["default", "crit", "lethality"])
+        self.assertEqual([o["label"] for o in rec["options"]], ["기본", "치명타", "방관"])
+        self.assertNotIn("role", rec)
+        self.assertNotIn("threats", rec)
+        self.assertNotIn("labels", rec)
+        self.assertNotIn("has_enemies", rec)
+        for o in rec["options"]:
+            self.assertLessEqual(len(o["label"]), engine.MAX_DIRECTION_LABEL_LEN)
+            self.assertNotIn(" ", o["label"])
+            self.assertNotIn("대응", o["label"])
+
+    def test_single_build_champion_hides_directions(self):
+        lux = self.s.champion("Lux")
+        rec = engine.build_direction_options(self.s, champion=lux)
+        self.assertEqual(engine.archetype_ids(lux), ["default"])
+        self.assertFalse(rec["show_directions"])
+        self.assertEqual(rec["options"], [])
+        self.assertEqual(len(rec["slots"]), 6)
+
+    def test_owned_items_pinned_front_and_exclusive_excluded(self):
+        jinx = self.s.champion("Jinx")
+        rec = engine.build_direction_options(self.s, champion=jinx, owned_items=[3036])
+        self.assertEqual(rec["slots"][0]["id"], 3036)
+        self.assertTrue(rec["slots"][0]["owned"])
+        self.assertIsNone(rec["slots"][0]["order"])
+        self.assertEqual(rec["auto"], "crit")  # inferred from onnj.gg crit build items
+        self.assertEqual(rec["selected"], "crit")
+        self.assertEqual(len(rec["slots"]), 6)
+        for o in rec["options"]:
+            self.assertNotIn(3036, o["items"])
+            self.assertNotIn(3033, o["items"])  # same Fatality group as 3036
+            self.assertFalse(engine.exclusive_conflict([3036] + list(o["items"]), ignore_duplicates=True))
+
+    def test_infer_build_type_uses_only_onnj_build_items(self):
+        garen = self.s.champion("Garen")
+        # blatantly non-onnj item id never infers a build type
+        self.assertIsNone(engine.infer_build_type(garen, [999999]))
+        tank_build = next((b for b in garen.get("builds") or [] if b.get("type") == "tank"), None)
+        self.assertIsNotNone(tank_build)
+        first = int((tank_build.get("items") or [0])[0])
+        self.assertEqual(engine.infer_build_type(garen, [first]), "tank")
+
+    def test_selected_build_type_and_explicit_selection(self):
+        jinx = self.s.champion("Jinx")
+        rec = engine.build_direction_options(self.s, champion=jinx, build_type="lethality")
+        self.assertEqual(rec["selected"], "lethality")
+        rec = engine.build_direction_options(self.s, champion=jinx, selected="crit")
+        self.assertEqual(rec["selected"], "crit")
+        # invalid selection falls back to auto/default
+        rec = engine.build_direction_options(self.s, champion=jinx, selected="bogus")
+        self.assertEqual(rec["selected"], "default")
 
 
 @unittest.skipUnless(DATA_PATH.exists(), "data/mayhem_data.json not synced yet")

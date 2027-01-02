@@ -73,6 +73,10 @@ OCR_OVERRIDE_MIN_MARGIN = 0.06
 # card), the name text is the only signal left, so a slightly lower text score
 # is enough to rescue the card instead of dropping the whole row.
 OCR_WEAK_ICON_OVERRIDE_MIN_SCORE = 0.60
+# Time budget (seconds) for the expensive "search every augment name" image
+# NCC fallback in TextMatcher.refine. Without this a single weak card could
+# stall the capture loop for seconds (235 names x 3 font scales per card).
+TEXT_FALLBACK_BUDGET_SEC = 0.35
 
 REROLL_BOX_DY = 293.0            # 97 + 196 below the icon centre
 REROLL_BOX_W = 36.0
@@ -697,6 +701,7 @@ class TextMatcher:
         self.min_score = min_score
         self.min_margin = min_margin
         self._fonts: dict[int, Any] = {}
+        self._tmpl_cache: dict[Any, np.ndarray] = {}
 
     def _font(self, px: int):
         px = max(6, int(px))
@@ -727,22 +732,38 @@ class TextMatcher:
         return [first, " ".join(rest)]
 
     def _render_template(self, text: str, scale: float, unit: float, font_k: float) -> np.ndarray:
-        """Template image (float32) for a name; width fixed at 188*scale*unit px."""
+        """Template image (float32) for a name; width fixed at 188*scale*unit px.
+
+        Rendered templates are cached by their exact pixel layout so the
+        every-name NCC fallback does not re-render hundreds of Korean strings
+        on every captured frame.
+        """
         w = max(8, int(round(188.0 * scale * unit)))
         px = max(6, int(round(NAME_FONT_PX * scale * unit * font_k)))
         font = self._font(px)
         lines = self._wrap_lines(text, font, NAME_WRAP_OVER * scale * unit, NAME_WRAP_MAX * scale * unit)
         if len(lines) == 1:
             h = max(8, int(round(30.0 * scale * unit)))
+        else:
+            h = max(8, int(round((30.0 + NAME_LINE2_DY) * scale * unit)))
+        key = (str(text), int(w), int(h), int(px), tuple(lines))
+        cached = self._tmpl_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(lines) == 1:
             img = Image.new("L", (w, h), 0)
             ImageDraw.Draw(img).text((w / 2.0, h / 2.0), lines[0], fill=255, font=font, anchor="mm")
-            return np.asarray(img, dtype=np.float32)
-        h = max(8, int(round((30.0 + NAME_LINE2_DY) * scale * unit)))
-        img = Image.new("L", (w, h), 0)
-        d = ImageDraw.Draw(img)
-        d.text((w / 2.0, 15.0 * scale * unit), lines[0], fill=255, font=font, anchor="mm")
-        d.text((w / 2.0, (15.0 + NAME_LINE2_DY) * scale * unit), lines[1], fill=255, font=font, anchor="mm")
-        return np.asarray(img, dtype=np.float32)
+            arr = np.asarray(img, dtype=np.float32)
+        else:
+            img = Image.new("L", (w, h), 0)
+            d = ImageDraw.Draw(img)
+            d.text((w / 2.0, 15.0 * scale * unit), lines[0], fill=255, font=font, anchor="mm")
+            d.text((w / 2.0, (15.0 + NAME_LINE2_DY) * scale * unit), lines[1], fill=255, font=font, anchor="mm")
+            arr = np.asarray(img, dtype=np.float32)
+        if len(self._tmpl_cache) > 3000:
+            self._tmpl_cache.clear()
+        self._tmpl_cache[key] = arr
+        return arr
 
     @staticmethod
     def _crop_name_area(gray: np.ndarray, card: CardMatch, unit: float) -> np.ndarray:
@@ -761,19 +782,25 @@ class TextMatcher:
             return np.zeros((8, 8), dtype=np.float32)
         return gray[y0:y1, x0:x1].astype(np.float32)
 
-    def match_ids(self, gray: np.ndarray, card: CardMatch, unit: float, ids: list[int]) -> list[tuple[int, float]]:
+    def match_ids(
+        self, gray: np.ndarray, card: CardMatch, unit: float, ids: list[int],
+        *, font_ks: tuple[float, ...] = (0.9, 1.0, 1.1),
+        deadline: Optional[float] = None,
+    ) -> list[tuple[int, float]]:
         crop = self._crop_name_area(gray, card, unit)
         if crop.shape[0] < 12 or crop.shape[1] < 12:
             return []
         ctxs: dict[tuple[int, int], _NccContext] = {}
         results: list[tuple[int, float]] = []
         for aid in ids:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             aug = self.store.augment(int(aid))
             if not aug:
                 continue
             name = aug.get("name", "")
             best = -1.0
-            for font_k in (0.9, 1.0, 1.1):
+            for font_k in font_ks:
                 tmpl = self._render_template(name, card.scale, unit, font_k)
                 key = tmpl.shape
                 ctx = ctxs.get(key)
@@ -791,8 +818,17 @@ class TextMatcher:
         if not self.enabled:
             self._icon_only(cards)
             return
+        # One budget for the whole refine call, so several weak cards cannot
+        # multiply the stall.
+        fallback_deadline = time.perf_counter() + float(TEXT_FALLBACK_BUDGET_SEC)
         for card in cards:
+            if card.augment_id is not None:
+                continue
             ids = list(card.candidates)
+            # Fast path: one confident unique icon candidate → no NCC needed.
+            if len(ids) == 1 and card.icon_score >= 0.80:
+                self._icon_only([card])
+                continue
             res = self.match_ids(gray, card, unit, ids) if ids else []
             if res and res[0][1] >= self.min_score:
                 best_id, best_s = res[0]
@@ -805,9 +841,16 @@ class TextMatcher:
                     card.method = "icon+text"
                     continue
             # Weak / ambiguous: search every listed augment name, but only when
-            # the icon was not a confident unique match.
-            if len(ids) > 1 or card.icon_score < 0.80:
-                res_all = self.match_ids(gray, card, unit, all_listed_ids)
+            # the icon was not a confident unique match and OCR did not already
+            # produce readable text (then the text matcher was the signal).
+            if (len(ids) > 1 or card.icon_score < 0.80) and not win_ocr.normalize_name(card.ocr_text):
+                # One font scale + a shared hard time budget keeps weak cards
+                # from stalling the capture loop for seconds (previously the
+                # 235-name x 3-scale FFT sweep could take multiple seconds).
+                res_all = self.match_ids(
+                    gray, card, unit, all_listed_ids,
+                    font_ks=(1.0,), deadline=fallback_deadline,
+                )
                 if res_all and res_all[0][1] >= self.min_score + 0.08:
                     best_id, best_s = res_all[0]
                     second = res_all[1][1] if len(res_all) > 1 else 0.0
@@ -920,8 +963,13 @@ def _apply_win_ocr(
     min_score: float = win_ocr.DEFAULT_MIN_SCORE,
     min_margin: float = 0.06,
     min_icon_score: float = 0.55,
+    diag: Optional[dict[str, Any]] = None,
 ) -> bool:
     """Recognise card names with Windows OCR and override confident cards.
+
+    All card name crops are recognised as one batch (win_ocr now awaits them
+    concurrently). The names are the only signal that rejects stat-anvil
+    screens and overrides a mis-matched icon, so no card is skipped here.
 
     Returns True when the OCR engine actually ran (is_available() and the crop
     batch was passed to it), so the caller knows to label the detection as
@@ -936,14 +984,23 @@ def _apply_win_ocr(
             return False
     except Exception:
         return False
-    crops = [_name_crop_rgb(img_rgb, c, unit) for c in cards]
+    need = list(range(len(cards)))
+    if diag is not None:
+        diag["ocr_crops"] = len(need)
+    crops = [_name_crop_rgb(img_rgb, cards[i], unit) for i in need]
+    t0 = time.perf_counter()
     try:
         texts = ocr_engine.recognize_name_crops(crops)
     except Exception:
+        if diag is not None:
+            diag["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
         return False
+    if diag is not None:
+        diag["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
     if not texts:
         return False
-    for card, text in zip(cards, texts):
+    for idx, text in zip(need, texts):
+        card = cards[idx]
         raw = str(text or "").strip()
         card.ocr_text = raw
         if not raw:
@@ -1247,14 +1304,16 @@ def detect_cards(
     ocr_ran = _apply_win_ocr(
         ocr_engine, img_rgb, cards, unit, ocr_candidates,
         min_score=ocr_min_score, min_margin=ocr_min_margin,
-        min_icon_score=min_icon_score,
+        min_icon_score=min_icon_score, diag=dd,
     )
     unresolved_ocr = [c for c in cards if c.method != "win_ocr"] if ocr_ran else cards
     if unresolved_ocr:
+        t_ref = time.perf_counter()
         if text_matcher is not None and text_matcher.enabled and all_listed_ids:
             text_matcher.refine(gray, unit, unresolved_ocr, all_listed_ids)
         else:
             TextMatcher._icon_only(unresolved_ocr)
+        _d("refine_ms", round((time.perf_counter() - t_ref) * 1000.0, 1))
 
     _d("count", int(count))
     _d("row", {k: round(float(v), 3) for k, v in row.items()})

@@ -525,12 +525,7 @@ class SlimUiRoundTests(unittest.TestCase):
             {"id": 3031, "name": "무한의 대검", "order": 1},
             {"id": 6676, "name": "징수의 총", "order": 2},
         ]
-        directions = [
-            {"id": "default", "label": "기본", "auto": True},
-            {"id": "tank", "label": "탱커", "auto": False},
-        ]
-        bar.set_build(items, 4, owned_ids={6631}, directions=directions,
-                      selected="default", auto="default")
+        bar.set_build(items, 4, owned_ids={6631})
         bar.show()
         self._pump()
         pm = QPixmap(bar.width(), bar.height())
@@ -585,13 +580,6 @@ class SlimUiRoundTests(unittest.TestCase):
     def test_item_bar_fixed_min_size_keeps_slots_intact(self):
         bar = overlay.ItemBarWindow(None)
         self._wins.append(bar)
-        directions = [
-            {"id": "default", "label": "기본", "auto": True},
-            {"id": "tank", "label": "탱커", "auto": False},
-            {"id": "hp", "label": "높은체력대응", "auto": False},
-            {"id": "shield", "label": "보호막대응", "auto": False},
-            {"id": "burst", "label": "순간폭딜", "auto": False},
-        ]
         items = [
             {"id": 6631, "name": "발걸음 분쇄기", "owned": True},
             {"id": 3046, "name": "유령 무희", "owned": True},
@@ -600,8 +588,7 @@ class SlimUiRoundTests(unittest.TestCase):
             {"id": 6676, "name": "징수의 총", "order": 3},
             {"id": 3083, "name": "경계의 와드", "order": 4},
         ]
-        bar.set_build(items, 4, owned_ids={6631, 3046}, directions=directions,
-                      selected="default", auto="default")
+        bar.set_build(items, 4, owned_ids={6631, 3046})
         design = bar._calc_size()
         self.assertEqual((bar.width(), bar.height()), (design.width(), design.height()))
         # fixed size: minimum == maximum == the exact 6-slot content size
@@ -615,8 +602,9 @@ class SlimUiRoundTests(unittest.TestCase):
         self.assertEqual((bar.width(), bar.height()), (228, 43))
         self.assertEqual(bar.minimumWidth(), 228)
         self.assertEqual(bar.minimumHeight(), 43)
-        # the mini bar has NO direction buttons — they live only in InGameView
-        self.assertEqual(bar.direction_buttons_state(), [])
+        # the mini bar has NO direction buttons / alt area
+        self.assertFalse(hasattr(bar, "direction_buttons_state"))
+        self.assertFalse(hasattr(bar, "alt_state"))
         # symmetric 5px padding on all four sides; every slot is the fixed 33px tile
         for i in range(6):
             r = bar._slot_rect(i)

@@ -16,6 +16,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -38,21 +39,6 @@ BUILD_TYPE_LABELS = {
     "speed": "공속",
     "lethality": "방관",
     "tank": "탱커",
-}
-
-# B: fixed augment -> item recommendations (item ids).
-AUGMENT_ITEMS: dict[int, list[int]] = {
-    1152: [3084],
-    1156: [3089, 3157],
-    1318: [3157],
-    1320: [6676],
-    1336: [3031],
-    1361: [3068, 6664],
-    2140: [3074],
-    2141: [3074, 3748, 6698],
-    2143: [6610],
-    2157: [6333],
-    3150: [4646],
 }
 
 # L: mutually exclusive item groups (you cannot own two items of the same group).
@@ -152,14 +138,17 @@ def match_query(text: str, query: str) -> bool:
 
     Also accepts two-beolsik English keystrokes (`qt` → `ㅂㅅ`) and splits
     composite jamo (`ㅄ` → `ㅂㅅ`) so both match names whose 초성 is `ㅂㅅ`.
+    Both sides are NFC-normalised first, so a decomposed (NFD) Korean query
+    from another IME/platform still matches the NFC names in the data.
     """
-    raw = str(query or "").strip().replace(" ", "")
+    raw = unicodedata.normalize("NFC", str(query or "")).strip().replace(" ", "")
     if not raw:
         return True
-    t = (text or "").lower()
+    t = unicodedata.normalize("NFC", text or "").lower()
     if raw.lower() in t.replace(" ", ""):
         return True
-    choseong_text = to_choseong(t)
+    # strip spaces so a multi-word 초성 query like `ㅊㅅㄱㅈㅈㄱ` matches across words
+    choseong_text = to_choseong(t).replace(" ", "")
     words = t.split()
     for q in choseong_queries(query):
         if q in choseong_text:
@@ -438,13 +427,13 @@ class DataStore:
         match quality — exact name, prefix, substring, then Korean 초성 — and
         capped to `limit` rows (default 10).
         """
-        q = (query or "").strip().lower().replace(" ", "")
+        q = unicodedata.normalize("NFC", str(query or "")).strip().lower().replace(" ", "")
         if not q:
             return []
         ex = {int(x) for x in exclude}
 
         def rank(a: dict) -> tuple[int, int, int]:
-            name = str(a.get("name", "")).lower()
+            name = unicodedata.normalize("NFC", str(a.get("name", ""))).lower()
             plain = name.replace(" ", "")
             if plain == q:
                 tier = 0
@@ -687,8 +676,8 @@ def filter_exclusive(owned: Iterable[int], candidates: Iterable[int]) -> list[in
     """Keep `candidates` that are not already in `owned`, not duplicated, and do not
     share an exclusive group with `owned` or with an earlier accepted candidate.
 
-    Used for situational recommendations and any item list built outside
-    `append_exclusive` (e.g. shop item sets, enemy-aware picks).
+    Used for the LCU shop item set and any item list built outside
+    `append_exclusive`.
     """
     out: list[int] = []
     seen: set[int] = set()
@@ -769,15 +758,14 @@ def build_for_picks(
     weapon_item = []
     if weapon and weapon.get("items"):
         weapon_item = [int(weapon["items"][0])]
+    # Only the onnj.gg Weapon of Destiny (3081) data adds a fixed item; there is
+    # no hardcoded augment→item table any more.
     aug_items: list[int] = []
     seen_aug: set[int] = set()
-    for it in weapon_item + [int(i) for p in picks for i in AUGMENT_ITEMS.get(p, [])]:
+    for it in weapon_item:
         if it not in seen_aug:
             seen_aug.add(it)
             aug_items.append(it)
-    # Fixed augment items can clash with each other (e.g. augment 1361 lists both
-    # Sunfire Aegis and Hollow Radiance of the Immolate group) → keep only the
-    # first item of each exclusive group so no build ever recommends two.
     aug_items = filter_exclusive([], aug_items)
 
     build_entry = None
@@ -878,6 +866,242 @@ def build_for_picks(
             res["steps"] = min(c, 6)
         results.append(res)
     return results
+
+
+# ---------------------------------------------------------------------------
+# Build archetype (direction) options — 100 % onnj.gg statistical builds
+# ---------------------------------------------------------------------------
+
+# Every direction button label is <= 6 characters and contains no spaces.
+MAX_DIRECTION_LABEL_LEN = 6
+
+# Build archetype buttons come ONLY from the champion's onnj.gg statistical
+# builds: `default` (the champion's default build with picked augments applied)
+# plus each `builds[].type` the champion actually has (AP / AD / 치명타 / 공속 /
+# 방관 / 탱커).
+DIRECTION_LABELS: dict[str, str] = {
+    "default": "기본",
+    "ap": "AP",
+    "ad": "AD",
+    "crit": "치명타",
+    "speed": "공속",
+    "lethality": "방관",
+    "tank": "탱커",
+}
+
+DIRECTION_TITLES: dict[str, str] = {
+    "default": "챔피언 기본·증강 반영 통계 빌드",
+    "ap": "onnj.gg AP 통계 빌드",
+    "ad": "onnj.gg AD 통계 빌드",
+    "crit": "onnj.gg 치명타 통계 빌드",
+    "speed": "onnj.gg 공속 통계 빌드",
+    "lethality": "onnj.gg 방관 통계 빌드",
+    "tank": "onnj.gg 탱커 통계 빌드",
+}
+
+
+def direction_label(direction: str) -> str:
+    return DIRECTION_LABELS.get(str(direction), DIRECTION_LABELS["default"])
+
+
+def direction_title(direction: str) -> str:
+    return DIRECTION_TITLES.get(str(direction), DIRECTION_TITLES["default"])
+
+
+def _to_int(v: Any, default: int = 0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def archetype_ids(champion: Optional[dict[str, Any]]) -> list[str]:
+    """`기본` + every distinct `builds[].type` the champion has in onnj.gg data."""
+    ids = ["default"]
+    if isinstance(champion, dict):
+        for b in champion.get("builds") or []:
+            t = str(b.get("type") or "")
+            if t and t not in ids and t in DIRECTION_LABELS:
+                ids.append(t)
+    return ids
+
+
+def infer_build_type(champion: Optional[dict[str, Any]], owned_items: Iterable[int]) -> Optional[str]:
+    """Choose the champion's onnj.gg build type that matches the items already bought.
+
+    Purely data-driven: an owned item scores for a build type when it appears in
+    that onnj.gg `builds[]` entry's `items` (2 points) or `fill` (1 point).
+    Returns None when nothing owned matches any build.
+    """
+    if not isinstance(champion, dict):
+        return None
+    builds = [b for b in (champion.get("builds") or []) if b.get("type")]
+    types = [str(b.get("type")) for b in builds]
+    if not types:
+        return None
+    owned = [_to_int(x) for x in (owned_items or ()) if _to_int(x) > 0]
+    scores: dict[str, float] = {t: 0.0 for t in types}
+    for b in builds:
+        t = str(b.get("type"))
+        core = {_to_int(x) for x in (b.get("items") or []) if _to_int(x) > 0}
+        fill = {_to_int(x) for x in (b.get("fill") or []) if _to_int(x) > 0}
+        for i in owned:
+            if i in core:
+                scores[t] += 2.0
+            elif i in fill:
+                scores[t] += 1.0
+    best = max(types, key=lambda t: (scores[t], -types.index(t)))
+    return best if scores[best] > 0 else None
+
+
+def build_direction_options(
+    store: Any,
+    *,
+    champion: Optional[dict[str, Any]],
+    picks: Iterable[int] = (),
+    owned_items: Iterable[int] = (),
+    build_type: Optional[str] = None,
+    selected: Optional[str] = None,
+    slot_count: int = 6,
+    max_options: int = 5,
+) -> dict[str, Any]:
+    """onnj.gg build-archetype buttons + the dynamic 6-slot item plan.
+
+    * The button row is 100 % onnj.gg statistics: `기본` (the champion's default
+      / augment-reflected build) plus ONLY the `builds[].type` values the
+      champion actually has (`AP`, `AD`, `치명타`, `공속`, `관통`, `탱커`).
+      A champion with no builds simply shows the single `기본` button.
+    * `auto` is the recommended archetype: the build type inferred from the
+      items already bought (when it is one of the champion's archetypes),
+      otherwise `기본`. The user's explicit `selected` archetype always wins
+      and stays highlighted.
+    * Already owned completed items are pinned at the FRONT of the 6 slots as
+      보유 완료; they are never recommended again and any item sharing an
+      `EXCLUSIVE_GROUPS` group with an owned item is excluded everywhere.
+    """
+    picks_l = [_to_int(p) for p in (picks or ()) if _to_int(p) > 0]
+    owned_all = [_to_int(x) for x in (owned_items or ()) if _to_int(x) > 0]
+    available = set(store.item_names.keys()) if store is not None else set()
+    owned_known: list[int] = []
+    for i in owned_all:
+        if i in available and i not in owned_known:
+            owned_known.append(i)
+
+    option_ids = archetype_ids(champion)
+    if len(option_ids) > int(max_options):
+        option_ids = option_ids[: int(max_options)]
+    # A champion with a single onnj.gg build (only `default`) has no direction
+    # to choose — callers hide the whole button/label row.
+    show_directions = len(option_ids) > 1
+    inferred = infer_build_type(champion, owned_known)
+    auto = inferred if (inferred and inferred in option_ids and inferred != "default") else "default"
+    if selected in option_ids:
+        sel = str(selected)
+    elif build_type and build_type in option_ids and build_type != "default":
+        sel = str(build_type)
+    else:
+        sel = auto
+
+    fallback: list[int] = []
+    if isinstance(champion, dict):
+        for it in champion.get("items") or []:
+            fallback.append(_to_int(it))
+        for o in champion.get("orders") or []:
+            for it in o.get("ids") or []:
+                fallback.append(_to_int(it))
+        for p in champion.get("pool") or []:
+            fallback.append(_to_int(p.get("id", 0)))
+        for b in champion.get("builds") or []:
+            for it in b.get("items") or []:
+                fallback.append(_to_int(it))
+            for it in b.get("fill") or []:
+                fallback.append(_to_int(it))
+
+    def assemble(direction: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        slots: list[dict[str, Any]] = []
+        seen: list[int] = []
+
+        def push(iid: int, is_owned: bool) -> None:
+            iid = _to_int(iid)
+            if iid <= 0 or len(slots) >= int(slot_count):
+                return
+            if store is not None and iid not in available:
+                return
+            if iid in seen:
+                return
+            if not is_owned:
+                for g in EXCLUSIVE_GROUPS:
+                    if iid in g and any(y in g for y in seen):
+                        return
+            slots.append({"id": iid, "owned": bool(is_owned)})
+            seen.append(iid)
+
+        for iid in owned_known:
+            push(iid, True)
+        raw: list[dict[str, Any]] = []
+        if isinstance(champion, dict):
+            bt = None if direction == "default" else direction
+            raw = build_for_picks(champion, picks_l, bt)
+            base_ids = [_to_int(x) for x in (raw[0].get("items") or [])] if raw else []
+            for iid in base_ids:
+                push(iid, False)
+        for iid in fallback:
+            push(iid, False)
+
+        order = 0
+        chips: list[dict[str, Any]] = []
+        for s in slots:
+            if not s["owned"]:
+                order += 1
+            chips.append({
+                "id": s["id"],
+                "name": store.item_name(s["id"]) if store is not None else str(s["id"]),
+                "owned": bool(s["owned"]),
+                "bought": bool(s["owned"]),
+                "order": None if s["owned"] else order,
+                "dim": False,
+            })
+        return chips, raw
+
+    all_options: list[dict[str, Any]] = []
+    selected_chips: list[dict[str, Any]] = []
+    selected_raw: list[dict[str, Any]] = []
+    for did in option_ids:
+        chips, raw = assemble(did)
+        rem = [c["id"] for c in chips if not c["owned"]]
+        if did == sel:
+            selected_chips = chips
+            selected_raw = raw
+        all_options.append({
+            "id": did,
+            "label": DIRECTION_LABELS.get(did, did),
+            "title": DIRECTION_TITLES.get(did, did),
+            "auto": did == auto,
+            "items": rem,
+            "slots": [c["id"] for c in chips],
+            "steps": sum(1 for c in chips if not c["owned"]),
+            "reason": DIRECTION_TITLES.get(did, did),
+            "build_type": None if did == "default" else did,
+        })
+    options = all_options if show_directions else []
+
+    remaining = [c["id"] for c in selected_chips if not c["owned"]]
+    steps = len(remaining)
+    weapon = selected_raw[0].get("weapon") if selected_raw else None
+    whint = weapon_hint(selected_raw, store.item_names) if (store is not None and selected_raw) else None
+    return {
+        "build_type": None if sel == "default" else sel,
+        "auto": auto,
+        "selected": sel,
+        "show_directions": show_directions,
+        "options": options,
+        "slots": selected_chips,
+        "remaining": remaining,
+        "owned": owned_known,
+        "steps": steps,
+        "weapon": weapon,
+        "weapon_hint": whint,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1018,7 +1242,7 @@ REASON_SYNERGY = "synergy"        # 이미 고른 'A' 증강 (+2) — 초록 배
 REASON_ANTI = "anti"              # 이미 고른 'B' 증강 (-1) — 빨강 배지가 역시너지를 뜻함
 REASON_FIT = "fit"                # 빌드에 잘 맞아요
 REASON_FIT_BAD = "fit_bad"        # 빌드와 안 맞아요
-REASON_ITEM = "item"              # 고정템: 강철심장
+REASON_ITEM = "item"              # 운명의 무기(3081) 증강의 onnj.gg 고정템
 REASON_RISKY = "risky"            # 고점: 'A', 'B' 뜨면 S티어
 REASON_TIER = "tier"              # 일반 한 줄 요약 (핵심/무난/우선순위 낮음)
 REASON_NO_DATA = "nodata"         # 표본 부족 · 추천 데이터 없음
@@ -1069,7 +1293,7 @@ def card_reasons(
     * positive synergy: `이미 고른 'A', 'B' 증강 (+2)` (green badge = synergy)
     * negative synergy: `이미 고른 'C' 증강 (-1)` (red badge = anti-synergy)
     * selected build type: `선택한 탱커 빌드에 잘 맞아요.` / `...와 안 맞아요.`
-    * fixed items: `이 증강을 고르면 아이템명 아이템을 함께 올려요.`
+    * Weapon of Destiny (3081) onnj.gg item: `이 증강을 고르면 아이템명 아이템을 함께 올려요.`
     * risky high-roll pick: `다음 증강에서 'A', 'B' 같은 짝이 뜨면 최대 S티어예요.`
     * no champion tier: global average tier (`전체 기준 평균 A티어예요.`) → augment description
       summary → no reason line at all when neither exists.
@@ -1129,8 +1353,8 @@ def card_reasons(
                 "text": f"선택한 {label} 빌드와 안 맞아요.",
             })
 
-    fixed = [int(x) for x in AUGMENT_ITEMS.get(int(aug_id), [])]
-    if not fixed and int(aug_id) == 3081 and champion:
+    fixed: list[int] = []
+    if int(aug_id) == 3081 and champion:
         w = champion.get("weapon") or {}
         fixed = [int(x) for x in (w.get("items") or [])][:1]
     if fixed:

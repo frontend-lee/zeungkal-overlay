@@ -94,11 +94,12 @@ def _live_items(player: dict[str, Any]) -> list[int]:
 def parse_live_game(data: Any, store: Any = None) -> Optional[dict[str, Any]]:
     """Extract the active player's champion / level / items from allgamedata.
 
-    Also returns `enemies`: every player on the opposing team with champion
-    names, level, items and K/D/A + creep score (`scores`), used for the
-    enemy-composition situational item recommendation. Existing fields are
-    unchanged. When the payload has no team information enemies stays empty
-    (allies cannot be told apart safely). If `store` is given, each enemy's
+    Also returns raw `enemies` data: every player on the opposing team with
+    champion names, level, items and K/D/A + creep score (`scores`). The
+    overlay only uses the player's own champion, owned items and game
+    start/end detection; enemies are kept as raw Live Client data only (no
+    rule-based counter recommendation). When the payload has no team
+    information enemies stays empty. If `store` is given, each enemy's
     `champion_key` is resolved against the data store as well.
 
     Returns None when the payload does not look like a live game.
